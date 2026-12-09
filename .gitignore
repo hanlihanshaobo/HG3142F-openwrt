@@ -1,10 +1,15 @@
 # 上游源码与构建产物
 sources/
+build/
 out/
 artifacts/
+build.log
+
+# 编译中间文件
 *.o
+*.a
 *.bin
-!port/**/*.bin
+!legacy/**/*.bin
 
 # 编辑器
 .idea/

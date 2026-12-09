@@ -1,0 +1,9 @@
+#!/bin/sh /etc/rc.common
+# 产品型号显示名（厂商 DTB 里是 968552CREF_CM_XG）
+# procd 的 ubus system board 是懒读 /tmp/sysinfo/model 的，开机写一次即可。
+START=99
+
+start() {
+	mkdir -p /tmp/sysinfo
+	echo "HG3142F" > /tmp/sysinfo/model
+}

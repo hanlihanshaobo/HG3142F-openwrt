@@ -1,0 +1,13 @@
+{
+	"admin/network/pon": {
+		"title": "PON",
+		"order": 25,
+		"action": {
+			"type": "view",
+			"path": "network/pon"
+		},
+		"depends": {
+			"acl": [ "luci-app-hg3142f-pon" ]
+		}
+	}
+}

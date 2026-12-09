@@ -1,0 +1,30 @@
+config interface 'loopback'
+	option device 'lo'
+	option proto 'static'
+	option ipaddr '127.0.0.1'
+	option netmask '255.0.0.0'
+
+config globals 'globals'
+	option ula_prefix 'fd00:3142:f001::/48'
+
+config device 'brlan'
+	option name 'br-lan'
+	option type 'bridge'
+	list ports 'lan0'
+	list ports 'lan1'
+	list ports 'lan2'
+	list ports 'lan3'
+
+config interface 'lan'
+	option device 'br-lan'
+	option proto 'static'
+	option ipaddr '192.168.1.1'
+	option netmask '255.255.255.0'
+	option ip6assign '60'
+
+# 设备留空：首次启动由 90-hg3142f-pon-wan 绑到 PON 口（gpondef）
+config interface 'wan'
+	option proto 'dhcp'
+
+config interface 'wan6'
+	option proto 'dhcpv6'

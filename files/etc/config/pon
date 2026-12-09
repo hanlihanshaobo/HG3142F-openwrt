@@ -1,0 +1,3 @@
+config pon 'pon'
+	option enabled '0'
+	option mode 'gpon'

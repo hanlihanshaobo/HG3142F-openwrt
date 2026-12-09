@@ -1,0 +1,19 @@
+#!/bin/sh
+# 首次启动：WAN 默认绑 PON 口（gpondef）。已显式配置过的设备不覆盖。
+case "$(uci -q get network.wan.device || uci -q get network.wan.ifname)" in
+''|none)
+	uci set network.wan='interface'
+	uci set network.wan.device='gpondef'
+	[ -n "$(uci -q get network.wan.proto)" ] || uci set network.wan.proto='dhcp'
+	;;
+esac
+case "$(uci -q get network.wan6.device || uci -q get network.wan6.ifname)" in
+''|none|gpondef)
+	uci set network.wan6='interface'
+	uci set network.wan6.device='@wan'
+	uci set network.wan6.proto='dhcpv6'
+	;;
+esac
+[ -n "$(uci -q get network.wan.ipv6)" ] || uci set network.wan.ipv6=1
+uci commit network
+exit 0

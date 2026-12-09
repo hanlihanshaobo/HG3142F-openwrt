@@ -1,0 +1,36 @@
+#!/bin/sh /etc/rc.common
+# PON 栈启动（厂商 4.19 内核专用）
+# 配置：/etc/config/pon  option enabled 0/1
+START=99
+CNT=/etc/pon-autostart.count
+LOG=/root/pon-up.log
+
+start() {
+	case "$(uname -r)" in
+	4.19.*) ;;
+	*) logger -t pon "skip on kernel $(uname -r)"; return 0 ;;
+	esac
+
+	config_load pon
+	config_get_bool enabled pon enabled 0
+	[ "$enabled" = 1 ] || { logger -t pon "disabled by /etc/config/pon"; return 0; }
+
+	n=0
+	[ -f "$CNT" ] && n=$(cat "$CNT" 2>/dev/null)
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	if [ "$n" -ge 2 ]; then
+		logger -t pon "skip: previous failures $n"
+		return 0
+	fi
+	echo $((n + 1)) > "$CNT"
+	sync
+
+	/root/pon/pon50-up.sh > "$LOG" 2>&1
+	if ip link show gpondef > /dev/null 2>&1; then
+		rm -f "$CNT"
+		sync
+		logger -t pon "PON stack ready"
+	else
+		logger -t pon "PON init failed (see $LOG)"
+	fi
+}

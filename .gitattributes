@@ -13,3 +13,9 @@ Kbuild text eol=lf
 *.dtsi text eol=lf
 *.patch text eol=lf
 *.py  text eol=lf
+
+# 厂商二进制（禁止任何换行转换）
+*.fit binary
+*.squashfs binary
+*.ko binary
+*.pkg binary

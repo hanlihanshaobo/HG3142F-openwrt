@@ -1,0 +1,28 @@
+#!/bin/sh
+# hg3142f-pon-status — 给 LuCI 用的 PON 状态（JSON 一行）
+# 输出：gpondef 状态、驱动模块数、WAN 绑定、最近日志
+esc() {
+	sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' '|' | sed 's/|$//'
+}
+
+state=$(cat /sys/class/net/gpondef/operstate 2>/dev/null)
+[ -n "$state" ] || state="absent"
+
+mods=$(lsmod 2>/dev/null | grep -cE 'fhdrv_gpon|fhdrv_eth|bcm_pondrv|gponstack|gpontrx|bcmgpon')
+[ -n "$mods" ] || mods=0
+
+enabled=$(uci -q get pon.pon.enabled)
+[ -n "$enabled" ] || enabled=0
+
+mode=$(uci -q get pon.pon.mode)
+[ -n "$mode" ] || mode=""
+
+wandev=$(uci -q get network.wan.device)
+[ -n "$wandev" ] || wandev=$(uci -q get network.wan.ifname)
+[ -n "$wandev" ] || wandev=""
+
+log=$(tail -4 /root/pon-up.log 2>/dev/null | esc)
+[ -n "$log" ] || log=""
+
+printf '{"gpondef":"%s","modules":%s,"enabled":"%s","mode":"%s","wan_device":"%s","log":"%s"}\n' \
+	"$state" "$mods" "$enabled" "$mode" "$wandev" "$log"

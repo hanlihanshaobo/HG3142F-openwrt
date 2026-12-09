@@ -1,0 +1,19 @@
+{
+	"luci-app-hg3142f-pon": {
+		"description": "Grant access to HG3142F PON management",
+		"read": {
+			"uci": [ "pon", "network" ],
+			"file": {
+				"/usr/sbin/hg3142f-cfgstore": [ "exec" ],
+				"/usr/sbin/hg3142f-pon-status": [ "exec" ],
+				"/root/pon-up.log": [ "read" ]
+			}
+		},
+		"write": {
+			"uci": [ "pon" ],
+			"file": {
+				"/etc/init.d/pon": [ "exec" ]
+			}
+		}
+	}
+}

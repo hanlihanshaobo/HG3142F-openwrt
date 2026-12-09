@@ -1,0 +1,10 @@
+#!/bin/sh
+# 首次启动：用 factory 分区（cfgstore）里的基座 MAC 设置 br-lan。
+# /proc/nvram/BaseMacAddr 在这批板子上是 Broadcom 默认值，不是出厂 MAC。
+MAC=$(/usr/sbin/hg3142f-cfgstore --json 2>/dev/null | sed -n 's/.*"mac":"\([^"]*\)".*/\1/p')
+[ -n "$MAC" ] || exit 0
+[ -n "$(uci -q get network.brlan.macaddr)" ] && exit 0
+uci set network.brlan.macaddr="$MAC"
+uci commit network
+logger -t hg3142f "factory MAC $MAC applied to br-lan"
+exit 0

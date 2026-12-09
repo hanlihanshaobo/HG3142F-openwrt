@@ -1,88 +1,128 @@
 # HG3142F-openwrt
 
-烽火 **HG3142F**（ONU 光猫，Broadcom **BCM6855x** / `bcm96855`）的 OpenWrt 适配仓库。
+烽火 **HG3142F**（Broadcom **BCM6855x / bcm96855** ONU 光猫）的 OpenWrt 固件仓库。
 
-基于 **openwrt/openwrt 主线（锁定提交）** + `port/overlay` 叠层，GitHub Actions 在线构建。工程结构参考了几个已成功的光猫移植项目（见下方「参考项目」）。
+**主线（main）= 厂商 4.19.235 内核 + OpenWrt 21.02.7 用户态**，一条命令构建出可刷的完整固件。
 
-> U-Boot / 引导程序工作在独立仓库：[**HG3142F-uboot**](https://github.com/hanlihanshaobo/HG3142F-uboot)
+> 早期基于 6.18 主线内核 + 自建 `bcmbca` target 的尝试已归档到
+> [`legacy/bcmbca-6.18/`](legacy/bcmbca-6.18/)，对应分支 `6.18`。主线不再使用它。
 
 ---
 
-## 当前状态
-
-| 阶段 | 内容 | 状态 |
-|---|---|---|
-| 0 | 仓库骨架 / Actions 流水线 / `target/linux/bcmbca` 骨架 | ✅ 已搭建 |
-| 1 | 内核串口启动（主线 `bcm6855.dtsi` + 本机 DTS + initramfs） | ⏳ 待实机验证 |
-| 2 | NAND + UBI + squashfs 落盘启动，LuCI 可登录 | ⏳ |
-| 3 | 网口 / PON / WiFi 驱动 | ⏳ 难度最高，见移植计划 |
-| 4 | 原厂数据迁移（factory 校准 / SN / MAC）、sysupgrade 稳定 | ⏳ |
-
-> ⚠️ **当前不是可用固件**。OpenWrt 上游没有 BCM6855x 的 target（只有 `bcm4908`/ARM64 与 `bcm63xx`/MIPS），`target/linux/bcmbca` 是本仓库自建骨架，需要逐轮迭代到实机可启动。
-
-> **构建基线**：OpenWrt main `5fb9d9c`（2026-10-31），Linux **6.18.60**。上游 7.3 尚未合入 main，本仓库继续跟随 6.18 LTS；升级说明见 [`port/docs/KERNEL-6.18.60.md`](port/docs/KERNEL-6.18.60.md)。
-
-## 硬件（实测）
-
-| 项目 | 值 |
-|---|---|
-| SoC | Broadcom BCM6855x（`brcm,bcm96855`，BCMCA 家族，3×Cortex-A7） |
-| 内存 / 闪存 | 512 MiB DDR / 256 MiB NAND（128 KiB 擦除块） |
-| 引导 | **U-Boot 2019.07**（Broadcom 定制，SPL+TPL+DDR+FIT） |
-| 原厂内核 | Linux 4.19.235，Buildroot 2021.02.4 |
-| 分区 | loader 2M / image 164M(UBI 双槽) / ipg 87M / factory 2M |
-
-完整证据链见 [`port/docs/HARDWARE.md`](port/docs/HARDWARE.md)，移植路线与风险见 [`port/docs/PORTING-PLAN.md`](port/docs/PORTING-PLAN.md)。
-
-## 目录结构
-
-```
-.github/workflows/
-  build-openwrt.yml       # 拉 openwrt 主线 + 叠 port/overlay + 构建 + 发 Release
-port/
-  sources.lock.json       # 上游源码与设备信息（pin 提交，保证可复现）
-  scripts/prepare.sh      # 拉源码 + 叠 overlay + 打补丁
-  configs/mb4784w.config  # 设备 .config 片段
-  overlay/                # 直接覆盖到 openwrt 源码树
-    target/linux/bcmbca/  # 自建 target：Makefile / image / dts / base-files
-  patches/                # 对 openwrt 源码的补丁（当前为空）
-  docs/                   # 硬件事实、移植计划
-```
-
-## 构建
-
-Actions 页面 → `Build OpenWrt firmware` → Run workflow，或打 `v*` 标签自动构建并发 Release（prerelease）。
-
-本地复现：
+## 快速开始
 
 ```sh
-sh port/scripts/prepare.sh sources/openwrt
-cd sources/openwrt
-./scripts/feeds update -a && ./scripts/feeds install -a
-cp ../../port/configs/mb4784w.config .config
-make defconfig
-make -j$(nproc) V=s
+# 依赖：Ubuntu 22.04，build-essential/clang/flex/bison/.../squashfs-tools
+sh scripts/build.sh
 ```
 
-产物：`bin/targets/bcmbca/generic/`
+产物在 `out/`：
 
-## 参考项目
+| 文件 | 说明 |
+| --- | --- |
+| `rootfs1-419.squashfs` | 槽 1 rootfs（squashfs/xz，5.8 MB 左右） |
+| `hg3142f-slot1-full.pkg` | **完整固件包**（HGUP：bootfs1 + rootfs1） |
+| `SHA256SUMS` | 校验和 |
 
-| 项目 | 复用什么 |
-|---|---|
-| [LeoooChen/PonWRT-TYFZA1](https://github.com/LeoooChen/PonWRT-TYFZA1) | 仓库结构（`port/overlay` + Actions + base-files/uci-defaults）、原厂数据迁移思路 |
-| [LeoooChen/U-Boot-TYFZA1](https://github.com/LeoooChen/U-Boot-TYFZA1) | U-Boot 独立流程、TTL 救援文档模板 |
-| [pbs05/ponwrt](https://github.com/pbs05/ponwrt) | target/image Makefile 写法、U-Boot 作为 package 的集成 |
-| [pbs05/uboot-an758x](https://github.com/pbs05/uboot-an758x) | 光猫 U-Boot 补丁组织方式 |
-| [pbs05/an758x-stock2ubi](https://github.com/pbs05/an758x-stock2ubi) | 原厂固件 → UBI 重打包 / 安装器 / 校准数据保留 |
-| [u-boot/u-boot](https://github.com/u-boot/u-boot) | 原生 `bcm96855_defconfig` + `bcm6855.dtsi`（2022-08 Broadcom 上游化） |
+`scripts/build.sh` 会：
 
-> 这些项目是 Airoha / Realtek 平台，**驱动代码无法复用**，复用的是工程方法与流程。
+1. `scripts/prepare.sh` 拉取 **OpenWrt v21.02.7**（可 `OPENWRT_REF` 覆盖），叠加本仓库的
+   `files/`（板级文件）和 `package/`（自建包），安装 feeds；
+2. 用 `configs/hg3142f-419.config` 生成 `.config` 并编译；
+3. `scripts/assemble.sh` 把仓库内 `vendor/` 的厂商 4.19 用户态合并进 rootfs，
+   打出 squashfs 和完整固件包。
 
-## 免责声明
+**自包含**：设备相关的东西（厂商内核 FIT、厂商 rootfs、PON 运行文件、自建包、配置）
+全在本仓库里；构建时唯一需要联网获取的是上游 OpenWrt 源码（按 tag 固定）。
 
-仅用于自有设备的合法研究、备份与互操作。刷机有变砖风险：本机虽有 A/B 双槽，但 **loader 只有一份**，改动引导程序前必须保留 `mtd1` 原始镜像并备好 TTL 救援。
+---
 
-## License
+## 仓库结构（OpenWrt 规范）
 
-GPL-2.0（与 OpenWrt 一致）
+```
+.github/workflows/build.yml     # CI：直接跑 scripts/build.sh
+configs/hg3142f-419.config      # 构建种子配置（target + 包集合）
+files/                          # OpenWrt 自定义文件目录，构建时合并进 rootfs
+  etc/config/{pon,network,system,uhttpd}
+  etc/init.d/{pon,hg3142f-model}
+  etc/uci-defaults/{89-factory-mac,90-pon-wan}
+package/                        # 自建包（会被 prepare.sh 复制进源码树）
+  hg3142f-cfgstore/             # factory cfgstore 出厂身份解析（C，静态）
+  luci-app-hg3142f-pon/         # LuCI「网络 → PON」页面
+scripts/
+  prepare.sh                    # 拉源码 + 叠 files/package/ + feeds
+  build.sh                      # 一条命令构建
+  assemble.sh                   # 合并厂商用户态 + 打包
+  make_update_pkg.py            # HGUP 升级包格式
+vendor/                         # 厂商二进制（随仓库分发，SHA256SUMS 校验）
+  bootfs1-vendor.fit            # 厂商 4.19 内核 FIT（bootfs1）
+  rootfs-vendor.squashfs        # 厂商 rootfs（取驱动模块/板级脚本）
+  pon/{pon50-up.sh,fhdrv_gpon_drv.ko}
+legacy/bcmbca-6.18/             # 已归档的 6.18 target 尝试
+```
+
+## 启动链路
+
+```
+U-Boot（env：bootcmd=...run once;sdk boot_img）
+  └─ bootfs1 = 厂商 4.19.235 内核 + DTB（vendor/bootfs1-vendor.fit）
+       └─ rootfs1 = 本仓库构建的 squashfs（OpenWrt 21.02.7）
+            ├─ overlay: ubi0_0（ubifs，46 MB）
+            ├─ bcm-vendor（S19）：加载厂商驱动模块
+            └─ pon（S99，默认 disabled）：/root/pon/pon50-up.sh 拉起 PON 栈
+```
+
+`/etc/config/pon` 控制 PON 自启，默认 `enabled=0`（见「已知问题」）。
+
+## 设备默认值
+
+| 项 | 值 | 来源 |
+| --- | --- | --- |
+| 主机名 | `OpenWrt` | 上游默认 |
+| 型号（LuCI 显示） | `HG3142F` | `hg3142f-model` 写 `/tmp/sysinfo/model` |
+| LAN | `br-lan` = lan0..lan3，192.168.1.1/24 | `files/etc/config/network` |
+| WAN / WAN6 | `gpondef`（PON 口） | `90-hg3142f-pon-wan` 首启绑定 |
+| br-lan MAC | 出厂 MAC | `89-hg3142f-factory-mac`（cfgstore） |
+| root 密码 | 空 | 上游默认；首次登录后自行设置 |
+| LuCI 语言 | 跟随浏览器 | `luci.main.lang=auto` |
+
+## 刷写
+
+完整固件包 `hg3142f-slot1-full.pkg` 是 HGUP 格式（`bootfs1` + `rootfs1` 两段），
+在设备自带的**恢复系统**里刷写：
+
+1. 串口/终端执行：`echo 'once=run rz_rec' > /proc/nvram/set; sync; reboot`
+   （或按住复位键冷启动）；
+2. 浏览器打开 `http://192.168.1.1/`（恢复系统）；
+3. 上传 `hg3142f-slot1-full.pkg`，或 `POST /cgi-bin/upload?name=pkg` 后
+   `GET /cgi-bin/flashpkg`；
+4. 刷完自动设置 `once=run rz_img1`，重启回槽 1。
+
+只更新 rootfs 时，用 `scripts/make_update_pkg.py --slot 1 --rootfs <squashfs>` 生成
+仅含 rootfs 的包即可。
+
+## 出厂身份
+
+`vendor/` 的厂商 rootfs 里带 FiberHome cfgstore 解析所需的全部信息；设备侧用
+`/usr/sbin/hg3142f-cfgstore` 读取 factory（mtd4）分区：
+
+```
+# hg3142f-cfgstore --json
+{"status":"ok","source":"/dev/mtd4","sn":"<DEVICE_SN>",
+ "mac":"<BASE_MAC>","gpon_sn":"<GPON_SN>",
+ "gpon_password":"<GPON_PASSWORD>","pon_flag":"GPON","pon_mode":"4", ...}
+```
+
+LuCI「网络 → PON」页会展示这些字段（只读），并提供 PON 启停/模式配置。
+
+## 已知问题
+
+- **厂商 PON 栈拉起会导致设备复位**（`pon50-up.sh` 加载 `fhdrv`/`bcm_pondrv` 链路时）。
+  因此 `/etc/config/pon` 默认 `enabled=0`，`gpondef` 不会出现，WAN 显示 not present。
+  待定位第二个崩溃点后再开启。
+- U-Boot 主 env CRC 损坏（启动时回落备份 env，功能不受影响）；修复需在 U-Boot 里
+  `nand read/erase/write`，不要在 Linux 侧写 `/dev/mtd1`。
+
+## 许可
+
+GPL-2.0（与 OpenWrt 一致）。`vendor/` 内的厂商二进制仅用于自有设备的备份与互操作。
