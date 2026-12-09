@@ -21,7 +21,8 @@ sh scripts/build.sh
 | 文件 | 说明 |
 | --- | --- |
 | `rootfs1-419.squashfs` | 槽 1 rootfs（squashfs/xz，5.8 MB 左右） |
-| `hg3142f-slot1-full.pkg` | **完整固件包**（HGUP：bootfs1 + rootfs1） |
+| `hg3142f-slot1-full.pkg` | **完整固件包**（HGUP：bootfs1 + rootfs1，新机/整槽恢复） |
+| `hg3142f-rootfs.pkg` | **日常升级包**（HGUP：仅 rootfs1） |
 | `SHA256SUMS` | 校验和 |
 
 `scripts/build.sh` 会：
@@ -94,12 +95,13 @@ U-Boot（env：bootcmd=...run once;sdk boot_img）
 1. 串口/终端执行：`echo 'once=run rz_rec' > /proc/nvram/set; sync; reboot`
    （或按住复位键冷启动）；
 2. 浏览器打开 `http://192.168.1.1/`（恢复系统）；
-3. 上传 `hg3142f-slot1-full.pkg`，或 `POST /cgi-bin/upload?name=pkg` 后
-   `GET /cgi-bin/flashpkg`；
+3. 上传 `.pkg`，或 `POST /cgi-bin/upload?name=pkg` 后 `GET /cgi-bin/flashpkg`；
 4. 刷完自动设置 `once=run rz_img1`，重启回槽 1。
 
-只更新 rootfs 时，用 `scripts/make_update_pkg.py --slot 1 --rootfs <squashfs>` 生成
-仅含 rootfs 的包即可。
+- **日常升级**用 `hg3142f-rootfs.pkg`（只写 rootfs1，不动内核）。
+- **整槽恢复/新机**用 `hg3142f-slot1-full.pkg`（会同时写 bootfs1，写入的是同一份厂商
+  内核 FIT；注意 bootfs1 是静态卷，卷大小需与 FIT 一致，必要时先用
+  `ubirmvol/ubimkvol` 重建）。
 
 ## 出厂身份
 

@@ -5,8 +5,9 @@
 #
 # 产物（out/）：
 #   rootfs1-419.squashfs        槽 1 rootfs（squashfs/xz）
-#   hg3142f-slot1-full.pkg      HGUP 升级包（bootfs1 + rootfs1，完整固件）
-#   SHA256SUMS / manifest.json
+#   hg3142f-slot1-full.pkg      HGUP 完整固件包（bootfs1 + rootfs1，新机/整槽恢复）
+#   hg3142f-rootfs.pkg          HGUP 仅 rootfs 包（日常升级）
+#   SHA256SUMS
 set -eu
 
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)

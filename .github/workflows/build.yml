@@ -35,7 +35,7 @@ jobs:
       - name: Show vendor assets
         run: |
           ls -l vendor vendor/pon
-          sha256sum -c vendor/SHA256SUMS 2>/dev/null || true
+          ( cd vendor && sha256sum -c SHA256SUMS )
 
       - name: Build
         env:
@@ -55,6 +55,7 @@ jobs:
           path: |
             out/rootfs1-419.squashfs
             out/hg3142f-slot1-full.pkg
+            out/hg3142f-rootfs.pkg
             out/SHA256SUMS
           retention-days: 30
 
@@ -74,4 +75,5 @@ jobs:
           files: |
             out/rootfs1-419.squashfs
             out/hg3142f-slot1-full.pkg
+            out/hg3142f-rootfs.pkg
             out/SHA256SUMS

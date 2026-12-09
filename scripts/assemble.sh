@@ -77,6 +77,7 @@ for c in "$R"/usr/lib/opkg/info/luci-i18n-*.control; do
 done
 
 echo "==> 完整性检查"
+echo "    rootfs 文件数: $(find "$R" -type f | wc -l)"
 for f in www/cgi-bin/luci usr/lib/lua/luci/dispatcher.lua usr/lib/lua/luci/sgi/cgi.lua \
          usr/sbin/uhttpd sbin/rpcd lib/modules/4.19.235 etc/init.d/bcm-vendor \
          etc/rc.d/S19bcm-vendor etc/init.d/pon etc/rc.d/S99pon \
@@ -106,9 +107,15 @@ python3 "$REPO_ROOT/scripts/make_update_pkg.py" \
 	--rootfs "$OUT/rootfs1-419.squashfs" \
 	-o "$OUT/hg3142f-slot1-full.pkg"
 
+echo "==> 生成仅 rootfs 包（日常升级）"
+python3 "$REPO_ROOT/scripts/make_update_pkg.py" \
+	--slot 1 \
+	--rootfs "$OUT/rootfs1-419.squashfs" \
+	-o "$OUT/hg3142f-rootfs.pkg"
+
 echo "==> 校验和"
 cd "$OUT"
-sha256sum rootfs1-419.squashfs hg3142f-slot1-full.pkg > SHA256SUMS
+sha256sum rootfs1-419.squashfs hg3142f-slot1-full.pkg hg3142f-rootfs.pkg > SHA256SUMS
 cat SHA256SUMS
 
 echo "==> 完成: $OUT"
