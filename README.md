@@ -110,9 +110,9 @@ U-Boot（env：bootcmd=...run once;sdk boot_img）
 
 ```
 # hg3142f-cfgstore --json
-{"status":"ok","source":"/dev/mtd4","sn":"<DEVICE_SN>",
- "mac":"<BASE_MAC>","gpon_sn":"<GPON_SN>",
- "gpon_password":"<GPON_PASSWORD>","pon_flag":"GPON","pon_mode":"4", ...}
+{"status":"ok","source":"/dev/mtd4","sn":"<设备SN>",
+ "mac":"<基座MAC>","gpon_sn":"<GPON SN>",
+ "gpon_password":"<GPON 认证密码>","pon_flag":"GPON","pon_mode":"4", ...}
 ```
 
 LuCI「网络 → PON」页会展示这些字段（只读），并提供 PON 启停/模式配置。

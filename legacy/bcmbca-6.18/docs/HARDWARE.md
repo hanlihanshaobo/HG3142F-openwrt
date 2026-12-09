@@ -10,7 +10,7 @@
 | SN | `071604000590814` | GetDevInfo |
 | 硬件版本 | `WEK2.094.493` | GetDevInfo |
 | 软件版本 | `RP05C0`（2024-11-12 构建） | GetDevInfo |
-| LAN MAC | `<LAN_MAC>` | `ifconfig br0` |
+| LAN MAC | `<LAN MAC>` | `ifconfig br0` |
 | SoC | Broadcom **BCM6855x**（`brcm,bcm96855`） | kernel 构建主机名 + U-Boot 字符串 |
 | CPU | 3 × ARMv7 Cortex-A7（part 0xc07 rev 5），NEON/VFPv4 | `/proc/cpuinfo` |
 | 内存 | 512 MiB（MemTotal 507,928 kB） | `/proc/meminfo` |
