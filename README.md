@@ -1,3 +1,7 @@
+# 不想搞了，有没有想接手的大佬，纯AI跑的，初步能跑了
+
+![示例图片](https://github.com/hanlihanshaobo/HG3142F-openwrt/blob/main/%E4%B8%BB%E9%A1%B5.png)
+
 # HG3142F-openwrt
 
 ![build](https://github.com/hanlihanshaobo/HG3142F-openwrt/actions/workflows/build.yml/badge.svg)
