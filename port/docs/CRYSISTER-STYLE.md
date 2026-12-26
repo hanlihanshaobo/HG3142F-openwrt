@@ -107,8 +107,8 @@
 **Runner ISA 兼容性（2026-12-27 实测分析）**：
 用作者的 `rnr-asm.py disasm` 直接反汇编 6855 厂商标 `runner_fw_0.c`（8192 字，BE）：
 `2830 PROVEN / 2162 UNVERIFIED`（~57% 指令被其已证指令集识别），
-操作数格式（rA/rB/立即数）解出的 `and/or/add/bset` 序列合理，
-0x08/0x0a/0x0e/0x26/0xaa 等操作码是其工具尚未覆盖的扩展。
+操作数格式（rA/rB/立即数）解出的 `and/or/add/bset` 序列合理；
+未识别部分多数落在同一操作码的其它寻址/子类型变体上（如 opcode 42：264 已证 / 554 未证）。
 → **6855 的 Runner 与 GEN4 (v41) 高度同源**，但需补全指令表才能写 6855 的微码。
 （证据脚本：`tools/rnr_isa_probe.py`，见 `port/docs/XRDP-6855-PLAN.md`。）
 

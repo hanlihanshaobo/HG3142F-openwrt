@@ -45,7 +45,10 @@ crysister 在 BCM6856 上的做法证明另一条路可行：
   `rnr-asm.py disasm` 直接解：
   - 2830 条命中 `[PROVEN]`，2162 条 `[UNVERIFIED]`（57%）
   - `0x08000021` 等重复字、`and/or/bset` 序列解码合理
-  - 未识别操作码：0x08、0x0a、0x0e、0x26、0xaa 等（作者工具未收录）
+  - 未识别部分多数是同一操作码的其它寻址/子类型变体：
+    opcode 42 = 264 已证 / 554 未证，opcode 2 = 144 / 131，
+    opcode 14 = 0 / 658，opcode 15 = 0 / 218，opcode 3 = 0 / 187
+    （opcode = 字的高 6 位）
 - **判断**：6855 Runner 与 GEN4 (v41) 同源，但指令表不全。
   下一步要拿 `vrnr.bin` / `rdd_runner_labels.h` 与反汇编对照，补齐指令表。
 
