@@ -1,0 +1,29 @@
+From: TEWA-1108V OpenWrt Port
+Subject: [PATCH] spi: bcm63xx-hsspi: honor brcm,no-clk-gate for internal ISI bridge
+
+Broadcom BCM6856/BCA SoCs route HSSPI CS7 internally to the PCM/ISI
+bridge for Silicon Labs Si32192-FM1 SLIC control. Like the vendor
+bcm63xx_hsspi driver, honor the per-device DT property "brcm,no-clk-gate"
+by clearing GLOBAL_CTRL_CLK_GATE_SSOFF (BIT 16) in HSSPI_GLOBAL_CTRL_REG
+when clocking that SPI target, and keeping it set for normal SPI targets.
+
+Signed-off-by: TEWA-1108V OpenWrt Port
+---
+ drivers/spi/spi-bcm63xx-hsspi.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+--- a/drivers/spi/spi-bcm63xx-hsspi.c
++++ b/drivers/spi/spi-bcm63xx-hsspi.c
+@@ -461,6 +461,12 @@ static void bcm63xx_hsspi_set_clk(struct
+ 	reg &= ~GLOBAL_CTRL_CLK_POLARITY;
+ 	if (spi->mode & SPI_CPOL)
+ 		reg |= GLOBAL_CTRL_CLK_POLARITY;
++
++	if (of_property_read_bool(spi->dev.of_node, "brcm,no-clk-gate"))
++		reg &= ~GLOBAL_CTRL_CLK_GATE_SSOFF;
++	else
++		reg |= GLOBAL_CTRL_CLK_GATE_SSOFF;
++
+ 	__raw_writel(reg, bs->regs + HSSPI_GLOBAL_CTRL_REG);
+ 	mutex_unlock(&bs->bus_mutex);
+ }

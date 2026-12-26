@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0
+config BCM6856_XRDP
+	tristate "Broadcom BCM6856 XRDP host-channel Ethernet support"
+	depends on OF && (ARCH_BCMBCA || COMPILE_TEST)
+	select PHYLIB
+	select OF_MDIO
+	select MDIO_DEVICE
+	select FW_LOADER
+	help
+	  Pure open-source Ethernet driver for Broadcom BCM6856 (BCM68560_B1)
+	  devices such as the Tianyi TEWA-1108V. Supports four independent
+	  network interfaces (eth0 2.5G via SGMIIPLUS2 + Motorcomm YT8821C,
+	  eth1..eth3 1G via internal QEGPHY), Clause 22/45 MDIO5 with internal
+	  and external master routing, adaptive hrtimer + NAPI RX polling,
+	  ethtool MIB statistics, and debugfs/sysfs hardware introspection.
+
+	  Contains zero proprietary binary blobs. Attaches cleanly to an
+	  already-initialized XRDP Core 0 left running by U-Boot, or loads an
+	  optional open-source assembled bcm6856/rnr_host_bridge.bin firmware
+	  via request_firmware() on cold start.

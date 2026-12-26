@@ -1,0 +1,19 @@
+#!/bin/sh
+
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+board=$(board_name)
+
+case "$board" in
+tianyi,tewa-1108v|\
+ty,tewa-1108v)
+	ucidef_set_led_netdev "lan5" "LAN5 2.5G" "green:lan5" "eth0" "link tx rx"
+	ucidef_set_led_default "power" "POWER" "green:power" "1"
+	;;
+esac
+
+board_config_flush
+
+exit 0
