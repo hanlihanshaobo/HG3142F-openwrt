@@ -99,7 +99,30 @@ USB 串口模块、r8169、realtek、hwmon、nft/ppp 全部正常加载（内核
 U-Boot 启动日志里出现 `Chip ID: BCM68552C_A1` 与厂商 `XRDP Ethernet driver initialize`
 （`bcmbca_xrdp_init: Restore HW configuration` / `xrdp_leds_init Port 0..3 configured`）。
 
-## 6. 约束
+## 6. M1 实机结果（2026-12-27，CI run 51987541350）
+
+刷入 bootfs1 = `bootfs1-6.18.60-m1.fit`（9,803,768 B，sha256 `71bd4eb4…`，由
+`fit_rebuild_slim.py` 从 CI `zImage-nodtb` 6,669,696 B + DTB 8,528 B 重建）。
+
+只读探测结果（`test_logs/6.18-xrdp-m1-boot.log`）：
+
+- **CPU ring 描述符表（0x82703000）**：16 项全 0 —— U-Boot 的 XRDP 初始化没有建立 host CPU ring。
+- **RNR 6 核**：只有 Core 0 被 U-Boot 配置过：
+
+  | core | gctl | gen | ddr | psram | pc |
+  |---|---|---|---|---|---|
+  | 0 | `0101f301` | `0043003d` | `00800000` | `00000820` | `000000f4` |
+  | 1..5 | `0101f300` | `00430000` | 0 | 0 | `00001ffe`（空闲） |
+
+  （Core 0 的值与之前从 U-Boot access log 记录到的写入一致：gen `0x0043003d`、
+  ddr `0x00800000`、psram `0x00000820`。Runner 微码未由 U-Boot 装载。）
+- **MDIO_V1（0xff802060）**：C22 读成功；PHY addr 1..4 均返回
+  `id=0xae025371 bmsr=0x79c9`，addr 6 返回 `id=0x0143bff0 bmsr=0x0109`。
+  - 4 个 EGPHY 的 id 相同（`0xae02:0x5371`）是正常（同型号），但 bmsr 也完全相同需确认
+    是否 MDIO 地址字段/PHY 映射与预期一致（当前有线口在 lan1，理论上只有一个口 link up）。
+- 驱动 probe 正常、无 panic；6.18 其余功能（r8169 eth0、rootfs、串口）照常。
+
+## 7. 约束
 
 - 新驱动全部 `GPL-2.0-or-later` + SPDX，纯源码，`files-6.18` 下。
 - 不修改 `vendor/` 与 bootfs 路径；先保证 6.18 能继续从 NAND 启动、2.5G 可用。
