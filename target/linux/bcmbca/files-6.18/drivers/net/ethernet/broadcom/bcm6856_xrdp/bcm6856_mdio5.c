@@ -13,9 +13,9 @@
  * without acquiring mii_bus->mdio_lock, keeping all hardware access atomic.
  */
 
-#include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/of_mdio.h>
 #include <linux/phy.h>
@@ -23,14 +23,19 @@
 
 #include "bcm6856_xrdp.h"
 
-#define MDIO5_POLL_MAX_TRIES	2000
-#define MDIO5_POLL_DELAY_US	10
+#define MDIO5_POLL_SLEEP_US	10
+#define MDIO5_POLL_TIMEOUT_US	20000
 
 static void bcm6856_mdio5_configure(struct bcm6856_mdio5 *mdio, int phy,
-				    bool c22)
+				    bool c22, int master_override)
 {
-	u32 master = (mdio->ext_phy_mask & BIT(phy & 0x1f)) ? 1U : 0U;
+	u32 master;
 	u32 cfg;
+
+	if (master_override >= 0)
+		master = master_override ? 1U : 0U;
+	else
+		master = (mdio->ext_phy_mask & BIT(phy & 0x1f)) ? 1U : 0U;
 
 	if (mdio->cur_master != master) {
 		writel_relaxed(master, mdio->aux);
@@ -49,22 +54,19 @@ static void bcm6856_mdio5_configure(struct bcm6856_mdio5 *mdio, int phy,
 
 static int bcm6856_mdio5_wait(struct bcm6856_mdio5 *mdio, bool check_read_fail)
 {
-	int i;
+	u32 v;
+	int ret;
 
-	for (i = 0; i < MDIO5_POLL_MAX_TRIES; i++) {
-		u32 v = readl_relaxed(mdio->base + BCM6856_MDIO_CMD);
-
-		if (!(v & BCM6856_MDIO_CMD_START_BUSY)) {
-			if (check_read_fail && (v & BCM6856_MDIO_CMD_READ_FAIL)) {
-				writel_relaxed(0, mdio->base + BCM6856_MDIO_CMD);
-				return -EIO;
-			}
-			return 0;
-		}
-		udelay(MDIO5_POLL_DELAY_US);
+	ret = readl_poll_timeout(mdio->base + BCM6856_MDIO_CMD, v,
+				 !(v & BCM6856_MDIO_CMD_START_BUSY),
+				 MDIO5_POLL_SLEEP_US, MDIO5_POLL_TIMEOUT_US);
+	if (ret)
+		return ret;
+	if (check_read_fail && (v & BCM6856_MDIO_CMD_READ_FAIL)) {
+		writel_relaxed(0, mdio->base + BCM6856_MDIO_CMD);
+		return -EIO;
 	}
-
-	return -ETIMEDOUT;
+	return 0;
 }
 
 static u32 bcm6856_mdio5_cmd(u32 op, int phy, int dev_or_reg, u16 data)
@@ -76,7 +78,8 @@ static u32 bcm6856_mdio5_cmd(u32 op, int phy, int dev_or_reg, u16 data)
 	       (u32)data;
 }
 
-int bcm6856_mdio5_read_c22(struct bcm6856_mdio5 *mdio, int phy, int reg)
+static int __bcm6856_mdio5_read_c22(struct bcm6856_mdio5 *mdio, int phy,
+				    int reg, int master_override)
 {
 	int ret;
 
@@ -84,7 +87,7 @@ int bcm6856_mdio5_read_c22(struct bcm6856_mdio5 *mdio, int phy, int reg)
 		return -EINVAL;
 
 	mutex_lock(&mdio->lock);
-	bcm6856_mdio5_configure(mdio, phy, true);
+	bcm6856_mdio5_configure(mdio, phy, true, master_override);
 	writel_relaxed(bcm6856_mdio5_cmd(BCM6856_MDIO_OP_RD_C22, phy, reg, 0),
 		       mdio->base + BCM6856_MDIO_CMD);
 	ret = bcm6856_mdio5_wait(mdio, true);
@@ -95,8 +98,8 @@ int bcm6856_mdio5_read_c22(struct bcm6856_mdio5 *mdio, int phy, int reg)
 	return ret;
 }
 
-int bcm6856_mdio5_write_c22(struct bcm6856_mdio5 *mdio, int phy, int reg,
-			    u16 val)
+static int __bcm6856_mdio5_write_c22(struct bcm6856_mdio5 *mdio, int phy,
+				     int reg, u16 val, int master_override)
 {
 	int ret;
 
@@ -104,7 +107,7 @@ int bcm6856_mdio5_write_c22(struct bcm6856_mdio5 *mdio, int phy, int reg,
 		return -EINVAL;
 
 	mutex_lock(&mdio->lock);
-	bcm6856_mdio5_configure(mdio, phy, true);
+	bcm6856_mdio5_configure(mdio, phy, true, master_override);
 	writel_relaxed(bcm6856_mdio5_cmd(BCM6856_MDIO_OP_WR, phy, reg, val),
 		       mdio->base + BCM6856_MDIO_CMD);
 	ret = bcm6856_mdio5_wait(mdio, false);
@@ -113,8 +116,8 @@ int bcm6856_mdio5_write_c22(struct bcm6856_mdio5 *mdio, int phy, int reg,
 	return ret;
 }
 
-int bcm6856_mdio5_read_c45(struct bcm6856_mdio5 *mdio, int phy, int devad,
-			   int reg)
+static int __bcm6856_mdio5_read_c45(struct bcm6856_mdio5 *mdio, int phy,
+				    int devad, int reg, int master_override)
 {
 	int ret;
 
@@ -123,7 +126,7 @@ int bcm6856_mdio5_read_c45(struct bcm6856_mdio5 *mdio, int phy, int devad,
 		return -EINVAL;
 
 	mutex_lock(&mdio->lock);
-	bcm6856_mdio5_configure(mdio, phy, false);
+	bcm6856_mdio5_configure(mdio, phy, false, master_override);
 
 	/* Step 1: Clause 45 address cycle */
 	writel_relaxed(bcm6856_mdio5_cmd(BCM6856_MDIO_OP_C45_ADDR, phy, devad,
@@ -145,8 +148,9 @@ out:
 	return ret;
 }
 
-int bcm6856_mdio5_write_c45(struct bcm6856_mdio5 *mdio, int phy, int devad,
-			    int reg, u16 val)
+static int __bcm6856_mdio5_write_c45(struct bcm6856_mdio5 *mdio, int phy,
+				     int devad, int reg, u16 val,
+				     int master_override)
 {
 	int ret;
 
@@ -155,7 +159,7 @@ int bcm6856_mdio5_write_c45(struct bcm6856_mdio5 *mdio, int phy, int devad,
 		return -EINVAL;
 
 	mutex_lock(&mdio->lock);
-	bcm6856_mdio5_configure(mdio, phy, false);
+	bcm6856_mdio5_configure(mdio, phy, false, master_override);
 
 	/* Step 1: Clause 45 address cycle */
 	writel_relaxed(bcm6856_mdio5_cmd(BCM6856_MDIO_OP_C45_ADDR, phy, devad,
@@ -175,26 +179,62 @@ out:
 	return ret;
 }
 
+int bcm6856_mdio5_read_c22(struct bcm6856_mdio5 *mdio, int phy, int reg)
+{
+	return __bcm6856_mdio5_read_c22(mdio, phy, reg, -1);
+}
+
+int bcm6856_mdio5_write_c22(struct bcm6856_mdio5 *mdio, int phy, int reg,
+			    u16 val)
+{
+	return __bcm6856_mdio5_write_c22(mdio, phy, reg, val, -1);
+}
+
+int bcm6856_mdio5_read_c45(struct bcm6856_mdio5 *mdio, int phy, int devad,
+			   int reg)
+{
+	return __bcm6856_mdio5_read_c45(mdio, phy, devad, reg, -1);
+}
+
+int bcm6856_mdio5_write_c45(struct bcm6856_mdio5 *mdio, int phy, int devad,
+			    int reg, u16 val)
+{
+	return __bcm6856_mdio5_write_c45(mdio, phy, devad, reg, val, -1);
+}
+
+static inline int bcm6856_mii_bus_master(struct mii_bus *bus)
+{
+	struct bcm6856_mdio5 *mdio = bus->priv;
+
+	if (mdio->ext_mii_bus)
+		return (bus == mdio->ext_mii_bus) ? 1 : 0;
+	return -1;
+}
+
 static int bcm6856_mii_read(struct mii_bus *bus, int addr, int regnum)
 {
-	return bcm6856_mdio5_read_c22(bus->priv, addr, regnum);
+	return __bcm6856_mdio5_read_c22(bus->priv, addr, regnum,
+					bcm6856_mii_bus_master(bus));
 }
 
 static int bcm6856_mii_write(struct mii_bus *bus, int addr, int regnum, u16 val)
 {
-	return bcm6856_mdio5_write_c22(bus->priv, addr, regnum, val);
+	return __bcm6856_mdio5_write_c22(bus->priv, addr, regnum, val,
+					 bcm6856_mii_bus_master(bus));
 }
 
 static int bcm6856_mii_read_c45(struct mii_bus *bus, int addr, int devnum,
 				int regnum)
 {
-	return bcm6856_mdio5_read_c45(bus->priv, addr, devnum, regnum);
+	return __bcm6856_mdio5_read_c45(bus->priv, addr, devnum, regnum,
+					bcm6856_mii_bus_master(bus));
 }
 
 static int bcm6856_mii_write_c45(struct mii_bus *bus, int addr, int devnum,
 				 int regnum, u16 val)
 {
-	return bcm6856_mdio5_write_c45(bus->priv, addr, devnum, regnum, val);
+	return __bcm6856_mdio5_write_c45(bus->priv, addr, devnum, regnum, val,
+					 bcm6856_mii_bus_master(bus));
 }
 
 static struct mii_bus *bcm6856_mdio5_alloc_bus(struct bcm6856_xrdp_priv *priv,
@@ -269,7 +309,7 @@ int bcm6856_mdio5_init(struct bcm6856_xrdp_priv *priv,
 
 	/* Force initial master=0 & C22 clock config before any PHY access */
 	mutex_lock(&mdio->lock);
-	bcm6856_mdio5_configure(mdio, 1, true);
+	bcm6856_mdio5_configure(mdio, 1, true, 0);
 	mutex_unlock(&mdio->lock);
 
 	if (mdio_np || (!mdio_int_np && !mdio_ext_np)) {

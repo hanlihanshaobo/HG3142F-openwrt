@@ -428,6 +428,14 @@ static void bcm6856_unimac_config_link(struct bcm6856_xrdp_priv *priv,
 	wmb();
 }
 
+static inline void bcm6856_fpm_free_token(struct bcm6856_xrdp_priv *priv,
+					  u32 fpm_idx, u32 len)
+{
+	writel_relaxed(BIT(31) | ((fpm_idx & 0xffffU) << 12) | (len & 0xfffU),
+		       priv->fpm + BCM6856_FPM_ALLOC_POOL2);
+	wmb();
+}
+
 /* ------------------------------------------------------------------
  * Optional pure-source Runner Core 0 firmware loader
  * ------------------------------------------------------------------ */
@@ -574,20 +582,29 @@ int bcm6856_xrdp_load_rnr_fw_name(struct bcm6856_xrdp_priv *priv,
 	bcm6856_be32_write(0x0308U << 16,
 			   priv->bbh + BCM6856_RNR_CNTXT_REG(1, 16));
 
-	/* Flush any pending RX ring descriptors so Thread 0 starts on a clean ring */
-	for (i = 0; i < BCM6856_BBH_RX_RING_ENTRIES; i++) {
-		void __iomem *e = priv->bbh + BCM6856_BBH_RX_RING + i * 16U;
+	/* Flush any pending RX ring descriptors & free their SBPM chains */
+	bcm6856_bbh_rx_flush(priv);
 
-		writel_relaxed(0, e + 0x0c);
-		writel_relaxed(0, e + 0x08);
-		writel_relaxed(0, e + 0x00);
-		writel_relaxed(0, e + 0x04);
-	}
-
-	/* Zero 64-slot Host TX ring (0x0c00..0x0fff) and configure Phase A host channel */
+	/* Reclaim any stranded FPM/SBPM descriptors before zeroing 64-slot Host TX ring */
 	for (i = 0; i < BCM6856_BBH_HOST_TX_ENTRIES; i++) {
 		void __iomem *e = priv->bbh + BCM6856_BBH_HOST_TX_RING + i * 16U;
+		u32 w1 = bcm6856_be32_read(e + 0x00);
 
+		if (w1 != 0U) {
+			u32 w3 = bcm6856_be32_read(e + 0x0c);
+
+			if (w3 & BIT(30)) {
+				u16 bn0 = w3 & BCM6856_SBPM_BN_MASK;
+
+				if (bn0 < BCM6856_SBPM_NULL)
+					bcm6856_sbpm_free(priv, bn0);
+			} else if (priv->fpm_tx_ready && priv->fpm) {
+				u32 len = w1 & 0x3fffU;
+
+				bcm6856_fpm_free_token(priv, w3 & 0xffffU,
+						       len ? len : 64U);
+			}
+		}
 		writel_relaxed(0, e + 0x00);
 		writel_relaxed(0, e + 0x04);
 		writel_relaxed(0, e + 0x08);
@@ -789,14 +806,17 @@ static bool bcm6856_rx_has_pending(struct bcm6856_xrdp_priv *priv)
 	u32 start = priv->rx_idx & 0xffU;
 	int tries, limit = priv->rx_synced ? 1 : BCM6856_BBH_RX_RING_ENTRIES;
 
-	if (READ_ONCE(priv->rx_c3_active) && priv->rx_c3_mem) {
-		u32 c3_idx = READ_ONCE(priv->rx_c3_cons) & 127U;
+	if (READ_ONCE(priv->rx_c3_active)) {
+		smp_rmb();
+		if (priv->rx_c3_mem) {
+			u32 c3_idx = READ_ONCE(priv->rx_c3_cons) & 127U;
 
-		if (bcm6856_be32_read(priv->rx_c3_mem + 0x0800U + (c3_idx << 4) + 0x04U))
-			return true;
-		/* Avoid 64 uncached UBUS MMIO reads on legacy ring once Core 3 is active */
-		if (likely(!READ_ONCE(priv->rx_c3_legacy_flush)))
-			return false;
+			if (bcm6856_be32_read(priv->rx_c3_mem + 0x0800U + (c3_idx << 4) + 0x04U))
+				return true;
+			/* Avoid 64 uncached UBUS MMIO reads on legacy ring once Core 3 is active */
+			if (likely(!READ_ONCE(priv->rx_c3_legacy_flush)))
+				return false;
+		}
 	}
 	for (tries = 0; tries < limit; tries++) {
 		u32 idx = (start + (u32)tries * 4U) & 0xffU;
@@ -862,9 +882,6 @@ static u8 bcm6856_classify_tx_queue(const struct sk_buff *skb)
 	}
 	return skb->mark ? 1 : 2;
 }
-
-static inline void bcm6856_fpm_free_token(struct bcm6856_xrdp_priv *priv,
-					  u32 fpm_idx, u32 len);
 
 /* Drain FPM tokens RED-dropped by Core 1 hardware CNPL trTCM policer (0 leaks!) */
 static void bcm6856_tx_c1_drain_red_locked(struct bcm6856_xrdp_priv *priv)
@@ -980,7 +997,7 @@ static void bcm6856_dpi_tap_raw(struct bcm6856_xrdp_priv *priv, u8 src_port,
 		if (pay_len > 0U)
 			memcpy(slot + 16U, data + pay_off, pay_len);
 		if (pay_len < 240U)
-			memset(slot + 16U + pay_len, 0, min_t(u32, 240U - pay_len, 8U));
+			memset(slot + 16U + pay_len, 0, 240U - pay_len);
 		dma_wmb();
 		priv->dpi_c2_prod = prod + 1U;
 		priv->dpi_c2_tapped++;
@@ -1005,11 +1022,14 @@ static inline void bcm6856_ier_update(struct bcm6856_xrdp_priv *priv,
 
 static bool bcm6856_rx_q1_has_pending(struct bcm6856_xrdp_priv *priv)
 {
-	if (READ_ONCE(priv->rx_c7_active) && priv->rx_c7_mem) {
-		u32 c7_idx = READ_ONCE(priv->rx_c7_cons) & 127U;
+	if (READ_ONCE(priv->rx_c7_active)) {
+		smp_rmb();
+		if (priv->rx_c7_mem) {
+			u32 c7_idx = READ_ONCE(priv->rx_c7_cons) & 127U;
 
-		if (bcm6856_be32_read(priv->rx_c7_mem + 0x0800U + (c7_idx << 4) + 0x04U))
-			return true;
+			if (bcm6856_be32_read(priv->rx_c7_mem + 0x0800U + (c7_idx << 4) + 0x04U))
+				return true;
+		}
 	}
 	return false;
 }
@@ -1069,11 +1089,13 @@ static int bcm6856_rx_poll_q1(struct napi_struct *napi, int budget)
 		int bmax = min_t(int, BCM6856_RX_BATCH_MAX, budget - work_done);
 		int bi;
 
-		if (unlikely(!READ_ONCE(priv->rx_c7_active) ||
-			     !priv->rx_c7_mem || !priv->rx_c7_ddr_va))
+		if (unlikely(!READ_ONCE(priv->rx_c7_active)))
+			break;
+		smp_rmb();
+		if (unlikely(!priv->rx_c7_mem || !priv->rx_c7_ddr_va))
 			break;
 
-		while (bcnt < bmax) {
+		while (c7_drained < bmax) {
 			u32 cidx = priv->rx_c7_cons & 127U;
 			void __iomem *e = priv->rx_c7_mem + 0x0800U + (cidx << 4);
 			u32 w1 = bcm6856_be32_read(e + 0x04U);
@@ -1101,7 +1123,7 @@ static int bcm6856_rx_poll_q1(struct napi_struct *napi, int budget)
 							off + 2U;
 					u8 *dst = skb_put(skb, len);
 
-					dma_sync_single_for_cpu(priv->dev,
+					dma_sync_single_for_cpu(priv->rx_c7_dma_dev ?: priv->dev,
 								priv->rx_c7_ddr_pa + off,
 								ALIGN(len + 2U, 64U),
 								DMA_FROM_DEVICE);
@@ -1135,11 +1157,15 @@ static int bcm6856_rx_poll_q1(struct napi_struct *napi, int budget)
 				u64_stats_update_end(&port->rx_q1_stats.syncp);
 			}
 
-			dma_wmb();
+			/* Full dma_mb() orders DDR buffer reads before releasing slot to Core 7 */
+			dma_mb();
 			writel_relaxed(0U, e + 0x04U);
 			priv->rx_c7_cons = (cidx + 1U) & 127U;
 			c7_drained++;
 		}
+
+		/* Count dropped/invalid descriptors toward budget so OOM/closed-port floods yield */
+		work_done += c7_drained - bcnt;
 
 		if (c7_drained > 0) {
 			wmb();
@@ -1163,7 +1189,7 @@ static int bcm6856_rx_poll_q1(struct napi_struct *napi, int budget)
 			work_done++;
 		}
 
-		if (c7_drained == 0)
+		if (c7_drained < bmax)
 			break;
 	}
 
@@ -1206,92 +1232,96 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 		 * 128-slot Cacheable DDR Completion Ring with single-pass fused
 		 * csum_partial_copy_nocheck and ZERO SBPM_NEXT / PSRAM / SBPM_FREE MMIO!
 		 */
-		if (READ_ONCE(priv->rx_c3_active) && priv->rx_c3_mem &&
-		    priv->rx_c3_ddr_va) {
-			while (bcnt < bmax) {
-				u32 cidx = priv->rx_c3_cons & 127U;
-				void __iomem *e = priv->rx_c3_mem + 0x0800U + (cidx << 4);
-				u32 w1 = bcm6856_be32_read(e + 0x04U);
-				u32 slot, w2, len, raw_src;
-				struct bcm6856_port *port;
-				struct sk_buff *skb;
+		if (READ_ONCE(priv->rx_c3_active)) {
+			smp_rmb();
+			if (priv->rx_c3_mem && priv->rx_c3_ddr_va) {
+				while (c3_drained < bmax) {
+					u32 cidx = priv->rx_c3_cons & 127U;
+					void __iomem *e = priv->rx_c3_mem + 0x0800U + (cidx << 4);
+					u32 w1 = bcm6856_be32_read(e + 0x04U);
+					u32 slot, w2, len, raw_src;
+					struct bcm6856_port *port;
+					struct sk_buff *skb;
 
-				if (!w1)
-					break;
-				dma_rmb();
-				slot = bcm6856_be32_read(e + 0x00U) & 127U;
-				w2 = bcm6856_be32_read(e + 0x08U);
-				dma_rmb();
-				len = (w1 >> 2) & 0x3fffU;
-				raw_src = (w2 >> 25) & 0x3fU;
-				priv->src_port_hits[raw_src]++;
+					if (!w1)
+						break;
+					dma_rmb();
+					slot = bcm6856_be32_read(e + 0x00U) & 127U;
+					w2 = bcm6856_be32_read(e + 0x08U);
+					dma_rmb();
+					len = (w1 >> 2) & 0x3fffU;
+					raw_src = (w2 >> 25) & 0x3fU;
+					priv->src_port_hits[raw_src]++;
 
-				port = bcm6856_map_src_port(priv, raw_src, slot, w2);
-				if (likely(len > 0 && len <= BCM6856_MAX_FRAME &&
-					   port && READ_ONCE(port->opened))) {
-					skb = napi_alloc_skb(napi, len);
-					if (likely(skb)) {
-						size_t off = (size_t)slot << 11;
-						const u8 *src = (const u8 *)priv->rx_c3_ddr_va +
-								off + 2U;
-						u8 *dst = skb_put(skb, len);
+					port = bcm6856_map_src_port(priv, raw_src, slot, w2);
+					if (likely(len > 0 && len <= BCM6856_MAX_FRAME &&
+						   port && READ_ONCE(port->opened))) {
+						skb = napi_alloc_skb(napi, len);
+						if (likely(skb)) {
+							size_t off = (size_t)slot << 11;
+							const u8 *src = (const u8 *)priv->rx_c3_ddr_va +
+									off + 2U;
+							u8 *dst = skb_put(skb, len);
 
-						/* Invalidate clean cache lines for fresh Core 3 DMA write */
-						dma_sync_single_for_cpu(priv->dev,
-									priv->rx_c3_ddr_pa + off,
-									ALIGN(len + 2U, 64U),
-									DMA_FROM_DEVICE);
-						if (likely((port->ndev->features & NETIF_F_RXCSUM) &&
-							   len > ETH_HLEN)) {
-							memcpy(dst, src, ETH_HLEN);
-							skb->csum = csum_partial_copy_nocheck(
-								src + ETH_HLEN,
-								dst + ETH_HLEN,
-								len - ETH_HLEN);
-							skb->ip_summed = CHECKSUM_COMPLETE;
+							/* Invalidate clean cache lines for fresh Core 3 DMA write */
+							dma_sync_single_for_cpu(priv->rx_c3_dma_dev ?: priv->dev,
+										priv->rx_c3_ddr_pa + off,
+										ALIGN(len + 2U, 64U),
+										DMA_FROM_DEVICE);
+							if (likely((port->ndev->features & NETIF_F_RXCSUM) &&
+								   len > ETH_HLEN)) {
+								memcpy(dst, src, ETH_HLEN);
+								skb->csum = csum_partial_copy_nocheck(
+									src + ETH_HLEN,
+									dst + ETH_HLEN,
+									len - ETH_HLEN);
+								skb->ip_summed = CHECKSUM_COMPLETE;
+							} else {
+								memcpy(dst, src, len);
+							}
+							if (unlikely(w2 & BIT(23)))
+								skb->priority = BCM6856_TCAM_SKB_PRIO_MAGIC |
+										((w2 >> 21) & 3U);
+							batch_skbs[bcnt] = skb;
+							batch_ports[bcnt] = port;
+							batch_lens[bcnt] = len;
+							bcnt++;
+							priv->rx_c3_pkts++;
 						} else {
-							memcpy(dst, src, len);
+							u64_stats_update_begin(&port->rx_stats.syncp);
+							u64_stats_inc(&port->rx_stats.rx_dropped);
+							u64_stats_update_end(&port->rx_stats.syncp);
 						}
-						if (unlikely(w2 & BIT(23)))
-							skb->priority = BCM6856_TCAM_SKB_PRIO_MAGIC |
-									((w2 >> 21) & 3U);
-						batch_skbs[bcnt] = skb;
-						batch_ports[bcnt] = port;
-						batch_lens[bcnt] = len;
-						bcnt++;
-						priv->rx_c3_pkts++;
-					} else {
-						u64_stats_update_begin(&port->stats.syncp);
-						u64_stats_inc(&port->stats.rx_dropped);
-						u64_stats_update_end(&port->stats.syncp);
+					} else if (port) {
+						u64_stats_update_begin(&port->rx_stats.syncp);
+						u64_stats_inc(&port->rx_stats.rx_dropped);
+						u64_stats_update_end(&port->rx_stats.syncp);
 					}
-				} else if (port) {
-					u64_stats_update_begin(&port->stats.syncp);
-					u64_stats_inc(&port->stats.rx_dropped);
-					u64_stats_update_end(&port->stats.syncp);
-				}
 
-				/* Release slot back to Core 3 AFTER copying out of DDR buffer */
-				dma_wmb();
-				writel_relaxed(0U, e + 0x04U);
-				priv->rx_c3_cons = (cidx + 1U) & 127U;
-				c3_drained++;
-			}
-			/* Pipeline-wake Core 3 immediately so it refills freed slots while CPU runs GRO */
-			if (c3_drained > 0) {
-				wmb();
-				writel_relaxed(0U, priv->xrdp + 0x3004U);
+					/* Full dma_mb() orders DDR buffer reads before releasing slot to Core 3 */
+					dma_mb();
+					writel_relaxed(0U, e + 0x04U);
+					priv->rx_c3_cons = (cidx + 1U) & 127U;
+					c3_drained++;
+				}
+				/* Count dropped/invalid descriptors toward budget so OOM/closed-port floods yield */
+				work_done += c3_drained - bcnt;
+				/* Pipeline-wake Core 3 immediately so it refills freed slots while CPU runs GRO */
+				if (c3_drained > 0) {
+					wmb();
+					writel_relaxed(0U, priv->xrdp + 0x3004U);
+				}
 			}
 		}
 
 		/* Drain Core 0 legacy SBPM ring ONLY when Core 3 is off (or during 2-pass enable flush) */
-		if (bcnt < bmax &&
+		if (work_done + bcnt < budget && bcnt < BCM6856_RX_BATCH_MAX &&
 		    (!READ_ONCE(priv->rx_c3_active) || READ_ONCE(priv->rx_c3_legacy_flush))) {
 		if (READ_ONCE(priv->rx_c3_legacy_flush))
 			WRITE_ONCE(priv->rx_c3_legacy_flush,
 				   READ_ONCE(priv->rx_c3_legacy_flush) - 1U);
 		spin_lock_bh(&priv->hw_lock);
-		while (bcnt < bmax) {
+		while (bcnt < BCM6856_RX_BATCH_MAX && work_done + bcnt < budget) {
 			struct bcm6856_port *port = NULL;
 			struct sk_buff *skb = NULL;
 			u32 start = priv->rx_idx & 0xffU;
@@ -1343,9 +1373,9 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 					if (first_bn < BCM6856_SBPM_NULL)
 						bcm6856_sbpm_free_async(priv, (u16)first_bn);
 					if (port) {
-						u64_stats_update_begin(&port->stats.syncp);
-						u64_stats_inc(&port->stats.rx_dropped);
-						u64_stats_update_end(&port->stats.syncp);
+						u64_stats_update_begin(&port->rx_stats.syncp);
+						u64_stats_inc(&port->rx_stats.rx_dropped);
+						u64_stats_update_end(&port->rx_stats.syncp);
 					}
 					break;
 				}
@@ -1354,9 +1384,9 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 				skb = napi_alloc_skb(napi, len);
 				if (unlikely(!skb)) {
 					bcm6856_sbpm_free_async(priv, (u16)first_bn);
-					u64_stats_update_begin(&port->stats.syncp);
-					u64_stats_inc(&port->stats.rx_dropped);
-					u64_stats_update_end(&port->stats.syncp);
+					u64_stats_update_begin(&port->rx_stats.syncp);
+					u64_stats_inc(&port->rx_stats.rx_dropped);
+					u64_stats_update_end(&port->rx_stats.syncp);
 					break;
 				}
 
@@ -1367,9 +1397,9 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 				if (unlikely(ret)) {
 					dev_kfree_skb_any(skb);
 					skb = NULL;
-					u64_stats_update_begin(&port->stats.syncp);
-					u64_stats_inc(&port->stats.rx_errors);
-					u64_stats_update_end(&port->stats.syncp);
+					u64_stats_update_begin(&port->rx_stats.syncp);
+					u64_stats_inc(&port->rx_stats.rx_errors);
+					u64_stats_update_end(&port->rx_stats.syncp);
 					break;
 				}
 				if (unlikely(w2 & BIT(23)))
@@ -1414,10 +1444,10 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 			}
 			skb->protocol = eth_type_trans(skb, port->ndev);
 
-			u64_stats_update_begin(&port->stats.syncp);
-			u64_stats_inc(&port->stats.rx_packets);
-			u64_stats_add(&port->stats.rx_bytes, len);
-			u64_stats_update_end(&port->stats.syncp);
+			u64_stats_update_begin(&port->rx_stats.syncp);
+			u64_stats_inc(&port->rx_stats.rx_packets);
+			u64_stats_add(&port->rx_stats.rx_bytes, len);
+			u64_stats_update_end(&port->rx_stats.syncp);
 
 			napi_gro_receive(napi, skb);
 			work_done++;
@@ -1570,7 +1600,8 @@ static int bcm6856_ndo_open(struct net_device *ndev)
 	}
 	mutex_unlock(&priv->state_lock);
 
-	netif_start_queue(ndev);
+	if (!READ_ONCE(priv->tx_pktgen_quiesced))
+		netif_start_queue(ndev);
 	phy_start(port->phydev);
 	return 0;
 }
@@ -1611,14 +1642,6 @@ static int bcm6856_ndo_stop(struct net_device *ndev)
 	return 0;
 }
 
-static inline void bcm6856_fpm_free_token(struct bcm6856_xrdp_priv *priv,
-					  u32 fpm_idx, u32 len)
-{
-	writel_relaxed(BIT(31) | ((fpm_idx & 0xffffU) << 12) | (len & 0xfffU),
-		       priv->fpm + BCM6856_FPM_ALLOC_POOL2);
-	wmb();
-}
-
 static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 					  struct net_device *ndev)
 {
@@ -1636,9 +1659,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 
 	if (unlikely(!READ_ONCE(port->link) || !skb->len ||
 		     skb->len > BCM6856_MAX_FRAME)) {
-		u64_stats_update_begin(&port->stats.syncp);
-		u64_stats_inc(&port->stats.tx_dropped);
-		u64_stats_update_end(&port->stats.syncp);
+		spin_lock_bh(&priv->tx_lock);
+		u64_stats_update_begin(&port->tx_stats.syncp);
+		u64_stats_inc(&port->tx_stats.tx_dropped);
+		u64_stats_update_end(&port->tx_stats.syncp);
+		spin_unlock_bh(&priv->tx_lock);
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
@@ -1658,9 +1683,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 			drop = true;
 		rcu_read_unlock();
 		if (drop) {
-			u64_stats_update_begin(&port->stats.syncp);
-			u64_stats_inc(&port->stats.tx_dropped);
-			u64_stats_update_end(&port->stats.syncp);
+			spin_lock_bh(&priv->tx_lock);
+			u64_stats_update_begin(&port->tx_stats.syncp);
+			u64_stats_inc(&port->tx_stats.tx_dropped);
+			u64_stats_update_end(&port->tx_stats.syncp);
+			spin_unlock_bh(&priv->tx_lock);
 			dev_kfree_skb_any(skb);
 			return NETDEV_TX_OK;
 		}
@@ -1691,8 +1718,12 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 					       ETH_ZLEN - skb->len);
 				dma_wmb();
 
-				/* Tap outbound L7 requests (DNS/TLS/HTTP/QUIC/SSH) to Core 2 DPI */
-				bcm6856_dpi_tap_raw(priv, (u8)port_id, fpm_dst, len);
+				/* Tap outbound L7 requests using cached skb->data (avoid WC fpm_dst read!) */
+				if (likely(skb_headlen(skb) >= min_t(u32, skb->len, 240U)))
+					bcm6856_dpi_tap_raw(priv, (u8)port_id, skb->data,
+							    skb_headlen(skb));
+				else
+					bcm6856_dpi_tap_raw(priv, (u8)port_id, fpm_dst, len);
 
 				spin_lock_bh(&priv->tx_lock);
 				if (likely(priv->tx_core1_active && priv->tx_c1_mem &&
@@ -1721,11 +1752,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 					}
 
 					if (unlikely(i == 400)) {
+						u64_stats_update_begin(&port->tx_stats.syncp);
+						u64_stats_inc(&port->tx_stats.tx_errors);
+						u64_stats_update_end(&port->tx_stats.syncp);
 						spin_unlock_bh(&priv->tx_lock);
 						bcm6856_fpm_free_token(priv, fpm_idx, len);
-						u64_stats_update_begin(&port->stats.syncp);
-						u64_stats_inc(&port->stats.tx_errors);
-						u64_stats_update_end(&port->stats.syncp);
 						dev_kfree_skb_any(skb);
 						return NETDEV_TX_OK;
 					}
@@ -1775,11 +1806,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 					}
 
 					if (unlikely(i == 400)) {
+						u64_stats_update_begin(&port->tx_stats.syncp);
+						u64_stats_inc(&port->tx_stats.tx_errors);
+						u64_stats_update_end(&port->tx_stats.syncp);
 						spin_unlock_bh(&priv->tx_lock);
 						bcm6856_fpm_free_token(priv, fpm_idx, len);
-						u64_stats_update_begin(&port->stats.syncp);
-						u64_stats_inc(&port->stats.tx_errors);
-						u64_stats_update_end(&port->stats.syncp);
 						dev_kfree_skb_any(skb);
 						return NETDEV_TX_OK;
 					}
@@ -1827,11 +1858,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 					}
 
 					if (unlikely(i == 200)) {
+						u64_stats_update_begin(&port->tx_stats.syncp);
+						u64_stats_inc(&port->tx_stats.tx_errors);
+						u64_stats_update_end(&port->tx_stats.syncp);
 						spin_unlock_bh(&priv->tx_lock);
 						bcm6856_fpm_free_token(priv, fpm_idx, len);
-						u64_stats_update_begin(&port->stats.syncp);
-						u64_stats_inc(&port->stats.tx_errors);
-						u64_stats_update_end(&port->stats.syncp);
 						dev_kfree_skb_any(skb);
 						return NETDEV_TX_OK;
 					}
@@ -1857,12 +1888,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 					writel_relaxed(1, priv->xrdp + BCM6856_XRDP_QM_DOORBELL);
 					wmb();
 				}
+				u64_stats_update_begin(&port->tx_stats.syncp);
+				u64_stats_inc(&port->tx_stats.tx_packets);
+				u64_stats_add(&port->tx_stats.tx_bytes, skb->len);
+				u64_stats_update_end(&port->tx_stats.syncp);
 				spin_unlock_bh(&priv->tx_lock);
-
-				u64_stats_update_begin(&port->stats.syncp);
-				u64_stats_inc(&port->stats.tx_packets);
-				u64_stats_add(&port->stats.tx_bytes, skb->len);
-				u64_stats_update_end(&port->stats.syncp);
 
 				dev_consume_skb_any(skb);
 				return NETDEV_TX_OK;
@@ -1875,9 +1905,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 	}
 
 	if (skb_linearize(skb)) {
-		u64_stats_update_begin(&port->stats.syncp);
-		u64_stats_inc(&port->stats.tx_dropped);
-		u64_stats_update_end(&port->stats.syncp);
+		spin_lock_bh(&priv->tx_lock);
+		u64_stats_update_begin(&port->tx_stats.syncp);
+		u64_stats_inc(&port->tx_stats.tx_dropped);
+		u64_stats_update_end(&port->tx_stats.syncp);
+		spin_unlock_bh(&priv->tx_lock);
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
@@ -1903,17 +1935,24 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 		for (i = 0; i < 400; i++) {
 			if (bcm6856_be32_read(slot + 0x00) == 0)
 				break;
+			if (unlikely(priv->tx_doorbell_pending ||
+				     i == 100 || i == 250)) {
+				wmb();
+				writel_relaxed(1, priv->xrdp +
+					       BCM6856_XRDP_QM_DOORBELL);
+				priv->tx_doorbell_pending = 0;
+			}
 			if (i < 100)
 				cpu_relax();
 			else
 				udelay(2);
 		}
 		if (i == 400) {
+			u64_stats_update_begin(&port->tx_stats.syncp);
+			u64_stats_inc(&port->tx_stats.tx_errors);
+			u64_stats_update_end(&port->tx_stats.syncp);
 			spin_unlock(&priv->tx_lock);
 			spin_unlock_bh(&priv->hw_lock);
-			u64_stats_update_begin(&port->stats.syncp);
-			u64_stats_inc(&port->stats.tx_errors);
-			u64_stats_update_end(&port->stats.syncp);
 			dev_kfree_skb_any(skb);
 			return NETDEV_TX_OK;
 		}
@@ -1921,11 +1960,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 		ret = bcm6856_sbpm_alloc_chain(priv, len, 0, src,
 					       &first_bn, &last_bn, &nblk);
 		if (ret) {
+			u64_stats_update_begin(&port->tx_stats.syncp);
+			u64_stats_inc(&port->tx_stats.tx_dropped);
+			u64_stats_update_end(&port->tx_stats.syncp);
 			spin_unlock(&priv->tx_lock);
 			spin_unlock_bh(&priv->hw_lock);
-			u64_stats_update_begin(&port->stats.syncp);
-			u64_stats_inc(&port->stats.tx_dropped);
-			u64_stats_update_end(&port->stats.syncp);
 			dev_kfree_skb_any(skb);
 			return NETDEV_TX_OK;
 		}
@@ -1956,11 +1995,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 		}
 
 		if (i == 200) {
+			u64_stats_update_begin(&port->tx_stats.syncp);
+			u64_stats_inc(&port->tx_stats.tx_errors);
+			u64_stats_update_end(&port->tx_stats.syncp);
 			spin_unlock(&priv->tx_lock);
 			spin_unlock_bh(&priv->hw_lock);
-			u64_stats_update_begin(&port->stats.syncp);
-			u64_stats_inc(&port->stats.tx_errors);
-			u64_stats_update_end(&port->stats.syncp);
 			dev_kfree_skb_any(skb);
 			return NETDEV_TX_OK;
 		}
@@ -1968,11 +2007,11 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 		ret = bcm6856_sbpm_alloc_chain(priv, len, 0, src,
 					       &first_bn, &last_bn, &nblk);
 		if (ret) {
+			u64_stats_update_begin(&port->tx_stats.syncp);
+			u64_stats_inc(&port->tx_stats.tx_dropped);
+			u64_stats_update_end(&port->tx_stats.syncp);
 			spin_unlock(&priv->tx_lock);
 			spin_unlock_bh(&priv->hw_lock);
-			u64_stats_update_begin(&port->stats.syncp);
-			u64_stats_inc(&port->stats.tx_dropped);
-			u64_stats_update_end(&port->stats.syncp);
 			dev_kfree_skb_any(skb);
 			return NETDEV_TX_OK;
 		}
@@ -2001,18 +2040,19 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 			       priv->bbh + BCM6856_BBH_HOST_TX_CNT + port_id);
 	}
 	priv->sbpm_tx_pkts++;
+	priv->tx_doorbell_pending = 0;
 	wmb();
 
 	writel_relaxed(1, priv->xrdp + BCM6856_XRDP_QM_DOORBELL);
 	wmb();
 
+	u64_stats_update_begin(&port->tx_stats.syncp);
+	u64_stats_inc(&port->tx_stats.tx_packets);
+	u64_stats_add(&port->tx_stats.tx_bytes, skb->len);
+	u64_stats_update_end(&port->tx_stats.syncp);
+
 	spin_unlock(&priv->tx_lock);
 	spin_unlock_bh(&priv->hw_lock);
-
-	u64_stats_update_begin(&port->stats.syncp);
-	u64_stats_inc(&port->stats.tx_packets);
-	u64_stats_add(&port->stats.tx_bytes, skb->len);
-	u64_stats_update_end(&port->stats.syncp);
 
 	dev_consume_skb_any(skb);
 	return NETDEV_TX_OK;
@@ -2045,16 +2085,20 @@ static void bcm6856_ndo_get_stats64(struct net_device *ndev,
 	u64 q1_pkts, q1_bytes, q1_drop, q1_err;
 
 	do {
-		start = u64_stats_fetch_begin(&port->stats.syncp);
-		storage->rx_packets = u64_stats_read(&port->stats.rx_packets);
-		storage->rx_bytes = u64_stats_read(&port->stats.rx_bytes);
-		storage->rx_dropped = u64_stats_read(&port->stats.rx_dropped);
-		storage->rx_errors = u64_stats_read(&port->stats.rx_errors);
-		storage->tx_packets = u64_stats_read(&port->stats.tx_packets);
-		storage->tx_bytes = u64_stats_read(&port->stats.tx_bytes);
-		storage->tx_dropped = u64_stats_read(&port->stats.tx_dropped);
-		storage->tx_errors = u64_stats_read(&port->stats.tx_errors);
-	} while (u64_stats_fetch_retry(&port->stats.syncp, start));
+		start = u64_stats_fetch_begin(&port->rx_stats.syncp);
+		storage->rx_packets = u64_stats_read(&port->rx_stats.rx_packets);
+		storage->rx_bytes = u64_stats_read(&port->rx_stats.rx_bytes);
+		storage->rx_dropped = u64_stats_read(&port->rx_stats.rx_dropped);
+		storage->rx_errors = u64_stats_read(&port->rx_stats.rx_errors);
+	} while (u64_stats_fetch_retry(&port->rx_stats.syncp, start));
+
+	do {
+		start = u64_stats_fetch_begin(&port->tx_stats.syncp);
+		storage->tx_packets = u64_stats_read(&port->tx_stats.tx_packets);
+		storage->tx_bytes = u64_stats_read(&port->tx_stats.tx_bytes);
+		storage->tx_dropped = u64_stats_read(&port->tx_stats.tx_dropped);
+		storage->tx_errors = u64_stats_read(&port->tx_stats.tx_errors);
+	} while (u64_stats_fetch_retry(&port->tx_stats.syncp, start));
 
 	do {
 		start = u64_stats_fetch_begin(&port->rx_q1_stats.syncp);
@@ -2157,8 +2201,8 @@ void bcm6856_xrdp_unregister_offload(const struct bcm6856_rnr_offload_ops *ops)
 	if (removed) {
 		bcm6856_xrdp_set_dispatch_mask(0U);
 		bcm6856_xrdp_set_tx_core(false, NULL, NULL);
-		bcm6856_xrdp_set_rx_dma_core(false, NULL, NULL, 0);
-		bcm6856_xrdp_set_rx_rss_core(false, NULL, NULL, 0);
+		bcm6856_xrdp_set_rx_dma_core(false, NULL, NULL, NULL, 0);
+		bcm6856_xrdp_set_rx_rss_core(false, NULL, NULL, NULL, 0);
 		bcm6856_xrdp_set_dpi_core(false, NULL, NULL, NULL, 0);
 		synchronize_rcu();
 	}
@@ -2213,8 +2257,11 @@ int bcm6856_xrdp_alloc_smac_idx(const u8 *mac, u8 *idx_out)
 		    free_slot == 0xff)
 			free_slot = i;
 	}
-	if (free_slot == 0xff)
-		free_slot = BCM6856_MAX_PORTS; /* overwrite custom slot 6 if full */
+	if (free_slot == 0xff) {
+		spin_unlock_bh(&priv->hw_lock);
+		mutex_unlock(&bcm6856_offload_lock);
+		return -ENOSPC;
+	}
 
 	bcm6856_write_smac_slot_locked(priv, free_slot, mac);
 	*idx_out = free_slot;
@@ -2252,8 +2299,11 @@ int bcm6856_xrdp_alloc_encap_idx(u16 vlan_id, u16 pppoe_sid, u8 *idx_out)
 		if (!(priv->encap_valid_mask & BIT(i)) && free_slot == 0xff)
 			free_slot = i;
 	}
-	if (free_slot == 0xff)
-		free_slot = BCM6856_BBH_ENCAP_SLOTS - 1U;
+	if (free_slot == 0xff) {
+		spin_unlock_bh(&priv->hw_lock);
+		mutex_unlock(&bcm6856_offload_lock);
+		return -ENOSPC;
+	}
 
 	priv->encap_tbl[free_slot] = val;
 	priv->encap_valid_mask |= BIT(free_slot);
@@ -2286,6 +2336,20 @@ int bcm6856_xrdp_set_fastpath(bool enable)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(bcm6856_xrdp_set_fastpath);
+
+phys_addr_t bcm6856_xrdp_get_fpm_phys(void)
+{
+	struct bcm6856_xrdp_priv *priv;
+	phys_addr_t phys = 0;
+
+	mutex_lock(&bcm6856_offload_lock);
+	priv = g_bcm6856_xrdp_priv;
+	if (priv && priv->fpm_tx_ready)
+		phys = priv->fpm_phys;
+	mutex_unlock(&bcm6856_offload_lock);
+	return phys;
+}
+EXPORT_SYMBOL_GPL(bcm6856_xrdp_get_fpm_phys);
 
 void bcm6856_xrdp_set_dispatch_mask(u32 mask)
 {
@@ -2509,23 +2573,11 @@ int bcm6856_xrdp_set_tx_core(bool enable, void __iomem *c1_mem,
 				udelay(10);
 			}
 			bcm6856_tx_c1_drain_red_locked(priv);
-			/* Zero-leak fallback: free any stranded FPM tokens if link was down */
-			for (q = 0; q < 4U; q++) {
-				for (s = 0; s < 32U; s++) {
-					void __iomem *sl = priv->tx_c1_mem + 0x0800U +
-							   (q << 9) + (s << 4);
-					u32 w1 = bcm6856_be32_read(sl + 0x00U);
-
-					if (w1 != 0U) {
-						u32 w3 = bcm6856_be32_read(sl + 0x0cU);
-
-						writel_relaxed(0U, sl + 0x00U);
-						if (!(w3 & BIT(30)))
-							bcm6856_fpm_free_token(priv, w3 & 0xffffU,
-									       (w1 & 0x3fffU) ? (w1 & 0x3fffU) : 64U);
-					}
-				}
-			}
+			/*
+			 * Do NOT free stranded TX_Q FPM tokens here while Core 1 is still
+			 * running — caller halts Core 1 first and then calls
+			 * bcm6856_xrdp_reclaim_tx_core(c1_mem) to avoid FPM double-free!
+			 */
 		}
 		priv->tx_c1_mem = NULL;
 		priv->tx_c1_wakeup = NULL;
@@ -2539,8 +2591,120 @@ int bcm6856_xrdp_set_tx_core(bool enable, void __iomem *c1_mem,
 }
 EXPORT_SYMBOL_GPL(bcm6856_xrdp_set_tx_core);
 
+/*
+ * Must be called ONLY AFTER Core 1 has been halted (GLOBAL_CTRL EN=0) so Core 1
+ * can never concurrently submit an FPM token or SBPM chain that Linux frees.
+ */
+void bcm6856_xrdp_reclaim_tx_core(void __iomem *c1_mem)
+{
+	struct bcm6856_xrdp_priv *priv;
+	u32 q, s, p, i;
+
+	if (!c1_mem)
+		return;
+
+	mutex_lock(&bcm6856_offload_lock);
+	priv = g_bcm6856_xrdp_priv;
+	if (!priv) {
+		mutex_unlock(&bcm6856_offload_lock);
+		return;
+	}
+
+	spin_lock_bh(&priv->hw_lock);
+	spin_lock(&priv->tx_lock);
+
+	/* 1. Drain any remaining RED-dropped FPM tokens across all 32 slots */
+	if (priv->fpm_tx_ready && priv->fpm) {
+		for (s = 0; s < 32U; s++) {
+			void __iomem *e = c1_mem + 0x0600U + (s << 3);
+			u32 w0 = bcm6856_be32_read(e + 0x00U);
+
+			if (w0 & BIT(31)) {
+				u32 len = bcm6856_be32_read(e + 0x04U);
+
+				writel_relaxed(0U, e + 0x00U);
+				bcm6856_fpm_free_token(priv, w0 & 0xffffU,
+						       len ? len : 64U);
+			}
+		}
+	}
+
+	/* 2. Free any stranded Host TX Q0..Q3 FPM/SBPM descriptors */
+	for (q = 0; q < 4U; q++) {
+		for (s = 0; s < 32U; s++) {
+			void __iomem *sl = c1_mem + 0x0800U + (q << 9) + (s << 4);
+			u32 w1 = bcm6856_be32_read(sl + 0x00U);
+
+			if (w1 != 0U) {
+				u32 w3 = bcm6856_be32_read(sl + 0x0cU);
+
+				writel_relaxed(0U, sl + 0x00U);
+				if (w3 & BIT(30)) {
+					u16 bn0 = w3 & BCM6856_SBPM_BN_MASK;
+
+					if (bn0 < BCM6856_SBPM_NULL)
+						bcm6856_sbpm_free(priv, bn0);
+				} else if (priv->fpm_tx_ready && priv->fpm) {
+					u32 len = w1 & 0x3fffU;
+
+					bcm6856_fpm_free_token(priv, w3 & 0xffffU,
+							       len ? len : 64U);
+				}
+			}
+		}
+	}
+
+	/* 3. Free any stranded Core 0 -> Core 1 fastpath SBPM chains in FP_C1_TXQ */
+	for (p = 0; p < BCM6856_MAX_PORTS; p++) {
+		for (s = 0; s < 64U; s++) {
+			void __iomem *sl = c1_mem + 0x2000U + (p << 10) + (s << 4);
+			u32 w1 = bcm6856_be32_read(sl + 0x0cU);
+
+			if (w1 != 0U) {
+				u32 w3 = bcm6856_be32_read(sl + 0x04U);
+				u16 bn0 = w3 & BCM6856_SBPM_BN_MASK;
+
+				writel_relaxed(0U, sl + 0x00U);
+				writel_relaxed(0U, sl + 0x04U);
+				writel_relaxed(0U, sl + 0x0cU);
+				if ((w3 & BIT(30)) && bn0 < BCM6856_SBPM_NULL)
+					bcm6856_sbpm_free(priv, bn0);
+			}
+		}
+	}
+
+	/* 4. Wait briefly for <=5 in-flight BBH_TX frames, then free FP_C1_FREE_RING */
+	udelay(100);
+	for (p = 0; p < BCM6856_MAX_PORTS; p++) {
+		u8 head = readb_relaxed(c1_mem + 0x0110U + p);
+		u8 tail = readb_relaxed(c1_mem + 0x0118U + p);
+		u32 n = 0;
+
+		while (head != tail && n < BCM6856_BBH_FP_FREE_SLOTS) {
+			u32 off = 0x0200U + (p << 5) + ((u32)(head & 7U) << 2);
+			u32 entry = bcm6856_be32_read(c1_mem + off);
+			u16 bn0 = entry & BCM6856_SBPM_BN_MASK;
+
+			if (bn0 < BCM6856_SBPM_NULL)
+				bcm6856_sbpm_free(priv, bn0);
+			head++;
+			n++;
+		}
+		writeb_relaxed(head, c1_mem + 0x0110U + p);
+	}
+
+	for (i = 0; i < BCM6856_MAX_PORTS; i++)
+		priv->tx_seq[i] = readb_relaxed(priv->bbh + BCM6856_BBH_HOST_TX_CNT + i);
+
+	spin_unlock(&priv->tx_lock);
+	spin_unlock_bh(&priv->hw_lock);
+	mutex_unlock(&bcm6856_offload_lock);
+}
+EXPORT_SYMBOL_GPL(bcm6856_xrdp_reclaim_tx_core);
+
 int bcm6856_xrdp_set_rx_dma_core(bool enable, void __iomem *c3_mem,
-				 void *ddr_va, dma_addr_t ddr_pa)
+				 struct device *dma_dev, void *ddr_va,
+				 dma_addr_t ddr_pa)
 {
 	struct bcm6856_xrdp_priv *priv;
 
@@ -2550,35 +2714,49 @@ int bcm6856_xrdp_set_rx_dma_core(bool enable, void __iomem *c3_mem,
 		mutex_unlock(&bcm6856_offload_lock);
 		return -ENODEV;
 	}
-	spin_lock_bh(&priv->hw_lock);
 	if (enable) {
 		if (!c3_mem || !ddr_va) {
-			spin_unlock_bh(&priv->hw_lock);
 			mutex_unlock(&bcm6856_offload_lock);
 			return -EINVAL;
 		}
+		spin_lock_bh(&priv->hw_lock);
 		priv->rx_c3_mem = c3_mem;
+		priv->rx_c3_dma_dev = dma_dev;
 		priv->rx_c3_ddr_va = ddr_va;
 		priv->rx_c3_ddr_pa = ddr_pa;
 		priv->rx_c3_cons = 0;
 		WRITE_ONCE(priv->rx_c3_legacy_flush, 2U);
 		if (priv->bbh)
 			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_TAP_C3_TAIL);
+		smp_wmb();
 		WRITE_ONCE(priv->rx_c3_active, true);
+		spin_unlock_bh(&priv->hw_lock);
 	} else {
+		spin_lock_bh(&priv->hw_lock);
 		WRITE_ONCE(priv->rx_c3_active, false);
+		smp_mb();
+		spin_unlock_bh(&priv->hw_lock);
+
+		mutex_lock(&priv->state_lock);
+		if (priv->napi_dev && priv->open_ports_mask)
+			napi_synchronize(&priv->rx_napi);
+		mutex_unlock(&priv->state_lock);
+
+		spin_lock_bh(&priv->hw_lock);
 		priv->rx_c3_mem = NULL;
+		priv->rx_c3_dma_dev = NULL;
 		priv->rx_c3_ddr_va = NULL;
 		priv->rx_c3_ddr_pa = 0;
+		spin_unlock_bh(&priv->hw_lock);
 	}
-	spin_unlock_bh(&priv->hw_lock);
 	mutex_unlock(&bcm6856_offload_lock);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(bcm6856_xrdp_set_rx_dma_core);
 
 int bcm6856_xrdp_set_rx_rss_core(bool enable, void __iomem *c7_mem,
-				 void *ddr_va, dma_addr_t ddr_pa)
+				 struct device *dma_dev, void *ddr_va,
+				 dma_addr_t ddr_pa)
 {
 	struct bcm6856_xrdp_priv *priv;
 
@@ -2601,9 +2779,11 @@ int bcm6856_xrdp_set_rx_rss_core(bool enable, void __iomem *c7_mem,
 		}
 		bcm6856_ier_update(priv, 0U, BIT(1));
 		synchronize_irq(priv->rx_irq1);
-		if (READ_ONCE(priv->open_ports_mask))
+		mutex_lock(&priv->state_lock);
+		if (priv->open_ports_mask)
 			napi_synchronize(&priv->rx_napi1);
 		priv->rx_c7_mem = c7_mem;
+		priv->rx_c7_dma_dev = dma_dev;
 		priv->rx_c7_ddr_va = ddr_va;
 		priv->rx_c7_ddr_pa = ddr_pa;
 		priv->rx_c7_cons = 0;
@@ -2611,24 +2791,28 @@ int bcm6856_xrdp_set_rx_rss_core(bool enable, void __iomem *c7_mem,
 			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_TAP_C7_TAIL);
 			bcm6856_be32_write(2U, priv->bbh + BCM6856_BBH_RX_IRQ1_ITR_VAL);
 		}
-		wmb();
+		smp_wmb();
 		WRITE_ONCE(priv->rx_c7_active, true);
-		if (READ_ONCE(priv->open_ports_mask) &&
-		    READ_ONCE(priv->use_rx_irq)) {
+		if (priv->open_ports_mask && READ_ONCE(priv->use_rx_irq)) {
 			writel_relaxed(BIT(1),
 				       priv->xrdp + BCM6856_XRDP_UBUS_SLV_ISR);
 			wmb();
 			bcm6856_ier_update(priv, BIT(1), 0U);
 			napi_schedule(&priv->rx_napi1);
 		}
+		mutex_unlock(&priv->state_lock);
 	} else {
 		bcm6856_ier_update(priv, 0U, BIT(1));
 		if (priv->rx_irq1 > 0)
 			synchronize_irq(priv->rx_irq1);
 		WRITE_ONCE(priv->rx_c7_active, false);
-		if (priv->napi_dev1 && READ_ONCE(priv->open_ports_mask))
+		smp_mb();
+		mutex_lock(&priv->state_lock);
+		if (priv->napi_dev1 && priv->open_ports_mask)
 			napi_synchronize(&priv->rx_napi1);
+		mutex_unlock(&priv->state_lock);
 		priv->rx_c7_mem = NULL;
+		priv->rx_c7_dma_dev = NULL;
 		priv->rx_c7_ddr_va = NULL;
 		priv->rx_c7_ddr_pa = 0;
 	}
@@ -2761,8 +2945,11 @@ EXPORT_SYMBOL_GPL(bcm6856_xrdp_set_tcam_enabled);
 void bcm6856_xrdp_get_tcam_stats(u32 *hits, u32 *drops, u32 *bypass,
 				 u32 *direct, u32 *qos)
 {
-	struct bcm6856_xrdp_priv *priv = READ_ONCE(g_bcm6856_xrdp_priv);
+	struct bcm6856_xrdp_priv *priv;
+	unsigned long flags;
 
+	spin_lock_irqsave(&bcm6856_xrdp_reg_lock, flags);
+	priv = g_bcm6856_xrdp_reg_priv;
 	if (hits)
 		*hits = (priv && priv->bbh) ?
 			bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_HITS) : 0U;
@@ -2778,17 +2965,25 @@ void bcm6856_xrdp_get_tcam_stats(u32 *hits, u32 *drops, u32 *bypass,
 	if (qos)
 		*qos = (priv && priv->bbh) ?
 		       bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_QOS) : 0U;
+	spin_unlock_irqrestore(&bcm6856_xrdp_reg_lock, flags);
 }
 EXPORT_SYMBOL_GPL(bcm6856_xrdp_get_tcam_stats);
 
 u32 bcm6856_xrdp_get_tcam_rule_hits(u16 slot)
 {
-	struct bcm6856_xrdp_priv *priv = READ_ONCE(g_bcm6856_xrdp_priv);
+	struct bcm6856_xrdp_priv *priv;
+	unsigned long flags;
+	u32 val = 0U;
 
-	if (!priv || !priv->bbh || slot >= BCM6856_TCAM_RULE_HIT_SLOTS)
+	if (slot >= BCM6856_TCAM_RULE_HIT_SLOTS)
 		return 0U;
-	return bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_TCAM_RULE_HITS +
-				 (u32)slot * 4U);
+	spin_lock_irqsave(&bcm6856_xrdp_reg_lock, flags);
+	priv = g_bcm6856_xrdp_reg_priv;
+	if (priv && priv->bbh)
+		val = bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_TCAM_RULE_HITS +
+					(u32)slot * 4U);
+	spin_unlock_irqrestore(&bcm6856_xrdp_reg_lock, flags);
+	return val;
 }
 EXPORT_SYMBOL_GPL(bcm6856_xrdp_get_tcam_rule_hits);
 
@@ -3058,7 +3253,8 @@ static int bcm6856_register_port(struct bcm6856_xrdp_priv *priv,
 	port->mac_inc = def->mac_inc;
 	port->phy_mode = def->mode;
 	port->is_2p5g = def->is_2p5g;
-	u64_stats_init(&port->stats.syncp);
+	u64_stats_init(&port->rx_stats.syncp);
+	u64_stats_init(&port->tx_stats.syncp);
 	u64_stats_init(&port->rx_q1_stats.syncp);
 
 	port->phy_np = bcm6856_find_phy_node(priv, port_np, def->phy_addr);
@@ -3630,8 +3826,8 @@ module_init(bcm6856_xrdp_mod_init);
 module_exit(bcm6856_xrdp_mod_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("TEWA-1108V OpenWrt Contributors");
-MODULE_DESCRIPTION("Broadcom BCM6856 XRDP Multi-Port Ethernet & MDIO5 Driver");
+MODULE_AUTHOR("Broadcom BCM685xx OpenWrt Contributors");
+MODULE_DESCRIPTION("Broadcom BCM685xx XRDP Multi-Port Ethernet & MDIO5 Driver");
 MODULE_VERSION(BCM6856_DRV_VERSION);
 MODULE_FIRMWARE(BCM6856_RNR_FW_NAME);
 MODULE_FIRMWARE(BCM6856_RNR_FW_FASTPATH);

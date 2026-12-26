@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
 RAMFS_COPY_BIN='fitblk fit_check_sign'
 
 REQUIRE_IMAGE_METADATA=1

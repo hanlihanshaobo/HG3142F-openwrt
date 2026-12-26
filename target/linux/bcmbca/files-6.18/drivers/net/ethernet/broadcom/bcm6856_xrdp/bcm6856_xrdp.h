@@ -348,19 +348,16 @@ struct bcm6856_sbpm_stats {
 	u64 rx_flush_freed;
 };
 
-struct bcm6856_port_stats {
+/* Single-writer TX stats (serialized under priv->tx_lock) */
+struct bcm6856_tx_stats {
 	struct u64_stats_sync syncp;
-	u64_stats_t rx_packets;
-	u64_stats_t rx_bytes;
-	u64_stats_t rx_dropped;
-	u64_stats_t rx_errors;
 	u64_stats_t tx_packets;
 	u64_stats_t tx_bytes;
 	u64_stats_t tx_dropped;
 	u64_stats_t tx_errors;
-};
+} ____cacheline_aligned;
 
-/* Lockless per-queue Q1 (CPU 1 / Core 7 RSS) RX stats — separate cacheline */
+/* Single-writer RX stats (separate cachelines for Q0 / CPU 0 and Q1 / CPU 1) */
 struct bcm6856_rxq_stats {
 	struct u64_stats_sync syncp;
 	u64_stats_t rx_packets;
@@ -384,7 +381,8 @@ struct bcm6856_port {
 	int link;
 	int speed;
 	int duplex;
-	struct bcm6856_port_stats stats;
+	struct bcm6856_rxq_stats rx_stats;
+	struct bcm6856_tx_stats tx_stats;
 	struct bcm6856_rxq_stats rx_q1_stats;
 };
 
@@ -461,12 +459,14 @@ struct bcm6856_xrdp_priv {
 	bool rx_c3_active;		/* Core 3 zero-poll SBPM->DDR RX DMA Q0 (CPU 0) */
 	u8 rx_c3_legacy_flush;		/* one-time legacy ring drain passes on C3 enable */
 	void __iomem *rx_c3_mem;
+	struct device *rx_c3_dma_dev;
 	void *rx_c3_ddr_va;
 	dma_addr_t rx_c3_ddr_pa;
 	u32 rx_c3_cons;
 	u64 rx_c3_pkts;
 	bool rx_c7_active;		/* Core 7 hardware RSS RX DMA Q1 (CPU 1) */
 	void __iomem *rx_c7_mem;
+	struct device *rx_c7_dma_dev;
 	void *rx_c7_ddr_va;
 	dma_addr_t rx_c7_ddr_pa;
 	u32 rx_c7_cons;

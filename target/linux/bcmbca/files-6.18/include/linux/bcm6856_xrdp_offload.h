@@ -27,6 +27,7 @@ int bcm6856_xrdp_netdev_port_id(struct net_device *ndev, u8 *port_id);
 int bcm6856_xrdp_alloc_smac_idx(const u8 *mac, u8 *idx_out);
 int bcm6856_xrdp_alloc_encap_idx(u16 vlan_id, u16 pppoe_sid, u8 *idx_out);
 int bcm6856_xrdp_set_fastpath(bool enable);
+phys_addr_t bcm6856_xrdp_get_fpm_phys(void);
 
 /* Spinlock-serialized BPCM (0xffb20100) and Pinmux (0xff800554) helpers */
 int bcm6856_xrdp_bpcm_read(u32 dev, u32 word, u32 *out);
@@ -38,10 +39,13 @@ int bcm6856_xrdp_set_pinmux(u32 pin, u32 func);
 void bcm6856_xrdp_set_dispatch_mask(u32 mask);
 int bcm6856_xrdp_set_tx_core(bool enable, void __iomem *c1_mem,
 			     void __iomem *c1_wakeup);
+void bcm6856_xrdp_reclaim_tx_core(void __iomem *c1_mem);
 int bcm6856_xrdp_set_rx_dma_core(bool enable, void __iomem *c3_mem,
-				 void *ddr_va, dma_addr_t ddr_pa);
+				 struct device *dma_dev, void *ddr_va,
+				 dma_addr_t ddr_pa);
 int bcm6856_xrdp_set_rx_rss_core(bool enable, void __iomem *c7_mem,
-				 void *ddr_va, dma_addr_t ddr_pa);
+				 struct device *dma_dev, void *ddr_va,
+				 dma_addr_t ddr_pa);
 void bcm6856_xrdp_set_dpi_core(bool enable, void __iomem *c2_mem,
 			       void __iomem *c2_wakeup,
 			       void *ddr_va, dma_addr_t ddr_pa);

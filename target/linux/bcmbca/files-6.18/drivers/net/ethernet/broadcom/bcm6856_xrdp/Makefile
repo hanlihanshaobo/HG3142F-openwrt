@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Makefile for the Broadcom BCM6856 XRDP Ethernet driver.
+# Makefile for the Broadcom BCM685xx XRDP Ethernet driver.
 #
+
+ccflags-y += -Wall -Werror
 
 obj-$(CONFIG_BCM6856_XRDP) += bcm6856_xrdp.o
 

@@ -9,7 +9,7 @@
  *   - 4x RJ45: eth0 (2.5G Motorcomm YT8821C, port 5), eth1..eth3 (1G EGPHY, ports 2,1,0)
  *   - 64 KiB static UBI `factory` volume (nvmem-layout fixed-layout)
  *   - I2C0 -> Semtech GN28L97B optical transceiver DDM (0x50/0x51)
- *   - HSSPI CS1 + PCM/ISI -> Silicon Labs Si32192-FM1 FXS (ready for pure-source driver)
+ *   - HSSPI CS7 + PCM/ISI -> Silicon Labs Si32192-FM1 FXS (pure-source driver)
  */
 
 /dts-v1/;
@@ -47,9 +47,15 @@
 		#size-cells = <2>;
 		ranges;
 
-		/* TF-A v2.2 BL31 loaded at 0x4000..0x24000 by stock FLD TPL */
+		/* TF-A v2.2 BL31 (0x4000..0x24000) & PMC v3.1 Maestro firmware code (0xc0000) */
 		atf@0 {
 			reg = <0x0 0x0 0x0 0x100000>;
+			no-map;
+		};
+
+		/* PMC v3.1 Maestro runtime data/BSS (PMC3_RESERVED_MEM_START, 1 MiB) */
+		pmc@4000000 {
+			reg = <0x0 0x04000000 0x0 0x00100000>;
 			no-map;
 		};
 
@@ -57,7 +63,7 @@
 		rdp_fpm: fpm {
 			size = <0x0 0x02000000>;
 			alignment = <0x0 0x02000000>;
-			alloc-ranges = <0x0 0x04000000 0x0 0x18000000>;
+			alloc-ranges = <0x0 0x06000000 0x0 0x16000000>;
 			no-map;
 		};
 	};
@@ -251,7 +257,7 @@
 		status = "okay";
 	};
 
-	bcm6856_sys: sys@ffb20100 {
+	bcm6856_sys: sys {
 		compatible = "brcm,bcm6856-sys";
 		interrupts = <GIC_SPI 29 IRQ_TYPE_LEVEL_HIGH>;
 		status = "okay";

@@ -8,17 +8,22 @@ Pure-source ImmortalWrt buildroot tree targeting **Broadcom BCM685xx**
 
 - `target/linux/bcmbca/`: Broadcom BCMBCA target support (Linux 6.18 kernel config,
   FIT sysupgrade & initramfs recovery image builders, board LED/network defaults,
-  and board DTS files such as `bcm6856-tianyi-tewa-1108v.dts`).
+  PMC v3.1 Maestro `0x04000000` + FPM `rdp_fpm` memory reservations, and board DTS
+  files such as `bcm6856-tianyi-tewa-1108v.dts`).
 - `target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/`:
   Pure-source BCM6856 XRDP / SBPM / FPM / UNIMAC / SGMII+ / MDIO5 Ethernet driver
-  and exported offload hooks (`<linux/bcm6856_xrdp_offload.h>`).
+  with Core 3/7 dual-CPU RSS RX DMA (`GIC_SPI 128/129`), Core 0 Hardware TCAM
+  telemetry, and exported offload hooks (`<linux/bcm6856_xrdp_offload.h>`).
 - `target/linux/bcmbca/patches-6.18/`:
   - `700-net-ethernet-broadcom-add-bcm6856-xrdp.patch`
   - `701-spi-bcm63xx-hsspi-support-no-clk-gate.patch` (enables `brcm,no-clk-gate`
     for HSSPI CS7 ISI voice devices)
-- `configs/bcm685xx.config`: Baseline BCM685xx ImmortalWrt configuration.
-- Companion out-of-tree feed: `bcm685xx-packages` (Runner 8-core offload, PMC/BPCM/PVT
-  system driver, 10G PON + OMCI/OAM, zero-blob Si32192 FXS + SIP/H.248, and LuCI UI).
+- `configs/bcm685xx.config`: Full BCM685xx ImmortalWrt configuration (kernel,
+  XRDP offload, PMC/BIU_PLL system driver, 10G PON, zero-blob FXS, and LuCI suite).
+- Companion out-of-tree feed: `bcm685xx-packages` (Runner 8-core offload + 512×256b
+  Hardware TCAM, `BIU_PLL` CPU clock scaling + PMC/BPCM/PVT system driver, 10G PON
+  + OMCI/OAM, zero-blob Si32192 FXS + SIP/H.248, Hardware Smart QoS / Security /
+  Audit, Multi-WAN, IPTV, PON-Bridge, and Client Traffic LuCI apps).
 
 ## Quick Build
 

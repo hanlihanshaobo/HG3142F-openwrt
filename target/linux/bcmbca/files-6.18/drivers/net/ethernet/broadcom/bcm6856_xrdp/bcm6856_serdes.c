@@ -13,6 +13,7 @@
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/io.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/phy.h>
 
@@ -44,17 +45,17 @@
 
 static int bcm6856_bpcm_wait(struct bcm6856_xrdp_priv *priv)
 {
-	int i;
+	ktime_t deadline = ktime_add_us(ktime_get(), 2000);
 
-	for (i = 0; i < 100000; i++) {
+	for (;;) {
 		u32 v = readl_relaxed(priv->bpcm + BCM6856_BPCM_CTRL);
 
 		if (!(v & BIT(28)))
 			return (v & BIT(30)) ? -EIO : 0;
+		if (ktime_after(ktime_get(), deadline))
+			return -ETIMEDOUT;
 		cpu_relax();
 	}
-
-	return -ETIMEDOUT;
 }
 
 static int bcm6856_bpcm_read_locked(struct bcm6856_xrdp_priv *priv, u32 dev,

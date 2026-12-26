@@ -49,13 +49,16 @@ xrdp_eth: ethernet@82d00000 {
 	      <0x0 0xff85a068 0x0 0x000004>;  /* mdio5-aux: MdioMasterSelect */
 	reg-names = "xrdp", "bbh", "sbpm-buf", "bpcm", "gpio",
 		    "mdio5", "mdio5-aux";
+	memory-region = <&rdp_fpm>;
+	interrupts = <GIC_SPI 128 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 129 IRQ_TYPE_LEVEL_HIGH>;
 
 	mdio {
 		compatible = "brcm,bcm6856-mdio5";
 		#address-cells = <1>;
 		#size-cells = <0>;
-		/* External master=1 PHY bitmap (default BIT(7) = 0x80) */
-		brcm,external-phy-mask = <0x80>;
+		/* Master 0 serves EGPHY 1..3, SGMII 6, and YT8821C 7 on TEWA-1108V */
+		brcm,external-phy-mask = <0x00>;
 
 		phy_egphy1: ethernet-phy@1 {
 			reg = <1>;
@@ -138,9 +141,9 @@ xrdp_eth: ethernet@82d00000 {
 - `/sys/kernel/debug/xrdp/ports_status` — per-port link/speed/UNIMAC/TX sequence/SW+MIB stats + raw 6-bit `src_port` histogram (`(w1 >> 25) & 0x3f`)
 - `/sys/kernel/debug/xrdp/serdes_yt8821` — live SGMIIPLUS2 (`0x82db2284/88`, decoded `0x8122`, `0x8000`, `0x8300`, `0x8340`, `0x8470`) + YT8821C (`BMCR/BMSR/PHYSID/PHYSR/0xa000/0xa001/0x0027`)
 - `/sys/kernel/debug/xrdp/runner_status` — Runner Cores 0..7 `CFG_GLOBAL_CTRL`/`CFG_PC_STS`, `UBUS_SLV_ISR`, `BBH_RX5`, `QM`, `FPM`, `CNPL`, `NATC`
-- `/sys/kernel/bcm6856_rnr/{attached_running,fw_loaded,offload_enabled,poll_interval_ns,core0_ctrl,core0_pc}`
+- `/sys/kernel/bcm6856_xrdp/{attached_running,fw_loaded,fw_source,offload_enabled,fastpath_stats,fp_policy,poll_interval_ns,core0_ctrl,core0_pc}`
 
-## 4. Remaining Integration Hooks
+## 4. Runner Firmware & Offload Integration
 
-1. `bcm6856_xrdp_main.c`: `bcm6856_xrdp_load_rnr_fw()` cold-start Runner Core 0 SRAM loader (currently validates `request_firmware("bcm6856/rnr_host_bridge.bin")` and returns `-EOPNOTSUPP` until the open-source Runner ISA binary layout is finalized).
-2. `bcm6856_xrdp_main.c`: Stage 2 Runner NATC offload wired to `ndo_setup_tc(TC_SETUP_FT)` (currently returns `-EOPNOTSUPP`).
+1. `bcm6856_xrdp_main.c`: `bcm6856_xrdp_load_rnr_fw_name()` loads pure-source assembled `bcm6856/rnr_host_bridge.bin` or `bcm6856/rnr_natc_fastpath.bin` onto Runner Core 0 via `request_firmware()`.
+2. `bcm6856_xrdp_main.c`: `ndo_setup_tc(TC_SETUP_FT / TC_SETUP_CLSFLOWER)` binds dynamically to the loadable `bcm6856_natc` flow-offload module via `bcm6856_xrdp_register_offload()`.

@@ -84,16 +84,19 @@ static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
 			continue;
 
 		do {
-			start = u64_stats_fetch_begin(&port->stats.syncp);
-			rx_p = u64_stats_read(&port->stats.rx_packets);
-			rx_b = u64_stats_read(&port->stats.rx_bytes);
-			rx_d = u64_stats_read(&port->stats.rx_dropped);
-			rx_e = u64_stats_read(&port->stats.rx_errors);
-			tx_p = u64_stats_read(&port->stats.tx_packets);
-			tx_b = u64_stats_read(&port->stats.tx_bytes);
-			tx_d = u64_stats_read(&port->stats.tx_dropped);
-			tx_e = u64_stats_read(&port->stats.tx_errors);
-		} while (u64_stats_fetch_retry(&port->stats.syncp, start));
+			start = u64_stats_fetch_begin(&port->rx_stats.syncp);
+			rx_p = u64_stats_read(&port->rx_stats.rx_packets);
+			rx_b = u64_stats_read(&port->rx_stats.rx_bytes);
+			rx_d = u64_stats_read(&port->rx_stats.rx_dropped);
+			rx_e = u64_stats_read(&port->rx_stats.rx_errors);
+		} while (u64_stats_fetch_retry(&port->rx_stats.syncp, start));
+		do {
+			start = u64_stats_fetch_begin(&port->tx_stats.syncp);
+			tx_p = u64_stats_read(&port->tx_stats.tx_packets);
+			tx_b = u64_stats_read(&port->tx_stats.tx_bytes);
+			tx_d = u64_stats_read(&port->tx_stats.tx_dropped);
+			tx_e = u64_stats_read(&port->tx_stats.tx_errors);
+		} while (u64_stats_fetch_retry(&port->tx_stats.syncp, start));
 		{
 			u64 q1_p, q1_b, q1_d, q1_e;
 
@@ -258,12 +261,24 @@ static int bcm6856_runner_status_show(struct seq_file *s, void *unused)
 	struct bcm6856_xrdp_priv *priv = s->private;
 	void __iomem *rnr = priv->xrdp + BCM6856_XRDP_RNR_REGS;
 	void __iomem *bbh_rx5 = priv->xrdp + BCM6856_XRDP_BBH_RX5;
+	char fw_src[sizeof(priv->fw_source)];
+	size_t fw_sz;
+	bool attached, loaded;
+	u32 offload_en;
 	int c;
 
+	spin_lock_bh(&priv->hw_lock);
+	strscpy(fw_src, priv->fw_source, sizeof(fw_src));
+	fw_sz = priv->fw_size;
+	attached = priv->attached_running;
+	loaded = priv->fw_loaded;
+	offload_en = priv->rnr_offload_enabled;
+	spin_unlock_bh(&priv->hw_lock);
+
 	seq_printf(s, "attached_running=%d fw_loaded=%d fw_source=%s fw_size=%zu rnr_offload_enabled=%u\n",
-		   priv->attached_running ? 1 : 0, priv->fw_loaded ? 1 : 0,
-		   priv->fw_source[0] ? priv->fw_source : "none",
-		   priv->fw_size, priv->rnr_offload_enabled);
+		   attached ? 1 : 0, loaded ? 1 : 0,
+		   fw_src[0] ? fw_src : "none",
+		   fw_sz, offload_en);
 	seq_printf(s, "fastpath: enable=%u init_done=%u policy=0x%x hits=%u v6_hits=%u freed=%u miss=%u v6_miss=%u nonip=%u fakeip=%u quic_drop=%u vlan=%u pppoe=%u txfull=%u tcam_hits=%u tcam_drop=%u tcam_bypass=%u tcam_direct=%u tcam_qos=%u\n",
 		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_ENABLE),
 		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_INIT_DONE),
@@ -317,11 +332,20 @@ DEFINE_SHOW_ATTRIBUTE(bcm6856_runner_status);
 static int bcm6856_rnr_fw_reload_show(struct seq_file *s, void *unused)
 {
 	struct bcm6856_xrdp_priv *priv = s->private;
+	char fw_src[sizeof(priv->fw_source)];
+	size_t fw_sz;
+	bool loaded;
+
+	spin_lock_bh(&priv->hw_lock);
+	strscpy(fw_src, priv->fw_source, sizeof(fw_src));
+	fw_sz = priv->fw_size;
+	loaded = priv->fw_loaded;
+	spin_unlock_bh(&priv->hw_lock);
 
 	seq_printf(s, "fw_loaded=%d fw_source=%s fw_size=%zu\n",
-		   priv->fw_loaded ? 1 : 0,
-		   priv->fw_source[0] ? priv->fw_source : "none",
-		   priv->fw_size);
+		   loaded ? 1 : 0,
+		   fw_src[0] ? fw_src : "none",
+		   fw_sz);
 	return 0;
 }
 
@@ -406,11 +430,15 @@ static struct kobj_attribute attr_fw_loaded = __ATTR_RO(fw_loaded);
 static ssize_t fw_source_show(struct kobject *kobj,
 			      struct kobj_attribute *attr, char *buf)
 {
-	if (!bcm6856_sysfs_priv)
+	struct bcm6856_xrdp_priv *priv = bcm6856_sysfs_priv;
+	char fw_src[sizeof(priv->fw_source)];
+
+	if (!priv)
 		return -ENODEV;
-	return sysfs_emit(buf, "%s\n",
-			  bcm6856_sysfs_priv->fw_source[0] ?
-			  bcm6856_sysfs_priv->fw_source : "none");
+	spin_lock_bh(&priv->hw_lock);
+	strscpy(fw_src, priv->fw_source, sizeof(fw_src));
+	spin_unlock_bh(&priv->hw_lock);
+	return sysfs_emit(buf, "%s\n", fw_src[0] ? fw_src : "none");
 }
 static struct kobj_attribute attr_fw_source = __ATTR_RO(fw_source);
 
@@ -511,10 +539,14 @@ static ssize_t fp_policy_show(struct kobject *kobj,
 			      struct kobj_attribute *attr, char *buf)
 {
 	struct bcm6856_xrdp_priv *priv = bcm6856_sysfs_priv;
+	u32 flags;
 
 	if (!priv)
 		return -ENODEV;
-	return sysfs_emit(buf, "0x%x\n", priv->fp_policy_flags);
+	spin_lock_bh(&priv->hw_lock);
+	flags = priv->fp_policy_flags;
+	spin_unlock_bh(&priv->hw_lock);
+	return sysfs_emit(buf, "0x%x\n", flags);
 }
 
 static ssize_t fp_policy_store(struct kobject *kobj,
@@ -533,10 +565,12 @@ static ssize_t fp_policy_store(struct kobject *kobj,
 	val &= (BCM6856_FP_POLICY_FAKEIP_BYPASS |
 		BCM6856_FP_POLICY_DROP_QUIC |
 		BCM6856_FP_POLICY_IPV6_FP);
+	spin_lock_bh(&priv->hw_lock);
 	priv->fp_policy_flags = (priv->fp_policy_flags & BCM6856_FP_POLICY_TCAM_EN) | val;
 	bcm6856_be32_write(priv->fp_policy_flags,
 			   priv->bbh + BCM6856_BBH_FP_POLICY_FLAGS);
 	wmb();
+	spin_unlock_bh(&priv->hw_lock);
 	return count;
 }
 static struct kobj_attribute attr_fp_policy = __ATTR_RW(fp_policy);
@@ -564,7 +598,8 @@ int bcm6856_debug_init(struct bcm6856_xrdp_priv *priv)
 
 	priv->diag_qm = devm_ioremap(priv->dev, BCM6856_PHYS_QM,
 				     BCM6856_DIAG_BLOCK_SIZE);
-	priv->diag_fpm = devm_ioremap(priv->dev, BCM6856_PHYS_FPM,
+	priv->diag_fpm = priv->fpm ? priv->fpm :
+			 devm_ioremap(priv->dev, BCM6856_PHYS_FPM,
 				      BCM6856_DIAG_BLOCK_SIZE);
 	priv->diag_cnpl = devm_ioremap(priv->dev, BCM6856_PHYS_CNPL,
 				       BCM6856_DIAG_BLOCK_SIZE);
@@ -587,14 +622,20 @@ int bcm6856_debug_init(struct bcm6856_xrdp_priv *priv)
 
 	bcm6856_sysfs_priv = priv;
 	priv->rnr_kobj = kobject_create_and_add("bcm6856_xrdp", kernel_kobj);
-	if (!priv->rnr_kobj)
+	if (!priv->rnr_kobj) {
+		bcm6856_sysfs_priv = NULL;
+		debugfs_remove_recursive(priv->dbg_dir);
+		priv->dbg_dir = NULL;
 		return -ENOMEM;
+	}
 
 	ret = sysfs_create_group(priv->rnr_kobj, &bcm6856_rnr_attr_group);
 	if (ret) {
 		kobject_put(priv->rnr_kobj);
 		priv->rnr_kobj = NULL;
 		bcm6856_sysfs_priv = NULL;
+		debugfs_remove_recursive(priv->dbg_dir);
+		priv->dbg_dir = NULL;
 		return ret;
 	}
 
