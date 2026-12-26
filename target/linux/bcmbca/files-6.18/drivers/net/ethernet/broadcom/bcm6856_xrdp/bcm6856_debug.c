@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Broadcom BCM6856 XRDP debugfs (/sys/kernel/debug/xrdp/) and sysfs
  * (/sys/kernel/bcm6856_xrdp/) hardware introspection interfaces.

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0
+# SPDX-License-Identifier: GPL-2.0-or-later
 config BCM6856_XRDP
 	tristate "Broadcom BCM6856 XRDP host-channel Ethernet support"
 	depends on OF && (ARCH_BCMBCA || COMPILE_TEST)

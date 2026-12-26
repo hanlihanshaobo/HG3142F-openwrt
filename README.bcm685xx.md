@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 # bcm685xx-immortalwrt — Broadcom BCM685xx Mainline Linux 6.18 ImmortalWrt Tree
 
 Pure-source ImmortalWrt buildroot tree targeting **Broadcom BCM685xx**
@@ -42,4 +42,4 @@ and `*-initramfs-recovery.itb`) and `bin/packages/aarch64_cortex-a53/bcm685xx/`.
 
 ## License
 
-Licensed under the **GNU General Public License v2.0** (`GPL-2.0-only`). See [LICENSE](LICENSE) and [COPYING](COPYING).
+BCM685xx additions are licensed under the **GNU General Public License v2.0 or later** (`GPL-2.0-or-later`). See [LICENSE](LICENSE) and [COPYING](COPYING) for base ImmortalWrt licensing.

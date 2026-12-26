@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0 */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
  * Shared offload registration interface between built-in bcm6856_xrdp
  * and loadable bcm6856_natc flow-offload module (avoids circular deps).

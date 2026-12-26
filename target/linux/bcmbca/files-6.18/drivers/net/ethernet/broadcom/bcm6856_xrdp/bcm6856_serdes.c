@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Broadcom BCM6856 BPCM/PMC power-up, SGMIIPLUS2 SerDes (internal MDIO 6),
  * and Motorcomm YT8821C (external MDIO 7) board tuning helpers.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * Broadcom BCM6856 MDIO5 controller driver (Clause 22 + Clause 45).
  *
