@@ -40,6 +40,8 @@ int bcm6856_xrdp_set_tx_core(bool enable, void __iomem *c1_mem,
 			     void __iomem *c1_wakeup);
 int bcm6856_xrdp_set_rx_dma_core(bool enable, void __iomem *c3_mem,
 				 void *ddr_va, dma_addr_t ddr_pa);
+int bcm6856_xrdp_set_rx_rss_core(bool enable, void __iomem *c7_mem,
+				 void *ddr_va, dma_addr_t ddr_pa);
 void bcm6856_xrdp_set_dpi_core(bool enable, void __iomem *c2_mem,
 			       void __iomem *c2_wakeup,
 			       void *ddr_va, dma_addr_t ddr_pa);

@@ -133,7 +133,8 @@
 		reg-names = "xrdp", "bbh", "sbpm-buf", "bpcm", "gpio",
 			    "mdio5", "mdio5-aux";
 		memory-region = <&rdp_fpm>;
-		interrupts = <GIC_SPI 128 IRQ_TYPE_LEVEL_HIGH>;
+		interrupts = <GIC_SPI 128 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 129 IRQ_TYPE_LEVEL_HIGH>;
 		status = "okay";
 
 		mdio {

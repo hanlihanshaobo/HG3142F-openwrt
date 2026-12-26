@@ -65,13 +65,15 @@
 #define BCM6856_BBH_ENCAP_TBL		0x0080U	/* 16 x 4B BE: (vlan_id<<16)|pppoe_sid */
 #define BCM6856_BBH_ENCAP_SLOTS		16U
 #define BCM6856_BBH_TX_EGRESS		0x00dcU	/* BE32: 0x20 + (port << 6) */
-#define BCM6856_BBH_RX_IRQ_ITR_VAL	0x0100U	/* 8B-aligned BE32 1 -> UBUS_SLV_ITR */
-#define BCM6856_BBH_FP_DISPATCH_MASK	0x0104U	/* bit3=C3 rx_dma, bit4=C4 fdb, bit5=C5 dos, bit6=C6 m2u */
+#define BCM6856_BBH_RX_IRQ_ITR_VAL	0x0100U	/* 8B-aligned BE32 1 -> UBUS_SLV_ITR BIT(0) */
+#define BCM6856_BBH_FP_DISPATCH_MASK	0x0104U	/* bit1=C1, bit3=C3 rx0, bit4=C4, bit5=C5, bit6=C6, bit7=C7 rx1 */
 #define BCM6856_BBH_RX_IRQ_ENABLE	0x0108U	/* BE32: 1=assert GIC_SPI 128 on RX */
 #define BCM6856_BBH_TAP_C3_TAIL		0x1084U
 #define BCM6856_BBH_TAP_C4_TAIL		0x1088U
 #define BCM6856_BBH_TAP_C5_TAIL		0x108cU
 #define BCM6856_BBH_TAP_C6_TAIL		0x1090U
+#define BCM6856_BBH_TAP_C7_TAIL		0x1140U	/* Core 7 RX RSS Q1 producer (0..127) */
+#define BCM6856_BBH_RX_IRQ1_ITR_VAL	0x1148U	/* 8B-aligned BE32 2 -> UBUS_SLV_ITR BIT(1) */
 #define BCM6856_BBH_TX_RING_MODE	0x010cU	/* BE32: 1=64-slot TX ring @ 0x0c00 */
 #define BCM6856_BBH_TX_RING_CONS	0x0110U	/* BE32: Thr 1 TX ring consumer off */
 #define BCM6856_BBH_FP_POLICY_FLAGS	0x0114U	/* BE32: bit0=fakeip_bypass, bit1=drop_quic, bit2=ipv6_fp */
@@ -345,6 +347,15 @@ struct bcm6856_port_stats {
 	u64_stats_t tx_errors;
 };
 
+/* Lockless per-queue Q1 (CPU 1 / Core 7 RSS) RX stats — separate cacheline */
+struct bcm6856_rxq_stats {
+	struct u64_stats_sync syncp;
+	u64_stats_t rx_packets;
+	u64_stats_t rx_bytes;
+	u64_stats_t rx_dropped;
+	u64_stats_t rx_errors;
+} ____cacheline_aligned;
+
 struct bcm6856_port {
 	struct bcm6856_xrdp_priv *priv;
 	struct net_device *ndev;
@@ -361,6 +372,7 @@ struct bcm6856_port {
 	int speed;
 	int duplex;
 	struct bcm6856_port_stats stats;
+	struct bcm6856_rxq_stats rx_q1_stats;
 };
 
 struct bcm6856_xrdp_priv {
@@ -391,6 +403,8 @@ struct bcm6856_xrdp_priv {
 	/* Locking & lifecycle */
 	spinlock_t hw_lock;		/* protects SBPM & RX ring (outer lock) */
 	spinlock_t tx_lock;		/* protects Host TX ring & tx_seq (inner lock) */
+	spinlock_t ier_lock;		/* serializes shared UBUS_SLV_IER BIT(0)/BIT(1) */
+	u32 ier_mask;			/* shadow of UBUS_SLV_IER */
 	struct mutex state_lock;	/* protects open_ports_mask, timer/irq */
 	struct mutex sgmii_lock;	/* serializes MDIO 6 bank-select ops */
 	u32 open_ports_mask;
@@ -400,13 +414,17 @@ struct bcm6856_xrdp_priv {
 	size_t fw_size;
 	bool stopping;
 
-	/* Shared RX NAPI + UBUS_SLV GIC_SPI 128 IRQ (hrtimer fallback for U-Boot FW) */
+	/* Shared RX NAPI Q0 (GIC_SPI 128 -> CPU 0) + Hardware RSS Q1 (GIC_SPI 129 -> CPU 1) */
 	struct net_device *napi_dev;
 	struct napi_struct rx_napi;
+	struct net_device *napi_dev1;
+	struct napi_struct rx_napi1;
 	struct hrtimer rx_timer;
 	int rx_irq;
+	int rx_irq1;
 	bool use_rx_irq;
 	u64 rx_irq_count;
+	u64 rx_irq1_count;
 	u64 poll_interval_ns;
 	u8 rx_idx;			/* dword index 0..0xfc step 4 */
 	bool rx_synced;			/* locked onto Runner HW write ptr */
@@ -427,12 +445,19 @@ struct bcm6856_xrdp_priv {
 	void __iomem *tx_c1_wakeup;
 	u32 tx_c1_prod[4];
 	u32 tx_c1_red_cons;
-	bool rx_c3_active;		/* Core 3 zero-poll SBPM->DDR RX DMA */
+	bool rx_c3_active;		/* Core 3 zero-poll SBPM->DDR RX DMA Q0 (CPU 0) */
+	u8 rx_c3_legacy_flush;		/* one-time legacy ring drain passes on C3 enable */
 	void __iomem *rx_c3_mem;
 	void *rx_c3_ddr_va;
 	dma_addr_t rx_c3_ddr_pa;
 	u32 rx_c3_cons;
 	u64 rx_c3_pkts;
+	bool rx_c7_active;		/* Core 7 hardware RSS RX DMA Q1 (CPU 1) */
+	void __iomem *rx_c7_mem;
+	void *rx_c7_ddr_va;
+	dma_addr_t rx_c7_ddr_pa;
+	u32 rx_c7_cons;
+	u64 rx_c7_pkts;
 	bool dpi_c2_active;		/* Core 2 first-packet 240B L7 DPI */
 	void __iomem *dpi_c2_mem;
 	void __iomem *dpi_c2_wakeup;
@@ -450,7 +475,8 @@ struct bcm6856_xrdp_priv {
 	struct bcm6856_sbpm_stats sbpm_stats;
 	bool sbpm_free_pending;		/* pipelined SBPM_FREE in flight (hw_lock) */
 	u16 sbpm_free_bn;
-	u64 src_port_hits[64];		/* raw (w1 >> 25) & 0x3f histogram */
+	u64 src_port_hits[64];		/* raw (w1 >> 25) & 0x3f histogram (Q0) */
+	u64 src_port_hits_q1[64];	/* raw (w1 >> 25) & 0x3f histogram (Q1 / Core 7 RSS) */
 	bool unknown_src_logged;
 	u32 last_sgmii_speed;
 	bool sgmii_pll_locked;

@@ -64,6 +64,8 @@ static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
 	spin_lock_bh(&priv->hw_lock);
 	memcpy(hits, priv->src_port_hits, sizeof(hits));
 	spin_unlock_bh(&priv->hw_lock);
+	for (i = 0; i < 64; i++)
+		hits[i] += READ_ONCE(priv->src_port_hits_q1[i]);
 
 	for (i = 0; i < ARRAY_SIZE(port_order); i++) {
 		u32 p = port_order[i];
@@ -92,6 +94,21 @@ static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
 			tx_d = u64_stats_read(&port->stats.tx_dropped);
 			tx_e = u64_stats_read(&port->stats.tx_errors);
 		} while (u64_stats_fetch_retry(&port->stats.syncp, start));
+		{
+			u64 q1_p, q1_b, q1_d, q1_e;
+
+			do {
+				start = u64_stats_fetch_begin(&port->rx_q1_stats.syncp);
+				q1_p = u64_stats_read(&port->rx_q1_stats.rx_packets);
+				q1_b = u64_stats_read(&port->rx_q1_stats.rx_bytes);
+				q1_d = u64_stats_read(&port->rx_q1_stats.rx_dropped);
+				q1_e = u64_stats_read(&port->rx_q1_stats.rx_errors);
+			} while (u64_stats_fetch_retry(&port->rx_q1_stats.syncp, start));
+			rx_p += q1_p;
+			rx_b += q1_b;
+			rx_d += q1_d;
+			rx_e += q1_e;
+		}
 
 		seq_printf(s, "[port %u / %s] open=%d link=%d speed=%d duplex=%d flags=0x%x\n",
 			   p, port->ndev->name, port->opened, port->link,
@@ -125,9 +142,10 @@ static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
 				   i, i & 0x1f, hits[i]);
 	}
 
-	seq_printf(s, "\nrx_idx=%u use_rx_irq=%d irq=%d irq_cnt=%llu poll_interval_ns=%llu open_mask=0x%x\n",
+	seq_printf(s, "\nrx_idx=%u use_rx_irq=%d irq=%d irq_cnt=%llu irq1=%d irq1_cnt=%llu rx_c3_pkts=%llu rx_c7_pkts=%llu poll_interval_ns=%llu open_mask=0x%x\n",
 		   priv->rx_idx, priv->use_rx_irq ? 1 : 0, priv->rx_irq,
-		   priv->rx_irq_count, priv->poll_interval_ns,
+		   priv->rx_irq_count, priv->rx_irq1, priv->rx_irq1_count,
+		   priv->rx_c3_pkts, priv->rx_c7_pkts, priv->poll_interval_ns,
 		   priv->open_ports_mask);
 	seq_printf(s, "tx_ring_active=%d tx_prod=%u tx_cons=0x%04x fpm_tx_ready=%d fpm_phys=%pa fpm_pkts=%llu fpm_fail=%llu sbpm_pkts=%llu bbh_ddrbyte=%u\n",
 		   priv->tx_ring_active ? 1 : 0, priv->tx_ring_prod & 63U,
@@ -275,11 +293,12 @@ static int bcm6856_runner_status_show(struct seq_file *s, void *unused)
 			   readl_relaxed(cr + BCM6856_RNR_CFG_PC_STS));
 	}
 
-	seq_printf(s, "\nUBUS_SLV ISR=0x%08x ISM=0x%08x IER=0x%08x (rx_irq=%d use=%d cnt=%llu)\n",
+	seq_printf(s, "\nUBUS_SLV ISR=0x%08x ISM=0x%08x IER=0x%08x (rx_irq=%d use=%d cnt=%llu rx_irq1=%d cnt1=%llu)\n",
 		   readl_relaxed(priv->xrdp + BCM6856_XRDP_UBUS_SLV_ISR),
 		   readl_relaxed(priv->xrdp + BCM6856_XRDP_UBUS_SLV_ISM),
 		   readl_relaxed(priv->xrdp + BCM6856_XRDP_UBUS_SLV_IER),
-		   priv->rx_irq, priv->use_rx_irq ? 1 : 0, priv->rx_irq_count);
+		   priv->rx_irq, priv->use_rx_irq ? 1 : 0, priv->rx_irq_count,
+		   priv->rx_irq1, priv->rx_irq1_count);
 	bcm6856_dump_block(s, "BBH_RX5", BCM6856_PHYS_XRDP + BCM6856_XRDP_BBH_RX5,
 			   bbh_rx5);
 	bcm6856_dump_block(s, "QM     ", BCM6856_PHYS_QM, priv->diag_qm);
