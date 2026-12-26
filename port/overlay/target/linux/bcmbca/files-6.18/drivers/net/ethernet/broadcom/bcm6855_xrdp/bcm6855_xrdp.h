@@ -13,6 +13,7 @@
 #ifndef __BCM6855_XRDP_H__
 #define __BCM6855_XRDP_H__
 
+#include <linux/bits.h>
 #include <linux/io.h>
 #include <linux/types.h>
 
@@ -31,6 +32,14 @@
 #define BCM6855_RNR_CNTXT_OFF		0x00018000UL	/* 32 KiB context RAM */
 #define BCM6855_RNR_REGS_BASE		0x82800000UL
 #define BCM6855_RNR_REGS_STRIDE		0x00001000UL
+
+/* RNR per-core register offsets (from BCM6855 SDK / rtrace evidence) */
+#define BCM6855_RNR_GLOBAL_CTRL		0x00U
+#define BCM6855_RNR_INT_CTRL		0x08U
+#define BCM6855_RNR_GEN_CFG		0x30U
+#define BCM6855_RNR_DDR_CFG		0x40U
+#define BCM6855_RNR_PSRAM_CFG		0x44U
+#define BCM6855_RNR_PC_STS		0x5cU
 
 /* CPU ring descriptors (16 entries x 16 B, see evidence doc) */
 #define BCM6855_CPU_RING_BASE		0x82703000UL
@@ -77,6 +86,13 @@
 /* MDIO (in PERF block, 6855_map_part.h) */
 #define BCM6855_MDIO_BASE		0xff802060UL
 #define BCM6855_MDIO_SIZE		0x00000010UL
+#define BCM6855_MDIO_CMD		0x00U
+#define BCM6855_MDIO_CFG		0x04U
+#define BCM6855_MDIO_CMD_BUSY		BIT(29)
+#define BCM6855_MDIO_CMD_FAIL		BIT(28)
+#define BCM6855_MDIO_CMD_OP_R22		(2U << 26)
+#define BCM6855_MDIO_CFG_C22		BIT(0)
+#define BCM6855_MDIO_CFG_FREERUN	BIT(13)
 
 /* GPIO / pinmux */
 #define BCM6855_GPIO_BASE		0xff800500UL

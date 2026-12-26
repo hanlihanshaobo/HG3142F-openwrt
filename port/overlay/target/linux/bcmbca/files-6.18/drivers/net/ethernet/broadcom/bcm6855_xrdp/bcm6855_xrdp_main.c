@@ -17,8 +17,10 @@
  * management, UNIMAC ports and MDIO/EGPHY.
  */
 
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/io.h>
+#include <linux/mii.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
@@ -61,10 +63,21 @@ module_param(dump_blocks, bool, 0444);
 MODULE_PARM_DESC(dump_blocks,
 		 "Dump the first word of each XRDP sub-block on probe (read-only)");
 
+static bool dump_detail = true;
+module_param(dump_detail, bool, 0444);
+MODULE_PARM_DESC(dump_detail,
+		 "Dump CPU ring descriptors and RNR core registers on probe (read-only)");
+
+static bool probe_mdio = true;
+module_param(probe_mdio, bool, 0444);
+MODULE_PARM_DESC(probe_mdio,
+		 "Read PHY IDs over the MDIO_V1 bus on probe (read-only)");
+
 struct bcm6855_xrdp_priv {
 	struct device *dev;
 	void __iomem *xrdp;	/* XRDP window, BCM6855_XRDP_SIZE bytes */
 	struct resource xrdp_res;
+	void __iomem *mdio;	/* MDIO_V1 at 0xff802060 */
 };
 
 static void bcm6855_xrdp_dump_blocks(struct bcm6855_xrdp_priv *priv)
@@ -84,6 +97,98 @@ static void bcm6855_xrdp_dump_blocks(struct bcm6855_xrdp_priv *priv)
 			blk->name, blk->base, val);
 		pr_info("%s: %-12s @0x%08x = 0x%08x\n",
 			BCM6855_XRDP_DRV_NAME, blk->name, blk->base, val);
+	}
+}
+
+static void bcm6855_xrdp_dump_rings(struct bcm6855_xrdp_priv *priv)
+{
+	u32 base = BCM6855_CPU_RING_BASE - BCM6855_XRDP_PHYS_BASE;
+	u32 i;
+
+	for (i = 0; i < BCM6855_CPU_RING_MAX; i++) {
+		void __iomem *p = priv->xrdp + base + i * BCM6855_CPU_RING_DESC_SIZE;
+		u32 w0 = readl(p);
+		u32 w1 = readl(p + 4);
+		u32 w2 = readl(p + 8);
+		u32 w3 = readl(p + 12);
+
+		if (!w0 && !w1 && !w2 && !w3)
+			continue;
+		pr_info("%s: ring[%02u] %08x %08x %08x %08x\n",
+			BCM6855_XRDP_DRV_NAME, i, w0, w1, w2, w3);
+	}
+}
+
+static void bcm6855_xrdp_dump_rnr(struct bcm6855_xrdp_priv *priv)
+{
+	u32 base = BCM6855_RNR_REGS_BASE - BCM6855_XRDP_PHYS_BASE;
+	u32 core;
+
+	for (core = 0; core < BCM6855_RNR_CORES; core++) {
+		void __iomem *p = priv->xrdp + base + core * BCM6855_RNR_REGS_STRIDE;
+		u32 gctl = readl(p + BCM6855_RNR_GLOBAL_CTRL);
+		u32 gen = readl(p + BCM6855_RNR_GEN_CFG);
+		u32 ddr = readl(p + BCM6855_RNR_DDR_CFG);
+		u32 psram = readl(p + BCM6855_RNR_PSRAM_CFG);
+		u32 pc = readl(p + BCM6855_RNR_PC_STS);
+
+		pr_info("%s: rnr%u gctl=%08x gen=%08x ddr=%08x psram=%08x pc=%08x\n",
+			BCM6855_XRDP_DRV_NAME, core, gctl, gen, ddr, psram, pc);
+	}
+}
+
+static int bcm6855_xrdp_mdio_read(struct bcm6855_xrdp_priv *priv, int addr,
+				  int reg, u16 *val)
+{
+	u32 cfg, cmd;
+	int retry;
+
+	if (!priv->mdio)
+		return -ENODEV;
+
+	cfg = readl(priv->mdio + BCM6855_MDIO_CFG);
+	cfg |= BCM6855_MDIO_CFG_C22 | BCM6855_MDIO_CFG_FREERUN;
+	writel(cfg, priv->mdio + BCM6855_MDIO_CFG);
+
+	cmd = BCM6855_MDIO_CMD_OP_R22 |
+	      (((u32)addr & 0x1fU) << 21) |
+	      (((u32)reg & 0x1fU) << 16) |
+	      BCM6855_MDIO_CMD_BUSY;
+	writel(cmd, priv->mdio + BCM6855_MDIO_CMD);
+
+	retry = 2000;
+	do {
+		cmd = readl(priv->mdio + BCM6855_MDIO_CMD);
+		if (!(cmd & BCM6855_MDIO_CMD_BUSY))
+			break;
+		udelay(10);
+	} while (--retry);
+
+	if (!retry)
+		return -ETIMEDOUT;
+	if (cmd & BCM6855_MDIO_CMD_FAIL)
+		return -EIO;
+
+	*val = cmd & 0xffffU;
+	return 0;
+}
+
+static void bcm6855_xrdp_probe_mdio(struct bcm6855_xrdp_priv *priv)
+{
+	int addr;
+
+	for (addr = 1; addr <= 6; addr++) {
+		u16 id1 = 0, id2 = 0, bmsr = 0;
+		int r1, r2, r3;
+
+		r1 = bcm6855_xrdp_mdio_read(priv, addr, MII_PHYSID1, &id1);
+		r2 = bcm6855_xrdp_mdio_read(priv, addr, MII_PHYSID2, &id2);
+		r3 = bcm6855_xrdp_mdio_read(priv, addr, MII_BMSR, &bmsr);
+		if (r1 || r2)
+			continue;
+		pr_info("%s: mdio%02d id=0x%04x%04x bmsr=0x%04x%s\n",
+			BCM6855_XRDP_DRV_NAME, addr, id1, id2, bmsr,
+			r3 ? " (bmsr read failed)" : "");
 	}
 }
 
@@ -112,6 +217,8 @@ static int bcm6855_xrdp_probe(struct platform_device *pdev)
 	priv->xrdp = regs;
 	platform_set_drvdata(pdev, priv);
 
+	priv->mdio = devm_ioremap(dev, BCM6855_MDIO_BASE, BCM6855_MDIO_SIZE);
+
 	dev_info(dev, "BCM6855 XRDP v%s: window 0x%08llx+0x%llx\n",
 		 BCM6855_XRDP_DRV_VERSION,
 		 (unsigned long long)res->start,
@@ -119,6 +226,14 @@ static int bcm6855_xrdp_probe(struct platform_device *pdev)
 
 	if (dump_blocks)
 		bcm6855_xrdp_dump_blocks(priv);
+
+	if (dump_detail) {
+		bcm6855_xrdp_dump_rings(priv);
+		bcm6855_xrdp_dump_rnr(priv);
+	}
+
+	if (probe_mdio)
+		bcm6855_xrdp_probe_mdio(priv);
 
 	return 0;
 }
