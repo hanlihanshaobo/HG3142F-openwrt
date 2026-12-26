@@ -584,6 +584,15 @@ int bcm6856_xrdp_load_rnr_fw_name(struct bcm6856_xrdp_priv *priv,
 		writel_relaxed(0, e + 0x08);
 		writel_relaxed(0, e + 0x0c);
 	}
+	/* Keep Core 0 FP_TXQ_TAIL synced with Core 1 mirrored FP_TXQ_HEAD across FW reloads */
+	if (priv->fp_dispatch_mask & BIT(1)) {
+		for (i = 0; i < 8U; i += 4U)
+			writel_relaxed(readl_relaxed(priv->bbh + 0x1110U + i),
+				       priv->bbh + 0x1118U + i);
+	} else {
+		for (i = 0x1110U; i < 0x1120U; i += 4U)
+			writel_relaxed(0U, priv->bbh + i);
+	}
 	bcm6856_be32_write(1U, priv->bbh + BCM6856_BBH_RX_IRQ_ITR_VAL);
 	bcm6856_be32_write(priv->fp_dispatch_mask,
 			   priv->bbh + BCM6856_BBH_FP_DISPATCH_MASK);
@@ -2028,6 +2037,12 @@ void bcm6856_xrdp_set_dispatch_mask(u32 mask)
 	}
 	spin_lock_bh(&priv->hw_lock);
 	newly_on = mask & ~priv->fp_dispatch_mask;
+	if (newly_on & BIT(1)) {
+		writel_relaxed(0U, priv->bbh + 0x1110U);
+		writel_relaxed(0U, priv->bbh + 0x1114U);
+		writel_relaxed(0U, priv->bbh + 0x1118U);
+		writel_relaxed(0U, priv->bbh + 0x111cU);
+	}
 	if (newly_on & BIT(3))
 		bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_TAP_C3_TAIL);
 	if (newly_on & BIT(4))
