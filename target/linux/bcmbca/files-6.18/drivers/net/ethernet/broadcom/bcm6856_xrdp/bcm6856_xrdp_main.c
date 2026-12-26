@@ -962,7 +962,7 @@ static irqreturn_t bcm6856_rx_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-#define BCM6856_RX_BATCH_MAX	8
+#define BCM6856_RX_BATCH_MAX	32
 
 static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 {
@@ -974,7 +974,7 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 	int work_done = 0;
 
 	while (work_done < budget) {
-		int bcnt = 0, bmax = min_t(int, BCM6856_RX_BATCH_MAX,
+		int bcnt = 0, c3_drained = 0, bmax = min_t(int, BCM6856_RX_BATCH_MAX,
 					   budget - work_done);
 		bool ring_empty = false;
 		int bi;
@@ -1031,6 +1031,12 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 				dma_wmb();
 				writel_relaxed(0U, e + 0x04U);
 				priv->rx_c3_cons = (cidx + 1U) & 63U;
+				c3_drained++;
+			}
+			/* Pipeline-wake Core 3 immediately so it refills freed slots while CPU runs GRO */
+			if (c3_drained > 0) {
+				wmb();
+				writel_relaxed(0U, priv->xrdp + 0x3004U);
 			}
 		}
 
@@ -1367,6 +1373,9 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 	u16 first_bn = 0, last_bn = 0, hdr16 = 0;
 	u8 nblk = 0;
 	int i, ret;
+
+	if (unlikely(READ_ONCE(priv->tx_pktgen_quiesced)))
+		return NETDEV_TX_BUSY;
 
 	if (unlikely(!READ_ONCE(port->link) || !skb->len ||
 		     skb->len > BCM6856_MAX_FRAME)) {
@@ -2051,6 +2060,117 @@ void bcm6856_xrdp_sync_host_tx_cnt(u8 out_cnt[6])
 	mutex_unlock(&bcm6856_offload_lock);
 }
 EXPORT_SYMBOL_GPL(bcm6856_xrdp_sync_host_tx_cnt);
+
+void bcm6856_xrdp_pktgen_tx_quiesce(bool quiesce)
+{
+	struct bcm6856_xrdp_priv *priv;
+	u32 i, s, wait;
+
+	mutex_lock(&bcm6856_offload_lock);
+	priv = g_bcm6856_xrdp_priv;
+	if (!priv) {
+		mutex_unlock(&bcm6856_offload_lock);
+		return;
+	}
+
+	if (quiesce) {
+		spin_lock_bh(&priv->tx_lock);
+		WRITE_ONCE(priv->tx_pktgen_quiesced, true);
+		spin_unlock_bh(&priv->tx_lock);
+
+		for (i = 0; i < BCM6856_MAX_PORTS; i++) {
+			if (priv->ports[i] && priv->ports[i]->ndev) {
+				netif_stop_queue(priv->ports[i]->ndev);
+				netif_tx_lock_bh(priv->ports[i]->ndev);
+				netif_tx_unlock_bh(priv->ports[i]->ndev);
+			}
+		}
+
+		/* Drain any queued Core 0 Thread 1 HOST_TX_RING frames */
+		if (priv->tx_ring_active && priv->bbh && priv->xrdp) {
+			wmb();
+			writel_relaxed(1U, priv->xrdp + BCM6856_XRDP_QM_DOORBELL);
+			wmb();
+			for (wait = 0; wait < 500U; wait++) {
+				bool busy = false;
+
+				for (s = 0; s < BCM6856_BBH_HOST_TX_ENTRIES; s++) {
+					void __iomem *sl = priv->bbh +
+							   BCM6856_BBH_HOST_TX_RING +
+							   (s << 4);
+					if (bcm6856_be32_read(sl + 0x00U) != 0U) {
+						busy = true;
+						break;
+					}
+				}
+				if (!busy)
+					break;
+				if ((wait & 15U) == 15U)
+					writel_relaxed(1U, priv->xrdp +
+						       BCM6856_XRDP_QM_DOORBELL);
+				udelay(10);
+			}
+		}
+	} else {
+		spin_lock_bh(&priv->tx_lock);
+		WRITE_ONCE(priv->tx_pktgen_quiesced, false);
+		spin_unlock_bh(&priv->tx_lock);
+
+		for (i = 0; i < BCM6856_MAX_PORTS; i++) {
+			if (priv->ports[i] && priv->ports[i]->ndev &&
+			    READ_ONCE(priv->ports[i]->opened))
+				netif_wake_queue(priv->ports[i]->ndev);
+		}
+	}
+	mutex_unlock(&bcm6856_offload_lock);
+}
+EXPORT_SYMBOL_GPL(bcm6856_xrdp_pktgen_tx_quiesce);
+
+void bcm6856_xrdp_resync_host_tx_cnt(u8 out_cnt[6])
+{
+	struct bcm6856_xrdp_priv *priv;
+	u8 prev_hw[BCM6856_MAX_PORTS] = {};
+	u32 i, wait;
+
+	mutex_lock(&bcm6856_offload_lock);
+	priv = g_bcm6856_xrdp_priv;
+	if (priv && priv->bbh) {
+		/* Wait briefly for the final <=5 in-flight BBH_TX frames to clear MAC */
+		for (i = 0; i < BCM6856_MAX_PORTS; i++)
+			prev_hw[i] = readb_relaxed(priv->bbh + BCM6856_BBH_TX_SEQ + i);
+		for (wait = 0; wait < 20U; wait++) {
+			bool moved = false;
+
+			udelay(50);
+			for (i = 0; i < BCM6856_MAX_PORTS; i++) {
+				u8 cur = readb_relaxed(priv->bbh + BCM6856_BBH_TX_SEQ + i);
+
+				if (cur != prev_hw[i]) {
+					prev_hw[i] = cur;
+					moved = true;
+				}
+			}
+			if (!moved)
+				break;
+		}
+
+		spin_lock_bh(&priv->tx_lock);
+		for (i = 0; i < BCM6856_MAX_PORTS; i++) {
+			u8 hw = readb_relaxed(priv->bbh + BCM6856_BBH_TX_SEQ + i);
+			u8 fp = readb_relaxed(priv->bbh + BCM6856_BBH_FP_TX_CNT + i);
+			u8 cnt = (u8)(hw - fp);
+
+			priv->tx_seq[i] = cnt;
+			writeb_relaxed(cnt, priv->bbh + BCM6856_BBH_HOST_TX_CNT + i);
+			if (out_cnt)
+				out_cnt[i] = cnt;
+		}
+		wmb();
+		spin_unlock_bh(&priv->tx_lock);
+	}
+	mutex_unlock(&bcm6856_offload_lock);
+}
+EXPORT_SYMBOL_GPL(bcm6856_xrdp_resync_host_tx_cnt);
 
 int bcm6856_xrdp_set_tx_core(bool enable, void __iomem *c1_mem,
 			     void __iomem *c1_wakeup)

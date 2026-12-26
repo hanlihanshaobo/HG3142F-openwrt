@@ -421,6 +421,7 @@ struct bcm6856_xrdp_priv {
 
 	/* v3.0 Multi-core Runner Packet-Plane Offload Handles */
 	u32 fp_dispatch_mask;		/* Core 0 hardware inter-core tap bitmask */
+	bool tx_pktgen_quiesced;	/* Host TX paused while Core 7 runs pktgen */
 	bool tx_core1_active;		/* Core 1 dedicated 4-queue TX + CNPL QoS */
 	void __iomem *tx_c1_mem;
 	void __iomem *tx_c1_wakeup;

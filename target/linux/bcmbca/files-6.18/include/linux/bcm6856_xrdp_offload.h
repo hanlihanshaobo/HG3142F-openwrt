@@ -48,5 +48,7 @@ int bcm6856_xrdp_alloc_pktgen_buf(u32 port_id, u32 len, u32 *fpm_idx_out,
 void bcm6856_xrdp_free_pktgen_buf(u32 fpm_idx, u32 len);
 u32 bcm6856_xrdp_read_umac_tx_pkts(u32 port_id);
 void bcm6856_xrdp_sync_host_tx_cnt(u8 out_cnt[6]);
+void bcm6856_xrdp_pktgen_tx_quiesce(bool quiesce);
+void bcm6856_xrdp_resync_host_tx_cnt(u8 out_cnt[6]);
 
 #endif /* _LINUX_BCM6856_XRDP_OFFLOAD_H_ */
