@@ -76,11 +76,24 @@
 #define BCM6856_BBH_RX_IRQ1_ITR_VAL	0x1148U	/* 8B-aligned BE32 2 -> UBUS_SLV_ITR BIT(1) */
 #define BCM6856_BBH_TX_RING_MODE	0x010cU	/* BE32: 1=64-slot TX ring @ 0x0c00 */
 #define BCM6856_BBH_TX_RING_CONS	0x0110U	/* BE32: Thr 1 TX ring consumer off */
-#define BCM6856_BBH_FP_POLICY_FLAGS	0x0114U	/* BE32: bit0=fakeip_bypass, bit1=drop_quic, bit2=ipv6_fp */
+#define BCM6856_BBH_FP_POLICY_FLAGS	0x0114U	/* BE32: bit0=fakeip_bypass, bit1=drop_quic, bit2=ipv6_fp, bit3=tcam_en */
 #define BCM6856_FP_POLICY_FAKEIP_BYPASS	BIT(0)
 #define BCM6856_FP_POLICY_DROP_QUIC	BIT(1)
 #define BCM6856_FP_POLICY_IPV6_FP	BIT(2)
+#define BCM6856_FP_POLICY_TCAM_EN	BIT(3)
 #define BCM6856_FP_POLICY_DEFAULT	(BCM6856_FP_POLICY_FAKEIP_BYPASS | BCM6856_FP_POLICY_IPV6_FP)
+#define BCM6856_BBH_FP_TCAM_VERDICT_W2	0x11e0U	/* BE32: per-pkt RX W2 TCAM QoS/slot metadata */
+#define BCM6856_BBH_FP_TCAM_DIRECT_FLG	0x11e4U	/* BE32: 1=exempt current pkt from proxy guard */
+#define BCM6856_BBH_FP_STAT_TCAM_HITS	0x11e8U	/* BE32: Core 0 hardware TCAM hits */
+#define BCM6856_BBH_FP_STAT_TCAM_DROP	0x11ecU	/* BE32: Core 0 TCAM wire-speed HW drops */
+#define BCM6856_BBH_FP_STAT_TCAM_BYPASS	0x11f0U	/* BE32: Core 0 TCAM proxy/host bypasses */
+#define BCM6856_BBH_FP_STAT_TCAM_DIRECT	0x11f4U	/* BE32: Core 0 TCAM forced direct fastpath */
+#define BCM6856_BBH_FP_STAT_TCAM_QOS	0x11f8U	/* BE32: Core 0 TCAM QoS classifications */
+#define BCM6856_BBH_FP_TCAM_DSCP_DIRTY	0x11fcU	/* BE32: 1=IPv4 DSCP remarked in FP_BLK0_BUF */
+#define BCM6856_BBH_FP_TCAM_RULE_HITS	0x1200U	/* 512 x BE32 per-slot hardware hit counters (0x1200..0x19ff) */
+#define BCM6856_TCAM_RULE_HIT_SLOTS	512U
+#define BCM6856_TCAM_SKB_PRIO_MAGIC	0x6850U
+#define BCM6856_TCAM_SKB_PRIO_MASK	0xfffcU
 #define BCM6856_BBH_FP_STAT_V6_HITS	0x0118U	/* BE32: IPv6 NATC tbl1 HW-forwarded */
 #define BCM6856_BBH_FP_STAT_V6_MISS	0x011cU	/* BE32: IPv6 NATC tbl1 misses */
 #define BCM6856_BBH_FP_STAT_FAKEIP	0x0120U	/* BE32: Fake-IP/DNS proxy bypasses */

@@ -53,4 +53,11 @@ void bcm6856_xrdp_sync_host_tx_cnt(u8 out_cnt[6]);
 void bcm6856_xrdp_pktgen_tx_quiesce(bool quiesce);
 void bcm6856_xrdp_resync_host_tx_cnt(u8 out_cnt[6]);
 
+/* Core 0 hardware TCAM (0x82e00000) classifier control & per-rule hit readback */
+void bcm6856_xrdp_set_tcam_enabled(bool enable);
+void bcm6856_xrdp_get_tcam_stats(u32 *hits, u32 *drops, u32 *bypass,
+				 u32 *direct, u32 *qos);
+u32 bcm6856_xrdp_get_tcam_rule_hits(u16 slot);
+void bcm6856_xrdp_clear_tcam_rule_hits(u16 slot, bool all);
+
 #endif /* _LINUX_BCM6856_XRDP_OFFLOAD_H_ */

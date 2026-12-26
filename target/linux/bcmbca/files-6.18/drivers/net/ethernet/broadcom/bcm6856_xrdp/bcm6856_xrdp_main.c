@@ -637,6 +637,10 @@ int bcm6856_xrdp_load_rnr_fw_name(struct bcm6856_xrdp_priv *priv,
 	bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_STAT_MISS);
 	bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_STAT_NONIP);
 	bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_STAT_TXFULL);
+	for (i = BCM6856_BBH_FP_TCAM_VERDICT_W2;
+	     i < BCM6856_BBH_FP_TCAM_RULE_HITS + BCM6856_TCAM_RULE_HIT_SLOTS * 4U;
+	     i += 4U)
+		writel_relaxed(0U, priv->bbh + i);
 
 	/* Re-populate egress SMAC table in RNR_MEM[0x0240] and ENCAP table in [0x0080] */
 	for (i = 0; i < BCM6856_BBH_SMAC_SLOTS; i++) {
@@ -811,6 +815,10 @@ static u8 bcm6856_classify_tx_queue(const struct sk_buff *skb)
 	u32 len = skb->len;
 	u16 et;
 	u32 off = ETH_HLEN;
+
+	if ((skb->priority & BCM6856_TCAM_SKB_PRIO_MASK) ==
+	    BCM6856_TCAM_SKB_PRIO_MAGIC)
+		return (u8)(skb->priority & 3U);
 
 	if (unlikely(len < ETH_HLEN))
 		return 2;
@@ -1108,6 +1116,9 @@ static int bcm6856_rx_poll_q1(struct napi_struct *napi, int budget)
 					} else {
 						memcpy(dst, src, len);
 					}
+					if (unlikely(w2 & BIT(23)))
+						skb->priority = BCM6856_TCAM_SKB_PRIO_MAGIC |
+								((w2 >> 21) & 3U);
 					batch_skbs[bcnt] = skb;
 					batch_ports[bcnt] = port;
 					batch_lens[bcnt] = len;
@@ -1241,6 +1252,9 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 						} else {
 							memcpy(dst, src, len);
 						}
+						if (unlikely(w2 & BIT(23)))
+							skb->priority = BCM6856_TCAM_SKB_PRIO_MAGIC |
+									((w2 >> 21) & 3U);
 						batch_skbs[bcnt] = skb;
 						batch_ports[bcnt] = port;
 						batch_lens[bcnt] = len;
@@ -1358,6 +1372,9 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 					u64_stats_update_end(&port->stats.syncp);
 					break;
 				}
+				if (unlikely(w2 & BIT(23)))
+					skb->priority = BCM6856_TCAM_SKB_PRIO_MAGIC |
+							((w2 >> 21) & 3U);
 
 				batch_skbs[bcnt] = skb;
 				batch_ports[bcnt] = port;
@@ -2715,6 +2732,90 @@ u32 bcm6856_xrdp_read_umac_tx_pkts(u32 port_id)
 	return val;
 }
 EXPORT_SYMBOL_GPL(bcm6856_xrdp_read_umac_tx_pkts);
+
+void bcm6856_xrdp_set_tcam_enabled(bool enable)
+{
+	struct bcm6856_xrdp_priv *priv;
+
+	mutex_lock(&bcm6856_offload_lock);
+	priv = g_bcm6856_xrdp_priv;
+	if (priv && priv->bbh) {
+		spin_lock_bh(&priv->hw_lock);
+		if (enable) {
+			priv->fp_policy_flags |= BCM6856_FP_POLICY_TCAM_EN;
+		} else {
+			priv->fp_policy_flags &= ~BCM6856_FP_POLICY_TCAM_EN;
+			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_TCAM_VERDICT_W2);
+			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_TCAM_DIRECT_FLG);
+			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_TCAM_DSCP_DIRTY);
+		}
+		bcm6856_be32_write(priv->fp_policy_flags,
+				   priv->bbh + BCM6856_BBH_FP_POLICY_FLAGS);
+		wmb();
+		spin_unlock_bh(&priv->hw_lock);
+	}
+	mutex_unlock(&bcm6856_offload_lock);
+}
+EXPORT_SYMBOL_GPL(bcm6856_xrdp_set_tcam_enabled);
+
+void bcm6856_xrdp_get_tcam_stats(u32 *hits, u32 *drops, u32 *bypass,
+				 u32 *direct, u32 *qos)
+{
+	struct bcm6856_xrdp_priv *priv = READ_ONCE(g_bcm6856_xrdp_priv);
+
+	if (hits)
+		*hits = (priv && priv->bbh) ?
+			bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_HITS) : 0U;
+	if (drops)
+		*drops = (priv && priv->bbh) ?
+			 bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_DROP) : 0U;
+	if (bypass)
+		*bypass = (priv && priv->bbh) ?
+			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_BYPASS) : 0U;
+	if (direct)
+		*direct = (priv && priv->bbh) ?
+			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_DIRECT) : 0U;
+	if (qos)
+		*qos = (priv && priv->bbh) ?
+		       bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_QOS) : 0U;
+}
+EXPORT_SYMBOL_GPL(bcm6856_xrdp_get_tcam_stats);
+
+u32 bcm6856_xrdp_get_tcam_rule_hits(u16 slot)
+{
+	struct bcm6856_xrdp_priv *priv = READ_ONCE(g_bcm6856_xrdp_priv);
+
+	if (!priv || !priv->bbh || slot >= BCM6856_TCAM_RULE_HIT_SLOTS)
+		return 0U;
+	return bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_TCAM_RULE_HITS +
+				 (u32)slot * 4U);
+}
+EXPORT_SYMBOL_GPL(bcm6856_xrdp_get_tcam_rule_hits);
+
+void bcm6856_xrdp_clear_tcam_rule_hits(u16 slot, bool all)
+{
+	struct bcm6856_xrdp_priv *priv;
+	u32 i;
+
+	mutex_lock(&bcm6856_offload_lock);
+	priv = g_bcm6856_xrdp_priv;
+	if (priv && priv->bbh) {
+		if (all) {
+			for (i = 0; i < BCM6856_TCAM_RULE_HIT_SLOTS; i++)
+				writel_relaxed(0U, priv->bbh + BCM6856_BBH_FP_TCAM_RULE_HITS + i * 4U);
+			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_STAT_TCAM_HITS);
+			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_STAT_TCAM_DROP);
+			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_STAT_TCAM_BYPASS);
+			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_STAT_TCAM_DIRECT);
+			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_FP_STAT_TCAM_QOS);
+		} else if (slot < BCM6856_TCAM_RULE_HIT_SLOTS) {
+			writel_relaxed(0U, priv->bbh + BCM6856_BBH_FP_TCAM_RULE_HITS + (u32)slot * 4U);
+		}
+		wmb();
+	}
+	mutex_unlock(&bcm6856_offload_lock);
+}
+EXPORT_SYMBOL_GPL(bcm6856_xrdp_clear_tcam_rule_hits);
 
 /* ------------------------------------------------------------------
  * ethtool_ops (live UNIMAC MIB + SBPM counters)

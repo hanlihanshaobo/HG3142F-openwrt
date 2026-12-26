@@ -264,7 +264,7 @@ static int bcm6856_runner_status_show(struct seq_file *s, void *unused)
 		   priv->attached_running ? 1 : 0, priv->fw_loaded ? 1 : 0,
 		   priv->fw_source[0] ? priv->fw_source : "none",
 		   priv->fw_size, priv->rnr_offload_enabled);
-	seq_printf(s, "fastpath: enable=%u init_done=%u policy=0x%x hits=%u v6_hits=%u freed=%u miss=%u v6_miss=%u nonip=%u fakeip=%u quic_drop=%u vlan=%u pppoe=%u txfull=%u\n",
+	seq_printf(s, "fastpath: enable=%u init_done=%u policy=0x%x hits=%u v6_hits=%u freed=%u miss=%u v6_miss=%u nonip=%u fakeip=%u quic_drop=%u vlan=%u pppoe=%u txfull=%u tcam_hits=%u tcam_drop=%u tcam_bypass=%u tcam_direct=%u tcam_qos=%u\n",
 		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_ENABLE),
 		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_INIT_DONE),
 		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_POLICY_FLAGS),
@@ -278,7 +278,12 @@ static int bcm6856_runner_status_show(struct seq_file *s, void *unused)
 		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_QUIC_DROP),
 		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_VLAN),
 		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_PPPOE),
-		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TXFULL));
+		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TXFULL),
+		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_HITS),
+		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_DROP),
+		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_BYPASS),
+		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_DIRECT),
+		   bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_QOS));
 	seq_puts(s, "\nRunner Cores 0..7:\n");
 	for (c = 0; c < BCM6856_RNR_NUM_CORES; c++) {
 		void __iomem *cr = rnr + c * BCM6856_XRDP_RNR_STRIDE;
@@ -479,7 +484,7 @@ static ssize_t fastpath_stats_show(struct kobject *kobj,
 	if (!priv || !priv->bbh)
 		return -ENODEV;
 	return sysfs_emit(buf,
-			  "enable=%u init_done=%u policy=0x%x hits=%u v6_hits=%u freed=%u miss=%u v6_miss=%u nonip=%u fakeip=%u quic_drop=%u vlan=%u pppoe=%u txfull=%u\n",
+			  "enable=%u init_done=%u policy=0x%x hits=%u v6_hits=%u freed=%u miss=%u v6_miss=%u nonip=%u fakeip=%u quic_drop=%u vlan=%u pppoe=%u txfull=%u tcam_hits=%u tcam_drop=%u tcam_bypass=%u tcam_direct=%u tcam_qos=%u\n",
 			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_ENABLE),
 			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_INIT_DONE),
 			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_POLICY_FLAGS),
@@ -493,7 +498,12 @@ static ssize_t fastpath_stats_show(struct kobject *kobj,
 			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_QUIC_DROP),
 			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_VLAN),
 			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_PPPOE),
-			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TXFULL));
+			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TXFULL),
+			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_HITS),
+			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_DROP),
+			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_BYPASS),
+			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_DIRECT),
+			  bcm6856_be32_read(priv->bbh + BCM6856_BBH_FP_STAT_TCAM_QOS));
 }
 static struct kobj_attribute attr_fastpath_stats = __ATTR_RO(fastpath_stats);
 
@@ -523,8 +533,9 @@ static ssize_t fp_policy_store(struct kobject *kobj,
 	val &= (BCM6856_FP_POLICY_FAKEIP_BYPASS |
 		BCM6856_FP_POLICY_DROP_QUIC |
 		BCM6856_FP_POLICY_IPV6_FP);
-	priv->fp_policy_flags = val;
-	bcm6856_be32_write(val, priv->bbh + BCM6856_BBH_FP_POLICY_FLAGS);
+	priv->fp_policy_flags = (priv->fp_policy_flags & BCM6856_FP_POLICY_TCAM_EN) | val;
+	bcm6856_be32_write(priv->fp_policy_flags,
+			   priv->bbh + BCM6856_BBH_FP_POLICY_FLAGS);
 	wmb();
 	return count;
 }
