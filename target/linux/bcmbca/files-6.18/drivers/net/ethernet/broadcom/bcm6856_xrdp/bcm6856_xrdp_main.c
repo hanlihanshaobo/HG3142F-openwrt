@@ -16,6 +16,7 @@
 
 #include <linux/bcm6856_xrdp_offload.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
@@ -764,7 +765,7 @@ static bool bcm6856_rx_has_pending(struct bcm6856_xrdp_priv *priv)
 	int tries, limit = priv->rx_synced ? 1 : BCM6856_BBH_RX_RING_ENTRIES;
 
 	if (READ_ONCE(priv->rx_c3_active) && priv->rx_c3_mem) {
-		u32 c3_idx = READ_ONCE(priv->rx_c3_cons) & 63U;
+		u32 c3_idx = READ_ONCE(priv->rx_c3_cons) & 127U;
 
 		if (bcm6856_be32_read(priv->rx_c3_mem + 0x0800U + (c3_idx << 4) + 0x04U))
 			return true;
@@ -857,12 +858,12 @@ static void bcm6856_tx_c1_drain_red_locked(struct bcm6856_xrdp_priv *priv)
 	}
 }
 
-/* Tap first/L7-candidate packet payloads (up to 240B) directly to Core 2 DPI ring */
+/* Tap first-packet L7-candidate headers to Core 2 L7 DPI ring */
 static void bcm6856_dpi_tap_raw(struct bcm6856_xrdp_priv *priv, u8 src_port,
 				const u8 *data, u32 len)
 {
-	u16 et, sp, dp;
-	u32 off = ETH_HLEN, ihl, l4_hdr, pay_off, pay_len;
+	u16 et, sp = 0, dp = 0;
+	u32 off = ETH_HLEN, ihl, l4_hdr = 0, pay_off, pay_len;
 	u8 proto;
 	u32 sip, dip;
 	bool want = false;
@@ -891,18 +892,20 @@ static void bcm6856_dpi_tap_raw(struct bcm6856_xrdp_priv *priv, u8 src_port,
 
 	sip = get_unaligned_be32(data + off + 12U);
 	dip = get_unaligned_be32(data + off + 16U);
-	sp = get_unaligned_be16(data + off + ihl);
-	dp = get_unaligned_be16(data + off + ihl + 2U);
 
 	if (proto == IPPROTO_UDP) {
 		l4_hdr = 8U;
+		sp = get_unaligned_be16(data + off + ihl);
+		dp = get_unaligned_be16(data + off + ihl + 2U);
 		if (sp == 53U || dp == 53U || sp == 443U || dp == 443U ||
 		    sp == 3478U || dp == 3478U || (dp >= 6881U && dp <= 6889U) ||
 		    ((dip >> 17) == 0x6309U))
 			want = true;
 	} else {
-		if (len < off + ihl + 20U)
+		if (len < off + ihl + 24U)
 			return;
+		sp = get_unaligned_be16(data + off + ihl);
+		dp = get_unaligned_be16(data + off + ihl + 2U);
 		l4_hdr = (u32)((data[off + ihl + 12U] >> 4) & 0x0fU) * 4U;
 		if (l4_hdr < 20U || len < off + ihl + l4_hdr + 4U)
 			return;
@@ -942,7 +945,8 @@ static void bcm6856_dpi_tap_raw(struct bcm6856_xrdp_priv *priv, u8 src_port,
 		put_unaligned_be32(dip, slot + 8U);
 		put_unaligned_be16(sp, slot + 12U);
 		put_unaligned_be16(dp, slot + 14U);
-		memcpy(slot + 16U, data + pay_off, pay_len);
+		if (pay_len > 0U)
+			memcpy(slot + 16U, data + pay_off, pay_len);
 		if (pay_len < 240U)
 			memset(slot + 16U + pay_len, 0, min_t(u32, 240U - pay_len, 8U));
 		dma_wmb();
@@ -971,7 +975,7 @@ static irqreturn_t bcm6856_rx_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-#define BCM6856_RX_BATCH_MAX	32
+#define BCM6856_RX_BATCH_MAX	64
 
 static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 {
@@ -989,13 +993,14 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 		int bi;
 
 		/*
-		 * Phase v3.0 Zero-Poll RX Path: Drain Core 3 (rx_dma_engine)
-		 * DDR Completion Ring FIRST with ZERO SBPM_NEXT / PSRAM / SBPM_FREE MMIO!
+		 * Phase v4.0 High-Throughput RX Path: Drain Core 3 (rx_dma_engine)
+		 * 128-slot Cacheable DDR Completion Ring with single-pass fused
+		 * csum_partial_copy_nocheck and ZERO SBPM_NEXT / PSRAM / SBPM_FREE MMIO!
 		 */
 		if (READ_ONCE(priv->rx_c3_active) && priv->rx_c3_mem &&
 		    priv->rx_c3_ddr_va) {
 			while (bcnt < bmax) {
-				u32 cidx = priv->rx_c3_cons & 63U;
+				u32 cidx = priv->rx_c3_cons & 127U;
 				void __iomem *e = priv->rx_c3_mem + 0x0800U + (cidx << 4);
 				u32 w1 = bcm6856_be32_read(e + 0x04U);
 				u32 slot, w2, len, raw_src;
@@ -1005,7 +1010,7 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 				if (!w1)
 					break;
 				dma_rmb();
-				slot = bcm6856_be32_read(e + 0x00U) & 63U;
+				slot = bcm6856_be32_read(e + 0x00U) & 127U;
 				w2 = bcm6856_be32_read(e + 0x08U);
 				dma_rmb();
 				len = (w1 >> 2) & 0x3fffU;
@@ -1017,9 +1022,27 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 					   port && READ_ONCE(port->opened))) {
 					skb = napi_alloc_skb(napi, len);
 					if (likely(skb)) {
+						size_t off = (size_t)slot << 11;
 						const u8 *src = (const u8 *)priv->rx_c3_ddr_va +
-								((size_t)slot << 11) + 2U;
-						memcpy(skb_put(skb, len), src, len);
+								off + 2U;
+						u8 *dst = skb_put(skb, len);
+
+						/* Invalidate clean cache lines for fresh Core 3 DMA write */
+						dma_sync_single_for_cpu(priv->dev,
+									priv->rx_c3_ddr_pa + off,
+									ALIGN(len + 2U, 64U),
+									DMA_FROM_DEVICE);
+						if (likely((port->ndev->features & NETIF_F_RXCSUM) &&
+							   len > ETH_HLEN)) {
+							memcpy(dst, src, ETH_HLEN);
+							skb->csum = csum_partial_copy_nocheck(
+								src + ETH_HLEN,
+								dst + ETH_HLEN,
+								len - ETH_HLEN);
+							skb->ip_summed = CHECKSUM_COMPLETE;
+						} else {
+							memcpy(dst, src, len);
+						}
 						batch_skbs[bcnt] = skb;
 						batch_ports[bcnt] = port;
 						batch_lens[bcnt] = len;
@@ -1039,7 +1062,7 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 				/* Release slot back to Core 3 AFTER copying out of DDR buffer */
 				dma_wmb();
 				writel_relaxed(0U, e + 0x04U);
-				priv->rx_c3_cons = (cidx + 1U) & 63U;
+				priv->rx_c3_cons = (cidx + 1U) & 127U;
 				c3_drained++;
 			}
 			/* Pipeline-wake Core 3 immediately so it refills freed slots while CPU runs GRO */
@@ -1162,9 +1185,10 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 			u32 len = batch_lens[bi];
 
 			bcm6856_dpi_tap_raw(priv, (u8)port->port_id, skb->data, len);
-			if (likely((port->ndev->features & NETIF_F_RXCSUM) &&
-				   len > ETH_HLEN)) {
-				/* Frame is hot in L1D right after SBPM copy: fold CHECKSUM_COMPLETE */
+			if (unlikely(skb->ip_summed == CHECKSUM_NONE) &&
+			    (port->ndev->features & NETIF_F_RXCSUM) &&
+			    len > ETH_HLEN) {
+				/* Legacy Core 0 SBPM copy path: fold CHECKSUM_COMPLETE */
 				skb->csum = csum_partial(skb->data + ETH_HLEN,
 							 len - ETH_HLEN, 0);
 				skb->ip_summed = CHECKSUM_COMPLETE;
@@ -2294,6 +2318,8 @@ int bcm6856_xrdp_set_rx_dma_core(bool enable, void __iomem *c3_mem,
 		priv->rx_c3_ddr_va = ddr_va;
 		priv->rx_c3_ddr_pa = ddr_pa;
 		priv->rx_c3_cons = 0;
+		if (priv->bbh)
+			bcm6856_be32_write(0U, priv->bbh + BCM6856_BBH_TAP_C3_TAIL);
 		WRITE_ONCE(priv->rx_c3_active, true);
 	} else {
 		WRITE_ONCE(priv->rx_c3_active, false);
