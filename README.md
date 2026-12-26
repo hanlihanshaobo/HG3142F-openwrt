@@ -33,6 +33,9 @@
 | 分区 | loader 2M / image 164M(UBI 双槽) / ipg 87M / factory 2M |
 
 完整证据链见 [`port/docs/HARDWARE.md`](port/docs/HARDWARE.md)，移植路线与风险见 [`port/docs/PORTING-PLAN.md`](port/docs/PORTING-PLAN.md)。
+2026-12-27 起 6.18 主线 LAN 适配按 crysister/bcm685xx 的纯源码规范重启，见
+[`port/docs/CRYSISTER-STYLE.md`](port/docs/CRYSISTER-STYLE.md) 与
+[`port/docs/XRDP-6855-PLAN.md`](port/docs/XRDP-6855-PLAN.md)（新驱动放 `port/overlay/target/linux/bcmbca/files-6.18/`）。
 
 ## 目录结构
 
