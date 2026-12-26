@@ -83,6 +83,17 @@
 	};
 
 	/*
+	 * XRDP / Runner 以太网复合体（0x82000000 起 16 MiB 窗口）。
+	 * 详见 files-6.18/.../bcm6855_xrdp/DT_BINDINGS.md；
+	 * M0 阶段只读块探测，网口由后续阶段启用。
+	 */
+	xrdp@82000000 {
+		compatible = "brcm,bcm6855-xrdp";
+		reg = <0x82000000 0x01000000>;
+		status = "okay";
+	};
+
+	/*
 	 * bcm_enet：unimac + Runner 交换芯片
 	 *
 	 * 数据来自实机原厂 DTS（orig_968552CREF_CM_XG.dts）。节点名加 bcm_
