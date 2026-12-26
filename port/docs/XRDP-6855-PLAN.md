@@ -56,14 +56,50 @@ crysister 在 BCM6856 上的做法证明另一条路可行：
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| M0 | 规范落地：`files-6.18`/`patches-6.18` 布局、`bcm6855_xrdp` 骨架（只读块探测）、Kconfig/Makefile 补丁 | **本次提交** |
-| M1 | 实机读块寄存器/版本，与 6856 驱动逐块对照；补 `DT_BINDINGS.md` | 待实机 |
+| M0 | 规范落地：`files-6.18`/`patches-6.18` 布局、`bcm6855_xrdp` 骨架（只读块探测）、Kconfig/Makefile 补丁 | **已完成（2026-12-27 实机通过）** |
+| M1 | 实机读块寄存器/版本，与 6856 驱动逐块对照；补 `DT_BINDINGS.md` | 进行中（M0 已读出首轮块值，见 §5） |
 | M2 | 补全 Runner ISA 表（以 `vrnr.bin` 校验），把 `rnr-asm.py` 移植进仓库 | 待做 |
 | M3 | host-bridge 微码（6855 地址）+ XRDP RX/TX ring + SBPM/FPM；`eth1..` 出包 | 待做 |
 | M4 | UNIMAC + EGPHY/SGMII + MDIO5（代码已在作者驱动中，可参考改写） | 待做 |
 | M5 | 与 `bcm_pcie`/r8169 共存（2.5G 口走 PCIe，4 个 LAN 走 XRDP） | 待做 |
 
-## 5. 约束
+## 5. M0 实机结果（2026-12-27）
+
+- CI：run `51974068831`（完整构建）success；run `51983550575`（module_only）success 导出
+  `zImage-nodtb`（6,668,272 B）+ `bcm96855-mb4784w.dtb`（8,528 B）。
+- 内核 `Image` 中确认包含驱动字符串 `BCM6855 XRDP` / `bcm6855_xrdp`。
+- `bootfs1` FIT 用新工具 `tools/fit_rebuild_slim.py` 重建（只保留 atf/uboot/fdt_uboot/kernel/
+  fdt_968552CREF_CM_XG + conf_uboot/conf_lx_968552CREF_CM_XG，删掉 38 个其它板 DTB/78 个配置）：
+  9,802,344 B（9.35 MiB）< bootfs1 静态卷 11,173,888 B，sha256 `a2dc425a…`。
+  > 原 `fit_rebuild.py` 保留全部 DTB 会得到 ~11.6 MB，超出 bootfs1 卷 11.17 MB。
+- `rootfs1` 用 CI 产物 `root.squashfs` 3,322,838 B，sha256 `c09186c9…`。
+- 两个卷写入后按长度 `dd | sha256sum` 回读一致；启动日志 `test_logs/6.18-xrdp-boot.log`。
+
+启动后驱动正常 probe（只读，无异常/无 panic）：
+
+```text
+[ 0.703552] bcm6855_xrdp 82000000.xrdp: BCM6855 XRDP v0.1: window 0x82000000+0x1000000
+RNR_MEM    @0x82700000 = 0x00000000    RNR_REGS   @0x82800000 = 0x0101f301
+RNR_INST0  @0x82710000 = 0x0600800a    DSPTCHR    @0x82880000 = 0x00000101
+RNR_CNTXT0 @0x82718000 = 0x4c000000    BBH_TX     @0x82890000 = 0x00000001
+RNR_PRED   @0x8271c000 = 0x40740000    BBH_RX     @0x82898000 = 0x00381215
+RNR_QUAD   @0x82808400 = 0x00000000    UBUS_MSTR  @0x8289c000 = 0x00000001
+UBUS_SLV   @0x828a0000 = 0xdeadbeef    SBPM       @0x828a1000 = 0x81ffc000
+DMA        @0x828a1800 = 0x00000004    PSRAM      @0x828a2800 = 0x02007fff
+UNIMAC     @0x828a8000 = 0x00000000    EGPHY      @0x828ba204 = 0x00000000
+SGMII      @0x828ba280 = 0x0000a017    TCAM       @0x82900000 = 0x45021500
+HASH       @0x82920000 = 0x00000000    BAC_IF     @0x82940000 = 0x00000000
+NATC       @0x82950000 = 0x10051500    FPM        @0x82a00000 = 0x00000000
+QM         @0x82c00000 = 0x00000307    DQM        @0x82c80000 = 0xccccdddd
+XRDP_REG   @0x82d00000 = 0xdeadbeaf
+```
+
+其他确认：`/proc/device-tree/xrdp@82000000` 存在且 status=okay；OpenWrt SNAPSHOT `r0-5fb9d9c`；
+USB 串口模块、r8169、realtek、hwmon、nft/ppp 全部正常加载（内核与 rootfs 同为 CI 构建，无失配）；
+U-Boot 启动日志里出现 `Chip ID: BCM68552C_A1` 与厂商 `XRDP Ethernet driver initialize`
+（`bcmbca_xrdp_init: Restore HW configuration` / `xrdp_leds_init Port 0..3 configured`）。
+
+## 6. 约束
 
 - 新驱动全部 `GPL-2.0-or-later` + SPDX，纯源码，`files-6.18` 下。
 - 不修改 `vendor/` 与 bootfs 路径；先保证 6.18 能继续从 NAND 启动、2.5G 可用。
