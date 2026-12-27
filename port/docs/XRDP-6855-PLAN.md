@@ -57,10 +57,10 @@ crysister 在 BCM6856 上的做法证明另一条路可行：
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | M0 | 规范落地：`files-6.18`/`patches-6.18` 布局、`bcm6855_xrdp` 骨架（只读块探测）、Kconfig/Makefile 补丁 | **已完成（2026-12-27 实机通过）** |
-| M1 | 实机读块寄存器/版本，与 6856 驱动逐块对照；补 `DT_BINDINGS.md` | 进行中（M0 已读出首轮块值，见 §5） |
+| M1 | 实机读块寄存器/版本，与 6856 驱动逐块对照；补 `DT_BINDINGS.md` | 已完成首轮（§5） |
 | M2 | 补全 Runner ISA 表（以 `vrnr.bin` 校验），把 `rnr-asm.py` 移植进仓库 | 待做 |
-| M3 | host-bridge 微码（6855 地址）+ XRDP RX/TX ring + SBPM/FPM；`eth1..` 出包 | 待做 |
-| M4 | UNIMAC + EGPHY/SGMII + MDIO5（代码已在作者驱动中，可参考改写） | 待做 |
+| M3 | host-bridge 微码（6855 地址）+ XRDP RX/TX ring + SBPM/FPM；`eth1..` 出包 | 待做（最大缺口） |
+| M4 | UNIMAC + EGPHY/SGMII + MDIO5（代码已在作者驱动中，可参考改写） | **EGPHY/MDIO 已完成**：QEGPHY 上电、RDB 校准、1G 自协商，lan1 link up（§7）；UNIMAC/netdev 待做 |
 | M5 | 与 `bcm_pcie`/r8169 共存（2.5G 口走 PCIe，4 个 LAN 走 XRDP） | 待做 |
 
 ## 5. M0 实机结果（2026-12-27）
@@ -150,6 +150,15 @@ egphy4 link=down bmsr=79c9 bmcr=1140 stat1000=0000
 > （`BCM6855_XRDP_DRV_NAME="bcm6855_xrdp_t"`）编成 `.ko`（vermagic 相同），
 > 串口用 `printf '\ooo'` 分块传上去，`unbind` 内置驱动 → `insmod` → `dmesg`。
 > 一次迭代 1 分钟，不用等 CI（CI 全量 ~40 分钟）。
+
+固化到内核后的验证（commit `5948d73`，CI run `52082255611`：
+`bootfs1-6.18.60-m2d.fit` 9,806,792 B sha `47c1b29e…`，`test_logs/6.18-xrdp-m2d-boot.log`）：
+
+```text
+qegphy ctrl=0x00000120
+egphy2 link=up bmsr=79ed bmcr=1140 stat1000=2800
+egphy1/3/4 link=down
+```
 
 ## 8. 约束
 
