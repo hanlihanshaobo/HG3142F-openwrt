@@ -25,7 +25,9 @@ void bcm6856_xrdp_unregister_offload(const struct bcm6856_rnr_offload_ops *ops);
 void bcm6856_xrdp_set_policer_mask(u32 mask);
 int bcm6856_xrdp_netdev_port_id(struct net_device *ndev, u8 *port_id);
 int bcm6856_xrdp_alloc_smac_idx(const u8 *mac, u8 *idx_out);
+void bcm6856_xrdp_free_smac_idx(u8 idx);
 int bcm6856_xrdp_alloc_encap_idx(u16 vlan_id, u16 pppoe_sid, u8 *idx_out);
+void bcm6856_xrdp_free_encap_idx(u8 idx);
 int bcm6856_xrdp_set_fastpath(bool enable);
 phys_addr_t bcm6856_xrdp_get_fpm_phys(void);
 

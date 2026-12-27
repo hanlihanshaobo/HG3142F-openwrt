@@ -111,13 +111,13 @@ static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
 			   p, port->ndev->name, port->opened, port->link,
 			   port->speed, port->duplex, port->ndev->flags);
 		if (port->is_pon) {
-			void __iomem *rxw = bcm6856_bbh_rx_wan_regs(priv);
-			void __iomem *txw = bcm6856_bbh_tx_wan_regs(priv);
+			struct bcm6856_pon_bbh_cnts c;
 			u8 tc = READ_ONCE(priv->pon_def_tcont);
 			u8 hw_seq = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_TX_SEQ + tc);
 			u8 sw_cnt = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_HOST_TX_CNT + tc);
 			u8 fp_cnt = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_FP_TX_CNT + tc);
 
+			bcm6856_pon_sample_bbh_counters(priv, &c);
 			seq_printf(s, "  PON cfg=%d mode=%u tx_en=%d def_flow=%u def_tcont=%u omci_flow=%u\n",
 				   priv->pon_configured ? 1 : 0, priv->pon_mode,
 				   priv->pon_tx_en ? 1 : 0, priv->pon_def_flow,
@@ -131,13 +131,9 @@ static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
 			seq_printf(s, "  SW TX pkts=%llu bytes=%llu drop=%llu err=%llu (raw=%llu raw_drop=%llu)\n",
 				   tx_p, tx_b, tx_d, tx_e,
 				   priv->pon_tx_raw_pkts, priv->pon_tx_raw_drops);
-			seq_printf(s, "  BBH_WAN RX inpkt=%u ploam=%u crc=%u TX ddrpkt=%u srampkt=%u pddrop=%u\n",
-				   readl_relaxed(rxw + BCM6856_BBH_RX_PM_INPKT),
-				   readl_relaxed(rxw + BCM6856_BBH_RX_PM_INPLOAM),
-				   readl_relaxed(rxw + BCM6856_BBH_RX_PM_CRCERROR),
-				   readl_relaxed(txw + BCM6856_BBH_TX_DBG_DDRPKT),
-				   readl_relaxed(txw + BCM6856_BBH_TX_DBG_SRAMPKT),
-				   readl_relaxed(txw + BCM6856_BBH_TX_DBG_PDDROP));
+			seq_printf(s, "  BBH_WAN RX inpkt=%llu ploam=%llu crc=%llu TX ddrpkt=%llu srampkt=%llu pddrop=%llu\n",
+				   c.rx_inpkt, c.rx_inploam, c.rx_crcerror,
+				   c.tx_ddrpkt, c.tx_srampkt, c.tx_pddrop);
 		} else {
 			void __iomem *conf = bcm6856_umac_conf(priv, p);
 			void __iomem *mib = bcm6856_umac_mib(priv, p);
@@ -193,15 +189,14 @@ static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(bcm6856_ports_status);
 
-static int yt8821_dbg_read_ext(struct bcm6856_mdio5 *mdio, u16 reg)
+static int yt8821_dbg_read_ext(struct mii_bus *bus, u16 reg)
 {
 	int ret;
 
-	ret = bcm6856_mdio5_write_c22(mdio, BCM6856_YT8821_MDIO_ADDR,
-				      0x1e, reg);
+	ret = __mdiobus_write(bus, BCM6856_YT8821_MDIO_ADDR, 0x1e, reg);
 	if (ret)
 		return ret;
-	return bcm6856_mdio5_read_c22(mdio, BCM6856_YT8821_MDIO_ADDR, 0x1f);
+	return __mdiobus_read(bus, BCM6856_YT8821_MDIO_ADDR, 0x1f);
 }
 
 static int bcm6856_serdes_yt8821_show(struct seq_file *s, void *unused)
@@ -246,60 +241,58 @@ static int bcm6856_serdes_yt8821_show(struct seq_file *s, void *unused)
 	seq_printf(s, "1G (0x8470:0x13):        0x%04x\n",
 		   bcm6856_sgmii_read(priv, 0x8473U) & 0xffff);
 
-	{
-		int id1 = bcm6856_mdio5_read_c22(&priv->mdio,
-						 BCM6856_EXT_PHY_MDIO_ADDR, 0x02);
-		int id2 = bcm6856_mdio5_read_c22(&priv->mdio,
-						 BCM6856_EXT_PHY_MDIO_ADDR, 0x03);
-		int c45_id1 = bcm6856_mdio5_read_c45(&priv->mdio,
-						     BCM6856_EXT_PHY_MDIO_ADDR,
-						     MDIO_MMD_PMAPMD, 0x02);
-		int c45_id2 = bcm6856_mdio5_read_c45(&priv->mdio,
-						     BCM6856_EXT_PHY_MDIO_ADDR,
-						     MDIO_MMD_PMAPMD, 0x03);
+	if (ext_bus) {
+		int id1 = __mdiobus_read(ext_bus, BCM6856_EXT_PHY_MDIO_ADDR, 0x02);
+		int id2 = __mdiobus_read(ext_bus, BCM6856_EXT_PHY_MDIO_ADDR, 0x03);
+		int c45_id1 = __mdiobus_c45_read(ext_bus,
+						 BCM6856_EXT_PHY_MDIO_ADDR,
+						 MDIO_MMD_PMAPMD, 0x02);
+		int c45_id2 = __mdiobus_c45_read(ext_bus,
+						 BCM6856_EXT_PHY_MDIO_ADDR,
+						 MDIO_MMD_PMAPMD, 0x03);
 
 		if (id1 == 0x4f51) {
 			seq_puts(s, "\n=== Motorcomm YT8821C (ext MDIO 7, C22) ===\n");
 			seq_printf(s, "BMCR (0x00):     0x%04x\n",
-				   bcm6856_mdio5_read_c22(&priv->mdio,
-							  BCM6856_EXT_PHY_MDIO_ADDR, 0x00) & 0xffff);
+				   __mdiobus_read(ext_bus,
+						  BCM6856_EXT_PHY_MDIO_ADDR, 0x00) & 0xffff);
 			seq_printf(s, "BMSR (0x01):     0x%04x\n",
-				   bcm6856_mdio5_read_c22(&priv->mdio,
-							  BCM6856_EXT_PHY_MDIO_ADDR, 0x01) & 0xffff);
+				   __mdiobus_read(ext_bus,
+						  BCM6856_EXT_PHY_MDIO_ADDR, 0x01) & 0xffff);
 			seq_printf(s, "PHYSID1 (0x02):  0x%04x\n", id1 & 0xffff);
 			seq_printf(s, "PHYSID2 (0x03):  0x%04x\n", id2 & 0xffff);
 			seq_printf(s, "PHYSR (0x11):    0x%04x\n",
-				   bcm6856_mdio5_read_c22(&priv->mdio,
-							  BCM6856_EXT_PHY_MDIO_ADDR, 0x11) & 0xffff);
+				   __mdiobus_read(ext_bus,
+						  BCM6856_EXT_PHY_MDIO_ADDR, 0x11) & 0xffff);
 			seq_printf(s, "EXT 0xa000:      0x%04x\n",
-				   yt8821_dbg_read_ext(&priv->mdio, 0xa000U) & 0xffff);
+				   yt8821_dbg_read_ext(ext_bus, 0xa000U) & 0xffff);
 			seq_printf(s, "EXT 0xa001:      0x%04x\n",
-				   yt8821_dbg_read_ext(&priv->mdio, 0xa001U) & 0xffff);
+				   yt8821_dbg_read_ext(ext_bus, 0xa001U) & 0xffff);
 			seq_printf(s, "EXT 0x0027:      0x%04x\n",
-				   yt8821_dbg_read_ext(&priv->mdio, 0x0027U) & 0xffff);
+				   yt8821_dbg_read_ext(ext_bus, 0x0027U) & 0xffff);
 		} else if (c45_id1 == 0x001c || id1 == 0x001c) {
 			seq_puts(s, "\n=== Realtek RTL8221B (ext MDIO 7, C45) ===\n");
 			seq_printf(s, "PMA ID1/ID2:     0x%04x:0x%04x (C22 0x%04x:0x%04x)\n",
 				   c45_id1 & 0xffff, c45_id2 & 0xffff,
 				   id1 & 0xffff, id2 & 0xffff);
 			seq_printf(s, "PMA CTRL1/STAT1: 0x%04x / 0x%04x\n",
-				   bcm6856_mdio5_read_c45(&priv->mdio,
-							  BCM6856_EXT_PHY_MDIO_ADDR,
-							  MDIO_MMD_PMAPMD, 0x0000) & 0xffff,
-				   bcm6856_mdio5_read_c45(&priv->mdio,
-							  BCM6856_EXT_PHY_MDIO_ADDR,
-							  MDIO_MMD_PMAPMD, 0x0001) & 0xffff);
+				   __mdiobus_c45_read(ext_bus,
+						      BCM6856_EXT_PHY_MDIO_ADDR,
+						      MDIO_MMD_PMAPMD, 0x0000) & 0xffff,
+				   __mdiobus_c45_read(ext_bus,
+						      BCM6856_EXT_PHY_MDIO_ADDR,
+						      MDIO_MMD_PMAPMD, 0x0001) & 0xffff);
 			seq_printf(s, "VND1 0x697a/7580:0x%04x / 0x%04x\n",
-				   bcm6856_mdio5_read_c45(&priv->mdio,
-							  BCM6856_EXT_PHY_MDIO_ADDR,
-							  MDIO_MMD_VEND1, 0x697a) & 0xffff,
-				   bcm6856_mdio5_read_c45(&priv->mdio,
-							  BCM6856_EXT_PHY_MDIO_ADDR,
-							  MDIO_MMD_VEND1, 0x7580) & 0xffff);
+				   __mdiobus_c45_read(ext_bus,
+						      BCM6856_EXT_PHY_MDIO_ADDR,
+						      MDIO_MMD_VEND1, 0x697a) & 0xffff,
+				   __mdiobus_c45_read(ext_bus,
+						      BCM6856_EXT_PHY_MDIO_ADDR,
+						      MDIO_MMD_VEND1, 0x7580) & 0xffff);
 			seq_printf(s, "VND2 PHYSR a434: 0x%04x\n",
-				   bcm6856_mdio5_read_c45(&priv->mdio,
-							  BCM6856_EXT_PHY_MDIO_ADDR,
-							  MDIO_MMD_VEND2, 0xa434) & 0xffff);
+				   __mdiobus_c45_read(ext_bus,
+						      BCM6856_EXT_PHY_MDIO_ADDR,
+						      MDIO_MMD_VEND2, 0xa434) & 0xffff);
 		} else {
 			seq_printf(s, "\n=== External 2.5G PHY (MDIO 7): C22=%04x:%04x C45=%04x:%04x ===\n",
 				   id1 & 0xffff, id2 & 0xffff,
@@ -557,8 +550,6 @@ static ssize_t bcm6856_rnr_fw_reload_write(struct file *file,
 					     const char __user *ubuf,
 					     size_t count, loff_t *ppos)
 {
-	struct seq_file *s = file->private_data;
-	struct bcm6856_xrdp_priv *priv = s->private;
 	char kbuf[32] = {};
 	char *arg;
 	bool trigger = false;
@@ -570,22 +561,18 @@ static ssize_t bcm6856_rnr_fw_reload_write(struct file *file,
 		return -EFAULT;
 	arg = strim(kbuf);
 	if (!strcmp(arg, "fastpath") || !strcmp(arg, "2")) {
-		ret = bcm6856_xrdp_load_rnr_fw_name(priv,
-						    BCM6856_RNR_FW_FASTPATH,
-						    true);
+		ret = bcm6856_xrdp_set_fastpath(true);
 		return ret ? ret : count;
 	}
 	if (!strcmp(arg, "bridge")) {
-		ret = bcm6856_xrdp_load_rnr_fw_name(priv,
-						    BCM6856_RNR_FW_NAME,
-						    false);
+		ret = bcm6856_xrdp_set_fastpath(false);
 		return ret ? ret : count;
 	}
 	ret = kstrtobool(arg, &trigger);
 	if (ret)
 		return ret;
 	if (trigger) {
-		ret = bcm6856_xrdp_load_rnr_fw(priv);
+		ret = bcm6856_xrdp_set_fastpath(false);
 		if (ret)
 			return ret;
 	}

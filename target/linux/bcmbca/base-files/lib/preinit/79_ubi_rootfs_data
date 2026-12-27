@@ -26,10 +26,21 @@ do_ensure_ubi_rootfs_data() {
 	[ "$has_owrt" = "1" ] && [ "$has_data" = "0" ] || return 0
 
 	read -r avail < /sys/class/ubi/ubi0/avail_eraseblocks 2>/dev/null || return 0
-	[ "$avail" -ge 8 ] 2>/dev/null || {
-		echo "bcm685xx: only $avail free UBI LEBs; skipping rootfs_data auto-create" > /dev/kmsg 2>/dev/null || true
+	[ "$avail" -ge 17 ] 2>/dev/null || {
+		echo "bcm685xx: only $avail free UBI LEBs (need >= 17); skipping rootfs_data auto-create" > /dev/kmsg 2>/dev/null || true
 		return 0
 	}
+
+	if [ ! -c /dev/ubi0 ] && [ -r /sys/class/ubi/ubi0/dev ]; then
+		local majmin
+		read -r majmin < /sys/class/ubi/ubi0/dev 2>/dev/null || true
+		case "$majmin" in
+		*:*)
+			mknod /dev/ubi0 c "${majmin%%:*}" "${majmin#*:}" 2>/dev/null || true
+			;;
+		esac
+	fi
+	[ -c /dev/ubi0 ] || return 0
 
 	# Prefer vol_id >= 20 (default 25) so stock dual-boot vol_ids 0..18 stay untouched.
 	local vid="" i

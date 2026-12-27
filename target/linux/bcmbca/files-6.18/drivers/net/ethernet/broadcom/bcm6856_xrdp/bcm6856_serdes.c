@@ -614,7 +614,6 @@ static int bcm6856_yt8821_apply_tuning_unlocked(struct phy_device *phydev)
 		{ 0x0372U, 0x5a3cU },
 		{ 0x0336U, 0xaa0aU },
 		{ 0x0340U, 0x3022U },
-		{ YT8821_EXT_CHIP_CONFIG, 0x0000U }, /* AUTO_BX2500_SGMII */
 	};
 	int i, val, ret;
 
@@ -631,6 +630,18 @@ static int bcm6856_yt8821_apply_tuning_unlocked(struct phy_device *phydev)
 			return ret;
 	}
 
+	/*
+	 * Select AUTO_BX2500_SGMII (bits [2:0] = 0) via RMW so upper bits
+	 * (including active-low SW_RST) remain untouched.
+	 */
+	val = yt8821_ext_read_unlocked(phydev, YT8821_EXT_CHIP_CONFIG);
+	if (val < 0)
+		return val;
+	ret = yt8821_ext_write_unlocked(phydev, YT8821_EXT_CHIP_CONFIG,
+					(u16)(val & ~0x0007U));
+	if (ret < 0)
+		return ret;
+
 	/* Disable SerDes/fiber auto-negotiation (0xa000 |= BIT(1), BMCR &= ~AN) */
 	val = yt8821_ext_read_unlocked(phydev, YT8821_EXT_RSSR);
 	if (val < 0)
@@ -641,11 +652,17 @@ static int bcm6856_yt8821_apply_tuning_unlocked(struct phy_device *phydev)
 		return ret;
 
 	val = __phy_read(phydev, MII_BMCR);
-	if (val < 0)
+	if (val < 0) {
+		(void)yt8821_ext_write_unlocked(phydev, YT8821_EXT_RSSR,
+						YT8821_RSSR_UTP_SPACE);
 		return val;
+	}
 	ret = __phy_write(phydev, MII_BMCR, val & ~BMCR_ANENABLE);
-	if (ret < 0)
+	if (ret < 0) {
+		(void)yt8821_ext_write_unlocked(phydev, YT8821_EXT_RSSR,
+						YT8821_RSSR_UTP_SPACE);
 		return ret;
+	}
 
 	/* Return to UTP register space and disable auto-sleep */
 	ret = yt8821_ext_write_unlocked(phydev, YT8821_EXT_RSSR,
@@ -662,7 +679,12 @@ static int bcm6856_yt8821_apply_tuning_unlocked(struct phy_device *phydev)
 
 static int bcm6856_yt8821_phy_fixup(struct phy_device *phydev)
 {
-	return bcm6856_yt8821_apply_tuning_unlocked(phydev);
+	int ret;
+
+	phy_lock_mdio_bus(phydev);
+	ret = bcm6856_yt8821_apply_tuning_unlocked(phydev);
+	phy_unlock_mdio_bus(phydev);
+	return ret;
 }
 
 /*
@@ -697,13 +719,28 @@ int bcm6856_yt8821_apply_board_tuning(struct phy_device *phydev)
 
 static u32 bcm6856_phy_get_id(struct phy_device *phydev)
 {
+	u32 id;
+
 	if (!phydev)
 		return 0;
 	if (!phydev->is_c45)
 		return phydev->phy_id;
-	if (phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD] &&
-	    phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD] != 0xffffffffU)
-		return phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD];
+
+	id = phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD];
+	if (id && id != 0xffffffffU)
+		return id;
+
+	if (phydev->mdio.bus && phydev->mdio.bus->read_c45) {
+		int id1 = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_PKGID1);
+		int id2 = phy_read_mmd(phydev, MDIO_MMD_PMAPMD, MDIO_PKGID2);
+
+		if (id1 >= 0 && id2 >= 0) {
+			id = ((u32)id1 << 16) | (u32)id2;
+			if (id && id != 0xffffffffU)
+				return id;
+		}
+	}
+
 	return phydev->phy_id;
 }
 

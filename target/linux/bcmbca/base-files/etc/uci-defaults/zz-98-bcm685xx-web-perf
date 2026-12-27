@@ -1,0 +1,19 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# BCM685xx Web UI (uHTTPd + LuCI ucode) transport tuning.
+# Named zz-* so it executes after luci-openclash (which sets script_timeout=3600).
+
+[ -f /etc/config/uhttpd ] || exit 0
+
+if [ -f /usr/lib/uhttpd_ucode.so ] && [ -f /usr/share/ucode/luci/uhttpd.uc ]; then
+	uci -q delete uhttpd.main.lua_prefix
+	uci -q del_list uhttpd.main.ucode_prefix='/cgi-bin/luci=/usr/share/ucode/luci/uhttpd.uc'
+	uci -q add_list uhttpd.main.ucode_prefix='/cgi-bin/luci=/usr/share/ucode/luci/uhttpd.uc'
+fi
+
+uci -q set uhttpd.main.script_timeout='60'
+uci -q set uhttpd.main.max_requests='16'
+uci -q commit uhttpd
+
+exit 0

@@ -34,8 +34,8 @@ static int bcm6856_sbpm_alloc_single(struct bcm6856_xrdp_priv *priv, u32 len,
 
 	for (i = 0; i < SBPM_MAX_SPINS; i++) {
 		v = readl_relaxed(sbpm + BCM6856_SBPM_ALLOC_STAT);
-		if ((v & (BCM6856_SBPM_STAT_RDY | BCM6856_SBPM_STAT_ACK)) ==
-		    (BCM6856_SBPM_STAT_RDY | BCM6856_SBPM_STAT_ACK))
+		if ((v & BCM6856_SBPM_STAT_RDY) &&
+		    !(v & BCM6856_SBPM_STAT_BUSY))
 			break;
 		if (i < SBPM_FAST_SPINS)
 			cpu_relax();
@@ -43,10 +43,11 @@ static int bcm6856_sbpm_alloc_single(struct bcm6856_xrdp_priv *priv, u32 len,
 			udelay(1);
 	}
 
-	if (i == SBPM_MAX_SPINS) {
+	if (i == SBPM_MAX_SPINS || !(v & BCM6856_SBPM_STAT_ACK)) {
 		priv->sbpm_stats.alloc_fail++;
 		dev_err_ratelimited(priv->dev,
-				    "SBPM alloc timeout stat=%08x free=%08x bac=%08x isr=%08x\n",
+				    "SBPM alloc %s stat=%08x free=%08x bac=%08x isr=%08x\n",
+				    i == SBPM_MAX_SPINS ? "timeout" : "NACK",
 				    v,
 				    readl_relaxed(sbpm + BCM6856_SBPM_FREE_STAT),
 				    readl_relaxed(sbpm + BCM6856_SBPM_GL_BAC),
@@ -79,7 +80,8 @@ int bcm6856_sbpm_free_wait(struct bcm6856_xrdp_priv *priv)
 
 	for (i = 0; i < SBPM_MAX_SPINS; i++) {
 		v = readl_relaxed(sbpm + BCM6856_SBPM_FREE_STAT);
-		if (v & BCM6856_SBPM_STAT_RDY) {
+		if ((v & BCM6856_SBPM_STAT_RDY) &&
+		    !(v & BCM6856_SBPM_STAT_BUSY)) {
 			if (v & BCM6856_SBPM_STAT_ACK) {
 				priv->sbpm_stats.free_ok++;
 				return 0;
@@ -187,8 +189,8 @@ int bcm6856_sbpm_alloc_chain(struct bcm6856_xrdp_priv *priv, u32 len,
 
 		for (i = 0; i < SBPM_MAX_SPINS; i++) {
 			v = readl_relaxed(sbpm + BCM6856_SBPM_LINK_STAT);
-			if ((v & (BCM6856_SBPM_STAT_RDY | BCM6856_SBPM_STAT_ACK)) ==
-			    (BCM6856_SBPM_STAT_RDY | BCM6856_SBPM_STAT_ACK))
+			if ((v & BCM6856_SBPM_STAT_RDY) &&
+			    !(v & BCM6856_SBPM_STAT_BUSY))
 				break;
 			if (i < SBPM_FAST_SPINS)
 				cpu_relax();
@@ -196,10 +198,11 @@ int bcm6856_sbpm_alloc_chain(struct bcm6856_xrdp_priv *priv, u32 len,
 				udelay(1);
 		}
 
-		if (i == SBPM_MAX_SPINS) {
+		if (i == SBPM_MAX_SPINS || !(v & BCM6856_SBPM_STAT_ACK)) {
 			priv->sbpm_stats.link_fail++;
 			dev_err_ratelimited(priv->dev,
-					    "SBPM link timeout prev=%u nb=%u stat=%08x\n",
+					    "SBPM link %s prev=%u nb=%u stat=%08x\n",
+					    i == SBPM_MAX_SPINS ? "timeout" : "NACK",
 					    prev, nb, v);
 			bcm6856_sbpm_free(priv, nb);
 			bcm6856_sbpm_free(priv, first);

@@ -30,4 +30,18 @@ define Device/tianyi_tewa_1108v
 endef
 TARGET_DEVICES += tianyi_tewa_1108v
 
+# Pre-compress static LuCI assets (>1 KiB) directly into read-only squashfs
+# so uhttpd serves <file>.gz with Content-Encoding: gzip (zero overlay waste).
+define Image/mkfs/squashfs-common
+	if [ -d "$(call mkfs_target_dir,$(1))/www/luci-static" ]; then \
+		find "$(call mkfs_target_dir,$(1))/www/luci-static" -type f \
+			\( -name '*.js' -o -name '*.css' -o -name '*.svg' \) \
+			-size +1024c \
+			-exec sh -c 'for f in "$$@"; do gzip -9nc "$$f" > "$$f.gz" && touch -r "$$f" "$$f.gz"; done' _ {} + ; \
+	fi
+	$(STAGING_DIR_HOST)/bin/mksquashfs4 $(call mkfs_target_dir,$(1)) $@ \
+		-nopad -noappend -root-owned \
+		-comp $(SQUASHFSCOMP) $(SQUASHFSOPT)
+endef
+
 $(eval $(call BuildImage))

@@ -160,6 +160,7 @@
 #define BCM6856_SBPM_BN_MASK		0x3fffU
 #define BCM6856_SBPM_NULL		0x3fffU
 #define BCM6856_MAX_FRAME		0x7ffU	/* 2047 B hardware limit */
+#define BCM6856_RX_DMA_MAX_FRAME	2046U	/* 2 B align pad + 2046 B == 2048 B DDR slot */
 #define BCM6856_MAX_RX_BLOCKS		32U
 
 /* XRDP window offsets (relative to BCM6856_PHYS_XRDP = 0x82d00000) */
@@ -668,7 +669,6 @@ struct bcm6856_xrdp_priv {
 	u32 tx_c1_prod[BCM6856_TX_C1_NUM_QUEUES];
 	u32 tx_c1_red_cons;
 	bool rx_c3_active;		/* Core 3 zero-poll SBPM->DDR RX DMA Q0 (CPU 0) */
-	u8 rx_c3_legacy_flush;		/* one-time legacy ring drain passes on C3 enable */
 	void __iomem *rx_c3_mem;
 	struct device *rx_c3_dma_dev;
 	void *rx_c3_ddr_va;
@@ -724,8 +724,10 @@ struct bcm6856_xrdp_priv {
 	u32 fp_policy_flags;		/* Phase B Core 0 policy bitmask */
 	u8 smac_tbl[BCM6856_BBH_SMAC_SLOTS][ETH_ALEN];
 	u8 smac_valid_mask;
+	u32 smac_refcnt[BCM6856_BBH_SMAC_SLOTS];
 	u32 encap_tbl[BCM6856_BBH_ENCAP_SLOTS];
 	u16 encap_valid_mask;
+	u32 encap_refcnt[BCM6856_BBH_ENCAP_SLOTS];
 
 	/* Factory base MAC */
 	u8 base_mac[ETH_ALEN];

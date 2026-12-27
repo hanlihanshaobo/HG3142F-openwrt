@@ -249,14 +249,14 @@ static int bcm6856_mii_write_c45(struct mii_bus *bus, int addr, int devnum,
  * if no C22 PHY answered (e.g. C45-only strapped RTL8221B), retry with native
  * Clause 45 and bind it to the exact same DT child node.
  */
-static void bcm6856_mdio5_probe_c45_fallback(struct bcm6856_xrdp_priv *priv,
-					     struct mii_bus *bus,
-					     struct device_node *np)
+static int bcm6856_mdio5_probe_c45_fallback(struct bcm6856_xrdp_priv *priv,
+					    struct mii_bus *bus,
+					    struct device_node *np)
 {
 	struct device_node *child;
 
 	if (!np)
-		return;
+		return 0;
 
 	for_each_available_child_of_node(np, child) {
 		struct phy_device *phy;
@@ -275,12 +275,22 @@ static void bcm6856_mdio5_probe_c45_fallback(struct bcm6856_xrdp_priv *priv,
 			continue;
 
 		phy = get_phy_device(bus, addr, true);
-		if (IS_ERR(phy))
+		if (IS_ERR(phy)) {
+			ret = PTR_ERR(phy);
+			if (ret == -EPROBE_DEFER) {
+				of_node_put(child);
+				return -EPROBE_DEFER;
+			}
 			continue;
+		}
 
 		ret = of_mdiobus_phy_device_register(bus, phy, child, addr);
 		if (ret) {
 			phy_device_free(phy);
+			if (ret == -EPROBE_DEFER) {
+				of_node_put(child);
+				return -EPROBE_DEFER;
+			}
 			dev_warn(priv->dev,
 				 "MDIO5 addr %d: C45 PHY register failed: %d\n",
 				 addr, ret);
@@ -291,12 +301,14 @@ static void bcm6856_mdio5_probe_c45_fallback(struct bcm6856_xrdp_priv *priv,
 			 "MDIO5 addr %d: auto-probed Clause 45 PHY (PMA ID 0x%08x)\n",
 			 addr, phy->c45_ids.device_ids[MDIO_MMD_PMAPMD]);
 	}
+
+	return 0;
 }
 
 static struct mii_bus *bcm6856_mdio5_alloc_bus(struct bcm6856_xrdp_priv *priv,
-						 const char *suffix,
-						 struct device_node *np,
-						 int *err_out)
+					       const char *suffix,
+					       struct device_node *np,
+					       bool is_ext, int *err_out)
 {
 	struct bcm6856_mdio5 *mdio = &priv->mdio;
 	struct mii_bus *bus;
@@ -320,15 +332,37 @@ static struct mii_bus *bcm6856_mdio5_alloc_bus(struct bcm6856_xrdp_priv *priv,
 	/* Reserve addr 6 (internal SGMIIPLUS2 SerDes) if auto-scanned */
 	bus->phy_mask = BIT(BCM6856_SGMII_MDIO_ADDR);
 
+	/*
+	 * Publish ext_mii_bus BEFORE of_mdiobus_register() so bcm6856_mii_bus_master()
+	 * routes mdio-ext probes onto Master 1 from the very first MDIO transaction.
+	 */
+	if (is_ext)
+		mdio->ext_mii_bus = bus;
+	else
+		mdio->mii_bus = bus;
+
 	ret = of_mdiobus_register(bus, np);
 	if (ret) {
+		if (is_ext)
+			mdio->ext_mii_bus = NULL;
+		else
+			mdio->mii_bus = NULL;
 		dev_err_probe(priv->dev, ret,
 			      "failed to register MDIO5 bus (%s)\n", suffix);
 		*err_out = ret;
 		return NULL;
 	}
 
-	bcm6856_mdio5_probe_c45_fallback(priv, bus, np);
+	ret = bcm6856_mdio5_probe_c45_fallback(priv, bus, np);
+	if (ret) {
+		mdiobus_unregister(bus);
+		if (is_ext)
+			mdio->ext_mii_bus = NULL;
+		else
+			mdio->mii_bus = NULL;
+		*err_out = ret;
+		return NULL;
+	}
 
 	*err_out = 0;
 	return bus;
@@ -371,24 +405,18 @@ int bcm6856_mdio5_init(struct bcm6856_xrdp_priv *priv,
 	mutex_unlock(&mdio->lock);
 
 	if (mdio_np || (!mdio_int_np && !mdio_ext_np)) {
-		mdio->mii_bus = bcm6856_mdio5_alloc_bus(priv, "mdio5",
-							mdio_np, &ret);
-		if (!mdio->mii_bus)
+		if (!bcm6856_mdio5_alloc_bus(priv, "mdio5", mdio_np, false, &ret))
 			return ret;
 	} else {
 		/* Dual-bus DT layout (mdio-int master=0, mdio-ext master=1) */
 		if (mdio_int_np) {
-			mdio->mii_bus = bcm6856_mdio5_alloc_bus(priv, "mdio-int",
-								mdio_int_np,
-								&ret);
-			if (!mdio->mii_bus)
+			if (!bcm6856_mdio5_alloc_bus(priv, "mdio-int",
+						     mdio_int_np, false, &ret))
 				return ret;
 		}
 		if (mdio_ext_np) {
-			mdio->ext_mii_bus =
-				bcm6856_mdio5_alloc_bus(priv, "mdio-ext",
-							mdio_ext_np, &ret);
-			if (!mdio->ext_mii_bus) {
+			if (!bcm6856_mdio5_alloc_bus(priv, "mdio-ext",
+						     mdio_ext_np, true, &ret)) {
 				if (mdio->mii_bus) {
 					mdiobus_unregister(mdio->mii_bus);
 					mdio->mii_bus = NULL;
