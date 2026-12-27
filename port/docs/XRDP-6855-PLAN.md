@@ -122,7 +122,36 @@ U-Boot 启动日志里出现 `Chip ID: BCM68552C_A1` 与厂商 `XRDP Ethernet dr
     是否 MDIO 地址字段/PHY 映射与预期一致（当前有线口在 lan1，理论上只有一个口 link up）。
 - 驱动 probe 正常、无 panic；6.18 其余功能（r8169 eth0、rootfs、串口）照常。
 
-## 7. 约束
+## 7. M2 结果：EGPHY 上电/校准/1G 链路（2026-12-27）
+
+纯源码驱动里按厂商 SDK（`compat/phy_drv_compat.c` / `phy_drv_6846_egphy.c`）
+补齐了以下三步，并用 loadable 测试模块在现有 6.18 内核上反复验证：
+
+1. **QEGPHY_CTRL（0x828ba20c）**：
+   - PHY_RESET=1 → PLL 250MHz → 清 IDDQ_GLOBAL_PWR/IDDQ_BIAS → `PHY_PHYAD=1`
+     （vendor DT 无 `base-addr`，默认 1；**写 2 会把四口 MDIO 地址整体移位，
+     这是之前 4 个 PHY 读数完全一样、link 永远 down 的原因**）→ PLL 125MHz → 释放 reset。
+   - 之前没做 QEGPHY_CTRL 初始化时 4 个口 BMCR/BMSR 都是同一组值且 link down。
+2. **EGPHY 初始化**：BMCR reset → `0x04=0x01e1`、`0x09=0x0200` → 12 条 RDB AFE 校准
+   （0x17=0x0f7e/0x15=0、0x1e/0x1f 写 RDB、0x87=0x8000 提交）→ AN restart。
+3. **等 1G 自动协商**：AN 后最多轮询 ~4s（BMSR 连读两次取 latch-low 后的当前值）。
+
+实测输出（测试模块 `bcm6855_xrdp_t.ko`，unbind 内置驱动后 insmod）：
+
+```text
+qegphy ctrl=0x00000522
+egphy1 link=down bmsr=79c9 bmcr=1140 stat1000=0000
+egphy2 link=up   bmsr=79ed bmcr=1140 stat1000=2800   <- lan1 有线口, 1000BASE-T full
+egphy3 link=down bmsr=79c9 bmcr=1140 stat1000=0000
+egphy4 link=down bmsr=79c9 bmcr=1140 stat1000=0000
+```
+
+> 快速迭代方法：在自己 Ubuntu 内核树里把同一份源码以不同驱动名
+> （`BCM6855_XRDP_DRV_NAME="bcm6855_xrdp_t"`）编成 `.ko`（vermagic 相同），
+> 串口用 `printf '\ooo'` 分块传上去，`unbind` 内置驱动 → `insmod` → `dmesg`。
+> 一次迭代 1 分钟，不用等 CI（CI 全量 ~40 分钟）。
+
+## 8. 约束
 
 - 新驱动全部 `GPL-2.0-or-later` + SPDX，纯源码，`files-6.18` 下。
 - 不修改 `vendor/` 与 bootfs 路径；先保证 6.18 能继续从 NAND 启动、2.5G 可用。
