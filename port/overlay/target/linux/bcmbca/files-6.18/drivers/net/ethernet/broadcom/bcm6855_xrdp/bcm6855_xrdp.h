@@ -83,6 +83,10 @@
 #define BCM6855_XRDP_REGS_BASE		0x82d00000UL
 #define BCM6855_XRDP_RCQ_GEN_CFG	0x82d08500UL
 
+/* QEGPHY control (PLL / reset / bias), vendor SDK qegphy_ctrl_init */
+#define BCM6855_QEGPHY_CTRL_BASE	0x828ba20cUL
+#define BCM6855_QEGPHY_CTRL_SIZE	0x4UL
+
 /* MDIO (in PERF block, 6855_map_part.h) */
 #define BCM6855_MDIO_BASE		0xff802060UL
 #define BCM6855_MDIO_SIZE		0x00000010UL

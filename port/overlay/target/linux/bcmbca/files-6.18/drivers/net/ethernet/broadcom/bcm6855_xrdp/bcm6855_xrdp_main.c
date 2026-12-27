@@ -83,6 +83,7 @@ struct bcm6855_xrdp_priv {
 	void __iomem *xrdp;	/* XRDP window, BCM6855_XRDP_SIZE bytes */
 	struct resource xrdp_res;
 	void __iomem *mdio;	/* MDIO_V1 at 0xff802060 */
+	void __iomem *qegphy;	/* QEGPHY ctrl at 0x828ba20c */
 };
 
 static void bcm6855_xrdp_dump_blocks(struct bcm6855_xrdp_priv *priv)
@@ -288,9 +289,50 @@ static int bcm6855_egphy_afe_init(struct bcm6855_xrdp_priv *priv, int phy)
 	return 0;
 }
 
+/* QEGPHY control block: PLL 125 MHz, bias/power, base_addr=2, release reset.
+ * Sequence taken from the BCM6855 vendor SDK (compat/phy_drv_compat.c
+ * qegphy_ctrl_init, verified to bring up 1G link on the vendor 4.19 stack).
+ */
+static void bcm6855_xrdp_qegphy_ctrl_init(struct bcm6855_xrdp_priv *priv)
+{
+	void __iomem *q = priv->qegphy;
+	u32 v;
+
+	if (!q)
+		return;
+
+	v = readl(q) | BIT(8);			/* PHY_RESET=1 */
+	writel(v, q);
+	mdelay(1);
+
+	v = readl(q) | BIT(21);			/* PLL 250MHz */
+	writel(v, q);
+	mdelay(1);
+
+	v = readl(q) & ~(BIT(6) | BIT(0));	/* global power / bias on */
+	writel(v, q);
+	mdelay(1);
+
+	v = readl(q) & ~0x1eu;			/* EXT_PWR_DOWN=0 */
+	v = (v & ~(0x1fu << 12)) | (2u << 12);	/* base_addr=2 */
+	writel(v, q);
+	mdelay(1);
+
+	v = readl(q) & ~BIT(21);		/* PLL 125MHz */
+	writel(v, q);
+
+	v = readl(q) & ~BIT(8);			/* release reset */
+	writel(v, q);
+	mdelay(1);
+
+	pr_info("%s: qegphy ctrl=0x%08x\n", BCM6855_XRDP_DRV_NAME, readl(q));
+}
+
 static void bcm6855_xrdp_phy_init(struct bcm6855_xrdp_priv *priv)
 {
 	int addr;
+
+	bcm6855_xrdp_qegphy_ctrl_init(priv);
 
 	for (addr = 1; addr <= 4; addr++) {
 		u16 bmcr = 0;
@@ -366,6 +408,8 @@ static int bcm6855_xrdp_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, priv);
 
 	priv->mdio = devm_ioremap(dev, BCM6855_MDIO_BASE, BCM6855_MDIO_SIZE);
+	priv->qegphy = devm_ioremap(dev, BCM6855_QEGPHY_CTRL_BASE,
+				    BCM6855_QEGPHY_CTRL_SIZE);
 
 	dev_info(dev, "BCM6855 XRDP v%s: window 0x%08llx+0x%llx\n",
 		 BCM6855_XRDP_DRV_VERSION,
