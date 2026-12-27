@@ -234,16 +234,28 @@
 		reg = <0x0 0x82db2000 0x0 0x0200>,  /* wan_top (strictly +0x000..+0x1ff; NEVER touch QEGPHY/SGMII at +0x200+) */
 		      <0x0 0x82d92000 0x0 0x2000>,  /* bbh_tx_wan */
 		      <0x0 0x82d95800 0x0 0x0400>,  /* bbh_rx_wan */
+		      <0x0 0x82db0000 0x0 0x1000>,  /* gpon_tx */
 		      <0x0 0x82db1000 0x0 0x1000>,  /* gpon_rx */
 		      <0x0 0x82db4000 0x0 0xe000>,  /* ngpon */
 		      <0x0 0x82dac000 0x0 0x4000>;  /* epon_top */
 		reg-names = "wan_top", "bbh_tx_wan", "bbh_rx_wan",
-			    "gpon_rx", "ngpon", "epon_top";
+			    "gpon_tx", "gpon_rx", "ngpon", "epon_top";
+		interrupts = <GIC_SPI 98 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 99 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 105 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 106 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 107 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "gpon_tx", "gpon_rx", "ngpon_tx_0",
+				  "ngpon_tx_1", "ngpon_rx";
 		los-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
 		tx-power-gpios = <&gpio0 12 GPIO_ACTIVE_HIGH>;
 		brcm,lbe-pin = <22>;
 		brcm,lbe-func = <1>;
-		brcm,lbe-active-low;
+		/*
+		 * LASER SAFETY: TEWA-1108V Semtech GN28L97B has verified
+		 * lbe_polarity = 1 (ACTIVE-HIGH pon_lbe_p on GPIO22); do NOT
+		 * set brcm,lbe-active-low!
+		 */
 		brcm,rogue-pin = <10>;
 		brcm,rogue-func = <2>;
 		i2c-bus = <&i2c0>;

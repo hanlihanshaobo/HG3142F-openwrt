@@ -57,7 +57,7 @@ DEFINE_SHOW_ATTRIBUTE(bcm6856_sbpm_status);
 static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
 {
 	struct bcm6856_xrdp_priv *priv = s->private;
-	static const u32 port_order[] = { 5, 2, 1, 0 };
+	static const u32 port_order[] = { 6, 5, 2, 1, 0 };
 	u64 hits[64];
 	int i;
 
@@ -70,12 +70,6 @@ static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
 	for (i = 0; i < ARRAY_SIZE(port_order); i++) {
 		u32 p = port_order[i];
 		struct bcm6856_port *port = priv->ports[p];
-		void __iomem *conf = bcm6856_umac_conf(priv, p);
-		void __iomem *mib = bcm6856_umac_mib(priv, p);
-		void __iomem *top = bcm6856_umac_top(priv, p);
-		u8 hw_seq = readb_relaxed(priv->bbh + BCM6856_BBH_TX_SEQ + p);
-		u8 sw_cnt = readb_relaxed(priv->bbh + BCM6856_BBH_HOST_TX_CNT + p);
-		u8 fp_cnt = readb_relaxed(priv->bbh + BCM6856_BBH_FP_TX_CNT + p);
 		unsigned int start;
 		u64 rx_p = 0, rx_b = 0, rx_d = 0, rx_e = 0;
 		u64 tx_p = 0, tx_b = 0, tx_d = 0, tx_e = 0;
@@ -116,26 +110,63 @@ static int bcm6856_ports_status_show(struct seq_file *s, void *unused)
 		seq_printf(s, "[port %u / %s] open=%d link=%d speed=%d duplex=%d flags=0x%x\n",
 			   p, port->ndev->name, port->opened, port->link,
 			   port->speed, port->duplex, port->ndev->flags);
-		seq_printf(s, "  UMAC CMD=0x%08x IPG=0x%08x RX_MAX=0x%08x TOP=0x%08x\n",
-			   readl_relaxed(conf + BCM6856_UMAC_CMD),
-			   readl_relaxed(conf + BCM6856_UMAC_HD_BKP_CNTL),
-			   readl_relaxed(conf + BCM6856_UMAC_RX_MAX_PKT_SIZE),
-			   readl_relaxed(top + BCM6856_UMAC_TOP_CTRL));
-		seq_printf(s, "  tx_seq sw=%u fp=%u hw=%u out=%u\n",
-			   sw_cnt, fp_cnt, hw_seq,
-			   (u8)((sw_cnt + fp_cnt) - hw_seq));
-		seq_printf(s, "  SW RX pkts=%llu bytes=%llu drop=%llu err=%llu\n",
-			   rx_p, rx_b, rx_d, rx_e);
-		seq_printf(s, "  SW TX pkts=%llu bytes=%llu drop=%llu err=%llu\n",
-			   tx_p, tx_b, tx_d, tx_e);
-		seq_printf(s, "  MIB RX pkt=%u bytes=%u fcs=%u ovr=%u TX pkt=%u bytes=%u fcs=%u\n",
-			   readl_relaxed(mib + BCM6856_MIB_RX_PKT),
-			   readl_relaxed(mib + BCM6856_MIB_RX_BYTES),
-			   readl_relaxed(mib + BCM6856_MIB_RX_FCS),
-			   readl_relaxed(mib + BCM6856_MIB_RX_OVR),
-			   readl_relaxed(mib + BCM6856_MIB_TX_PKTS),
-			   readl_relaxed(mib + BCM6856_MIB_TX_BYTES),
-			   readl_relaxed(mib + BCM6856_MIB_TX_FCS));
+		if (port->is_pon) {
+			void __iomem *rxw = bcm6856_bbh_rx_wan_regs(priv);
+			void __iomem *txw = bcm6856_bbh_tx_wan_regs(priv);
+			u8 tc = READ_ONCE(priv->pon_def_tcont);
+			u8 hw_seq = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_TX_SEQ + tc);
+			u8 sw_cnt = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_HOST_TX_CNT + tc);
+			u8 fp_cnt = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_FP_TX_CNT + tc);
+
+			seq_printf(s, "  PON cfg=%d mode=%u tx_en=%d def_flow=%u def_tcont=%u omci_flow=%u\n",
+				   priv->pon_configured ? 1 : 0, priv->pon_mode,
+				   priv->pon_tx_en ? 1 : 0, priv->pon_def_flow,
+				   tc, priv->pon_omci_flow);
+			seq_printf(s, "  wan_seq[tcont %u] sw=%u fp=%u hw=%u out=%u\n",
+				   tc, sw_cnt, fp_cnt, hw_seq,
+				   (u8)((sw_cnt + fp_cnt) - hw_seq));
+			seq_printf(s, "  SW RX pkts=%llu bytes=%llu drop=%llu err=%llu (ploam=%llu omci=%llu oam=%llu)\n",
+				   rx_p, rx_b, rx_d, rx_e,
+				   priv->pon_rx_ploam, priv->pon_rx_omci, priv->pon_rx_oam);
+			seq_printf(s, "  SW TX pkts=%llu bytes=%llu drop=%llu err=%llu (raw=%llu raw_drop=%llu)\n",
+				   tx_p, tx_b, tx_d, tx_e,
+				   priv->pon_tx_raw_pkts, priv->pon_tx_raw_drops);
+			seq_printf(s, "  BBH_WAN RX inpkt=%u ploam=%u crc=%u TX ddrpkt=%u srampkt=%u pddrop=%u\n",
+				   readl_relaxed(rxw + BCM6856_BBH_RX_PM_INPKT),
+				   readl_relaxed(rxw + BCM6856_BBH_RX_PM_INPLOAM),
+				   readl_relaxed(rxw + BCM6856_BBH_RX_PM_CRCERROR),
+				   readl_relaxed(txw + BCM6856_BBH_TX_DBG_DDRPKT),
+				   readl_relaxed(txw + BCM6856_BBH_TX_DBG_SRAMPKT),
+				   readl_relaxed(txw + BCM6856_BBH_TX_DBG_PDDROP));
+		} else {
+			void __iomem *conf = bcm6856_umac_conf(priv, p);
+			void __iomem *mib = bcm6856_umac_mib(priv, p);
+			void __iomem *top = bcm6856_umac_top(priv, p);
+			u8 hw_seq = readb_relaxed(priv->bbh + BCM6856_BBH_TX_SEQ + p);
+			u8 sw_cnt = readb_relaxed(priv->bbh + BCM6856_BBH_HOST_TX_CNT + p);
+			u8 fp_cnt = readb_relaxed(priv->bbh + BCM6856_BBH_FP_TX_CNT + p);
+
+			seq_printf(s, "  UMAC CMD=0x%08x IPG=0x%08x RX_MAX=0x%08x TOP=0x%08x\n",
+				   readl_relaxed(conf + BCM6856_UMAC_CMD),
+				   readl_relaxed(conf + BCM6856_UMAC_HD_BKP_CNTL),
+				   readl_relaxed(conf + BCM6856_UMAC_RX_MAX_PKT_SIZE),
+				   readl_relaxed(top + BCM6856_UMAC_TOP_CTRL));
+			seq_printf(s, "  tx_seq sw=%u fp=%u hw=%u out=%u\n",
+				   sw_cnt, fp_cnt, hw_seq,
+				   (u8)((sw_cnt + fp_cnt) - hw_seq));
+			seq_printf(s, "  SW RX pkts=%llu bytes=%llu drop=%llu err=%llu\n",
+				   rx_p, rx_b, rx_d, rx_e);
+			seq_printf(s, "  SW TX pkts=%llu bytes=%llu drop=%llu err=%llu\n",
+				   tx_p, tx_b, tx_d, tx_e);
+			seq_printf(s, "  MIB RX pkt=%u bytes=%u fcs=%u ovr=%u TX pkt=%u bytes=%u fcs=%u\n",
+				   readl_relaxed(mib + BCM6856_MIB_RX_PKT),
+				   readl_relaxed(mib + BCM6856_MIB_RX_BYTES),
+				   readl_relaxed(mib + BCM6856_MIB_RX_FCS),
+				   readl_relaxed(mib + BCM6856_MIB_RX_OVR),
+				   readl_relaxed(mib + BCM6856_MIB_TX_PKTS),
+				   readl_relaxed(mib + BCM6856_MIB_TX_BYTES),
+				   readl_relaxed(mib + BCM6856_MIB_TX_FCS));
+		}
 	}
 
 	seq_puts(s, "\nRX raw src_port ((w2 >> 25) & 0x3f) histogram:\n");
@@ -328,6 +359,136 @@ static int bcm6856_runner_status_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(bcm6856_runner_status);
+
+static int bcm6856_wan_status_show(struct seq_file *s, void *unused)
+{
+	struct bcm6856_xrdp_priv *priv = s->private;
+	void __iomem *rxw = bcm6856_bbh_rx_wan_regs(priv);
+	void __iomem *txw = bcm6856_bbh_tx_wan_regs(priv);
+	void __iomem *dma1 = bcm6856_dma1_regs(priv);
+	void __iomem *sdma1 = bcm6856_sdma1_regs(priv);
+	void __iomem *disp = bcm6856_dsptchr_regs(priv);
+	struct bcm6856_port *pon = priv->ports[BCM6856_PORT_PON];
+	struct bcm6856_pon_bbh_cnts c;
+	u32 q;
+
+	bcm6856_pon_sample_bbh_counters(priv, &c);
+
+	seq_printf(s, "=== XRDP PON WAN State ===\n");
+	seq_printf(s, "configured=%d mode=%u tx_en=%d def_flow=%u def_tcont=%u omci_flow=%u omci_tcont=%u\n",
+		   priv->pon_configured ? 1 : 0, priv->pon_mode,
+		   priv->pon_tx_en ? 1 : 0, priv->pon_def_flow,
+		   priv->pon_def_tcont, priv->pon_omci_flow,
+		   priv->pon_omci_tcont);
+	if (pon)
+		seq_printf(s, "pon0: open=%d link=%d speed=%d mtu=%u mac=%pM features=0x%llx\n",
+			   pon->opened ? 1 : 0, pon->link, pon->speed,
+			   pon->ndev->mtu, pon->ndev->dev_addr,
+			   (unsigned long long)pon->ndev->features);
+	seq_printf(s, "SW ctrl: rx_ploam=%llu rx_omci=%llu rx_oam=%llu tx_raw=%llu tx_raw_drop=%llu\n",
+		   priv->pon_rx_ploam, priv->pon_rx_omci, priv->pon_rx_oam,
+		   priv->pon_tx_raw_pkts, priv->pon_tx_raw_drops);
+
+	seq_puts(s, "\n=== BBH_RX_WAN (0x82d95800) ===\n");
+	seq_printf(s, "BBCFG=0x%08x DISPVIQ=0x%08x EXCLQCFG=0x%08x SDMACFG=0x%08x\n",
+		   readl_relaxed(rxw + BCM6856_BBH_RX_BBCFG),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_DISPVIQ),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_EXCLQCFG),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_SDMACFG));
+	seq_printf(s, "MACMODE=0x%08x ENABLE=0x%08x MINPKT0=0x%08x MAXPKT0=0x%08x SOP=0x%08x\n",
+		   readl_relaxed(rxw + BCM6856_BBH_RX_MACMODE),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_ENABLE),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_MINPKT0),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_MAXPKT0),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_SOPOFFSET));
+	seq_printf(s, "MINPKTSEL=0x%08x/0x%08x MAXPKTSEL=0x%08x/0x%08x\n",
+		   readl_relaxed(rxw + BCM6856_BBH_RX_MINPKTSEL0),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_MINPKTSEL1),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_MAXPKTSEL0),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_MAXPKTSEL1));
+	seq_printf(s, "PM: inpkt=%llu inploam=%llu tooshort=%llu toolong=%llu crc=%llu enc=%llu runt=%llu epontype=%llu\n",
+		   c.rx_inpkt, c.rx_inploam, c.rx_tooshort, c.rx_toolong,
+		   c.rx_crcerror, c.rx_encrypterror, c.rx_runterror,
+		   c.rx_epontyperror);
+	seq_printf(s, "PM drop: dispcong=%llu/%llu nosbpm=%llu/%llu nosdma=%llu/%llu dbg_crdt=0x%08x dbg_sdma=0x%08x dbg_drop=0x%08x\n",
+		   c.rx_dispcong, c.rx_dispcong_ploam,
+		   c.rx_nosbpmsbn, c.rx_nosbpmsbn_ploam,
+		   c.rx_nosdmacd, c.rx_nosdmacd_ploam,
+		   readl_relaxed(rxw + BCM6856_BBH_RX_DBG_CREDITCNT),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_DBG_SDMACNT),
+		   readl_relaxed(rxw + BCM6856_BBH_RX_DBG_DROPSTATUS));
+
+	seq_puts(s, "\n=== BBH_TX_WAN (0x82d92000) ===\n");
+	seq_printf(s, "MACTYPE=0x%08x BBCFG_1=0x%08x BBCFG_2=0x%08x DDRCFG=0x%08x DFIFO=0x%08x\n",
+		   readl_relaxed(txw + BCM6856_BBH_TX_MACTYPE),
+		   readl_relaxed(txw + BCM6856_BBH_TX_BBCFG_1),
+		   readl_relaxed(txw + BCM6856_BBH_TX_BBCFG_2),
+		   readl_relaxed(txw + BCM6856_BBH_TX_DDR_CFG),
+		   readl_relaxed(txw + BCM6856_BBH_TX_DFIFOCTRL));
+	seq_printf(s, "RNRCFG_1=0x%08x RNRCFG_2=0x%08x DMACFG=0x%08x SDMACFG=0x%08x EPNCFG=0x%08x\n",
+		   readl_relaxed(txw + BCM6856_BBH_TX_RNRCFG_1(0)),
+		   readl_relaxed(txw + BCM6856_BBH_TX_RNRCFG_2(0)),
+		   readl_relaxed(txw + BCM6856_BBH_TX_DMACFG),
+		   readl_relaxed(txw + BCM6856_BBH_TX_SDMACFG),
+		   readl_relaxed(txw + BCM6856_BBH_TX_WAN_EPNCFG));
+	seq_printf(s, "DBG: ddrpd=%llu srampd=%llu pddrop=%llu ddrpkt=%llu srampkt=%llu ddrbyte=%llu srambyte=%llu flush=%llu lenerr=%llu gnnull=%llu\n",
+		   c.tx_ddrpd, c.tx_srampd, c.tx_pddrop,
+		   c.tx_ddrpkt, c.tx_srampkt, c.tx_ddrbyte, c.tx_srambyte,
+		   c.tx_flushpkts, c.tx_lenerr, c.tx_getnextnull);
+
+	seq_puts(s, "\n=== DMA1 (0x82d99c00) / SDMA1 (0x82d9a400) / DSPTCHR (0x82d80000) ===\n");
+	seq_printf(s, "DMA1[0]:  wr=%u rd=%u src=0x%08x otf=0x%08x\n",
+		   readl_relaxed(dma1 + BCM6856_DMA_NUM_OF_WRITES(0)),
+		   readl_relaxed(dma1 + BCM6856_DMA_NUM_OF_READS(0)),
+		   readl_relaxed(dma1 + BCM6856_DMA_PERIPH_SOURCE(0)),
+		   readl_relaxed(dma1 + BCM6856_DMA_MAX_OTF));
+	seq_printf(s, "SDMA1[0]: wr=%u rd=%u src=0x%08x otf=0x%08x\n",
+		   readl_relaxed(sdma1 + BCM6856_DMA_NUM_OF_WRITES(0)),
+		   readl_relaxed(sdma1 + BCM6856_DMA_NUM_OF_READS(0)),
+		   readl_relaxed(sdma1 + BCM6856_DMA_PERIPH_SOURCE(0)),
+		   readl_relaxed(sdma1 + BCM6856_DMA_MAX_OTF));
+	seq_printf(s, "DSPTCHR:  VQ_EN=0x%08x Q_DEST=0x%08x FLL_AVAIL=%u LIM6=0x%08x LIM7=0x%08x CRDT6=0x%08x CRDT7=0x%08x QDES0=0x%03x QDES6=0x%03x QDES7=0x%03x\n",
+		   readl_relaxed(disp + BCM6856_DSPTCHR_VQ_EN),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_Q_DEST),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_FLLDES_BUFAVAIL),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_Q_LIMITS(6)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_Q_LIMITS(7)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_CRDT_CFG(6)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_CRDT_CFG(7)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(0)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(6)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_QDES_HEAD(7)));
+	seq_printf(s, "DSPTCHR MSK_Q[0..7]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		   readl_relaxed(disp + BCM6856_DSPTCHR_MASK_MSK_Q(0)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_MASK_MSK_Q(1)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_MASK_MSK_Q(2)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_MASK_MSK_Q(3)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_MASK_MSK_Q(4)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_MASK_MSK_Q(5)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_MASK_MSK_Q(6)),
+		   readl_relaxed(disp + BCM6856_DSPTCHR_MASK_MSK_Q(7)));
+
+	seq_puts(s, "\n=== Core 0 PON_TX_CFG (0x1a40) & Active T-CONT Seq ===\n");
+	seq_printf(s, "PON_TX_CFG: flow=%u tcont=%u omci=%u mode=%u oam_q=%u omci_q=%u flags=0x%02x\n",
+		   readb_relaxed(priv->bbh + BCM6856_BBH_PON_TX_CFG + 0),
+		   readb_relaxed(priv->bbh + BCM6856_BBH_PON_TX_CFG + 1),
+		   readb_relaxed(priv->bbh + BCM6856_BBH_PON_TX_CFG + 2),
+		   readb_relaxed(priv->bbh + BCM6856_BBH_PON_TX_CFG + 3),
+		   readb_relaxed(priv->bbh + BCM6856_BBH_PON_TX_CFG + 4),
+		   readb_relaxed(priv->bbh + BCM6856_BBH_PON_TX_CFG + 5),
+		   readb_relaxed(priv->bbh + BCM6856_BBH_PON_TX_CFG + 7));
+	for (q = 0; q < BCM6856_PON_MAX_TCONTS; q++) {
+		u8 hw = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_TX_SEQ + q);
+		u8 hc = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_HOST_TX_CNT + q);
+		u8 fc = readb_relaxed(priv->bbh + BCM6856_BBH_WAN_FP_TX_CNT + q);
+
+		if (hw || hc || fc)
+			seq_printf(s, "  tcont[%u]: host=%u fp=%u hw=%u inflight=%u\n",
+				   q, hc, fc, hw, (u8)((hc + fc) - hw));
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(bcm6856_wan_status);
 
 static int bcm6856_rnr_fw_reload_show(struct seq_file *s, void *unused)
 {
@@ -616,6 +777,8 @@ int bcm6856_debug_init(struct bcm6856_xrdp_priv *priv)
 				    &bcm6856_serdes_yt8821_fops);
 		debugfs_create_file("runner_status", 0444, priv->dbg_dir, priv,
 				    &bcm6856_runner_status_fops);
+		debugfs_create_file("wan_status", 0444, priv->dbg_dir, priv,
+				    &bcm6856_wan_status_fops);
 		debugfs_create_file("rnr_fw_reload", 0644, priv->dbg_dir, priv,
 				    &bcm6856_rnr_fw_reload_fops);
 	}

@@ -10,6 +10,7 @@
 #ifndef __BCM6856_XRDP_H__
 #define __BCM6856_XRDP_H__
 
+#include <linux/bcm6856_xrdp_offload.h>
 #include <linux/debugfs.h>
 #include <linux/etherdevice.h>
 #include <linux/hrtimer.h>
@@ -27,8 +28,13 @@
 #define BCM6856_DRV_VERSION		"1.0"
 
 /* Port topology */
-#define BCM6856_MAX_PORTS		6	/* UNIMAC/BBH indices 0..5 */
-#define BCM6856_ACTIVE_PORT_COUNT	4	/* ports 0, 1, 2, 5 */
+#define BCM6856_MAX_LAN_PORTS		6	/* UNIMAC/BBH LAN indices 0..5 */
+#define BCM6856_PORT_PON		6	/* pon0: PON WAN virtual port */
+#define BCM6856_MAX_PORTS		7	/* 0..5 LAN + 6 PON WAN */
+#define BCM6856_PON_MAX_TCONTS		40U
+#define BCM6856_PON_MAX_FLOWS		256U
+#define BCM6856_PON_MAX_MTU		2000U	/* QinQ + PPPoE + OMCI headroom */
+#define BCM6856_ACTIVE_PORT_COUNT	4	/* LAN ports 0, 1, 2, 5 */
 #define BCM6856_PORT_WAN_2P5G		5	/* eth0: SGMIIPLUS2 + YT8821C */
 #define BCM6856_SGMII_MDIO_ADDR		6	/* internal SGMIIPLUS2 SerDes */
 #define BCM6856_YT8821_MDIO_ADDR	7	/* external Motorcomm YT8821C */
@@ -110,19 +116,41 @@
 #define BCM6856_BBH_FP_STAT_MISS	0x01a4U	/* BE32: NATC lookup misses */
 #define BCM6856_BBH_FP_STAT_NONIP	0x01a8U	/* BE32: non-IPv4/ctrl slowpath */
 #define BCM6856_BBH_FP_STAT_TXFULL	0x01acU	/* BE32: BBH_TX full tail-drops */
-#define BCM6856_BBH_FP_FREE_HEAD	0x01b0U	/* per-port delayed SBPM-free head */
-#define BCM6856_BBH_FP_FREE_TAIL	0x01b8U	/* per-port delayed SBPM-free tail */
-#define BCM6856_BBH_PORT_SMAC_TBL	0x0240U	/* 8 x 8B BE egress SMAC slots */
+#define BCM6856_BBH_FP_FREE_HEAD	0x01b0U	/* per-port delayed SBPM-free head [0..6] */
+#define BCM6856_BBH_FP_FREE_TAIL	0x01b8U	/* per-port delayed SBPM-free tail [0..6] */
+#define BCM6856_BBH_FP_DRAIN_RR		0x01bfU	/* round-robin freer index (0..6) */
+#define BCM6856_BBH_PORT_SMAC_TBL	0x0240U	/* 8 x 8B BE egress SMAC slots (slot 6 = pon0) */
 #define BCM6856_BBH_SMAC_SLOTS		8U
 #define BCM6856_BBH_FP_STAT_FREED	0x0310U	/* BE32: SBPM chains freed by FP */
-#define BCM6856_BBH_FP_FREE_RING	0x0320U	/* 6 ports x 8 slots x 4B */
+#define BCM6856_BBH_FP_FREE_RING	0x0320U	/* 7 ports x 8 slots x 4B (0x0320..0x03ff) */
 #define BCM6856_BBH_FP_FREE_SLOTS	8U
+#define BCM6856_BBH_RX_FLOW_TABLE	0x0400U	/* 512 x 2B (0..255 WAN, 256..261 LAN) */
 #define BCM6856_BBH_RX_RING		0x0800U	/* 64 x 16 B BE entries */
 #define BCM6856_BBH_RX_RING_ENTRIES	64U
 #define BCM6856_BBH_HOST_TX_RING	0x0c00U	/* 64 x 16 B BE host TX ring */
 #define BCM6856_BBH_HOST_TX_ENTRIES	64U
+#define BCM6856_BBH_WAN_TX_SEQ		0x1a00U	/* 40B (+8B pad): BBH_TX_WAN HW completion seq [0..39] */
+#define BCM6856_BBH_WAN_WKUP_SCRATCH	0x1a30U	/* 8B: BBH_TX_WAN RNRCFG_1 tcontaddr (0x0346) */
+#define BCM6856_BBH_WAN_ABS_SCRATCH	0x1a38U	/* 8B: BBH_TX_WAN RNRCFG_1 skbaddr (0x0347) */
+#define BCM6856_BBH_PON_TX_CFG		0x1a40U	/* 16B: [0]=flow,[1]=tcont,[2]=omci,[3]=mode,[4]=oam_q,[5]=omci_q,[7]=flags */
+#define BCM6856_BBH_PON_ENCAP_MAP	0x1a50U	/* 16 x 2B: {tcont_q(u8), wan_flow(u8)} */
+#define BCM6856_BBH_WAN_HOST_TX_CNT	0x1a80U	/* 40B (+8B pad): per-T-CONT host TX seq */
+#define BCM6856_BBH_WAN_FP_TX_CNT	0x1ab0U	/* 40B (+8B pad): per-T-CONT FP TX seq */
 #define BCM6856_BBH_RX_HDR_OFF		0x0012U	/* payload offset in 1st blk */
 #define BCM6856_BBH_RX_FIRST_BYTES	0x006eU	/* payload bytes in 1st blk */
+
+/* RX descriptor W3 WAN metadata word (0 for LAN / legacy U-Boot FW) */
+#define BCM6856_RX_META_WAN		BIT(31)	/* 1 = PON WAN frame (lan=0) */
+#define BCM6856_RX_META_PLOAM		BIT(27)	/* 1 = GPON/XG-PON1 PLOAM message */
+#define BCM6856_RX_META_FLOW_SHIFT	18U
+#define BCM6856_RX_META_FLOW_MASK	0xffU
+#define BCM6856_RX_META_EXC		BIT(0)	/* 1 = RX_FLOW_TABLE exception (OMCI) */
+
+/* Core 1 (tx_qos_engine) private SRAM WAN mirror offsets */
+#define BCM6856_C1_WAN_SEQ		0x0300U	/* 48B mirror of Core 0 0x1a00 */
+#define BCM6856_C1_PON_CFG		0x0330U	/* 16B mirror of Core 0 0x1a40 */
+#define BCM6856_C1_WAN_HOST_CNT		0x0340U	/* 48B per-T-CONT host TX seq */
+#define BCM6856_C1_WAN_FP_CNT		0x0370U	/* 48B per-T-CONT FP TX seq */
 
 /* SBPM buffer pool */
 #define BCM6856_SBPM_BLK_SIZE		0x80U
@@ -149,20 +177,137 @@
 #define BCM6856_RNR_CNTXT_STRIDE	0x60U	  /* 96 B = r8..r31 (24 x BE32) */
 #define BCM6856_RNR_CNTXT_REG(thr, reg) \
 	(BCM6856_RNR_CNTXT0_OFF + ((thr) * BCM6856_RNR_CNTXT_STRIDE) + (((reg) - 8U) * 4U))
+#define BCM6856_XRDP_DSPTCHR		0x080000U /* DSPTCHR (0x82d80000, size 0x1000) */
 #define BCM6856_XRDP_BBH_TX_LAN		0x090000U /* BBH_TX_LAN (0x82d90000) */
+#define BCM6856_XRDP_BBH_TX_WAN		0x092000U /* BBH_TX_WAN (0x82d92000, size 0x2000) */
+#define BCM6856_BBH_TX_MACTYPE		0x0000U
+#define BCM6856_BBH_TX_BBCFG_1		0x0004U
+#define BCM6856_BBH_TX_BBCFG_2		0x0008U
 #define BCM6856_BBH_TX_DDR_CFG		0x000cU
+#define BCM6856_BBH_TX_RNRCFG_1(i)	(0x0010U + ((i) * 4U))
+#define BCM6856_BBH_TX_RNRCFG_2(i)	(0x0018U + ((i) * 4U))
+#define BCM6856_BBH_TX_DMACFG		0x0020U
+#define BCM6856_BBH_TX_SDMACFG		0x0024U
+#define BCM6856_BBH_TX_SBPMCFG		0x0028U
 #define BCM6856_BBH_TX_DDRTMBASEL0	0x002cU
 #define BCM6856_BBH_TX_DDRTMBASEL1	0x0030U
 #define BCM6856_BBH_TX_DDRTMBASEH0	0x0034U
 #define BCM6856_BBH_TX_DDRTMBASEH1	0x0038U
+#define BCM6856_BBH_TX_DFIFOCTRL	0x003cU
+#define BCM6856_BBH_TX_ARB_CFG		0x0040U
+#define BCM6856_BBH_TX_BBROUTE		0x0044U
+#define BCM6856_BBH_TX_Q2RNR(i)		(0x0048U + ((i) * 4U))
+#define BCM6856_BBH_TX_PERQTASK		0x00a0U
+#define BCM6856_BBH_TX_TXRSTCMD		0x00b0U
+#define BCM6856_BBH_TX_CLK_GATE		0x00b8U
+#define BCM6856_BBH_TX_WAN_PDBASE(i)	(0x0100U + ((i) * 4U))
+#define BCM6856_BBH_TX_WAN_PDSIZE(i)	(0x0150U + ((i) * 4U))
+#define BCM6856_BBH_TX_WAN_PDWKUPH(i)	(0x0200U + ((i) * 4U))
+#define BCM6856_BBH_TX_WAN_PD_BYTE_TH(i) (0x0250U + ((i) * 4U))
+#define BCM6856_BBH_TX_WAN_PD_BYTE_TH_EN 0x0300U
+#define BCM6856_BBH_TX_WAN_PDEMPTY	0x0304U
+#define BCM6856_BBH_TX_WAN_EPNCFG	0x0350U
+#define BCM6856_BBH_TX_WAN_FLOW2PORT	0x0354U
+#define BCM6856_BBH_TX_WAN_TS		0x0358U
+#define BCM6856_BBH_TX_WAN_MAXWLEN	0x0360U
+#define BCM6856_BBH_TX_WAN_FLUSH	0x0364U
+#define BCM6856_BBH_TX_DBG_SRAMPD	0x0a00U
+#define BCM6856_BBH_TX_DBG_DDRPD	0x0a04U
+#define BCM6856_BBH_TX_DBG_PDDROP	0x0a08U
+#define BCM6856_BBH_TX_DBG_GETNEXTNULL	0x0a20U
+#define BCM6856_BBH_TX_DBG_FLUSHPKTS	0x0a24U
+#define BCM6856_BBH_TX_DBG_LENERR	0x0a28U
+#define BCM6856_BBH_TX_DBG_SRAMPKT	0x0a30U
+#define BCM6856_BBH_TX_DBG_DDRPKT	0x0a34U
+#define BCM6856_BBH_TX_DBG_SRAMBYTE	0x0a38U
 #define BCM6856_BBH_TX_DBG_DDRBYTE	0x0a3cU
 
 #define BCM6856_XRDP_BBH_RX5		0x095400U
+#define BCM6856_XRDP_BBH_RX_WAN		0x095800U /* BBH_RX_WAN [6] (0x82d95800) */
+#define BCM6856_BBH_RX_BBCFG		0x0000U
+#define BCM6856_BBH_RX_DISPVIQ		0x0004U
+#define BCM6856_BBH_RX_PATTERNDATALSB	0x0008U
+#define BCM6856_BBH_RX_PATTERNDATAMSB	0x000cU
+#define BCM6856_BBH_RX_PATTERNMASKLSB	0x0010U
+#define BCM6856_BBH_RX_PATTERNMASKMSB	0x0014U
+#define BCM6856_BBH_RX_EXCLQCFG		0x0018U
+#define BCM6856_BBH_RX_SDMAADDR		0x001cU
+#define BCM6856_BBH_RX_SDMACFG		0x0020U
+#define BCM6856_BBH_RX_MINPKT0		0x0024U
+#define BCM6856_BBH_RX_MAXPKT0		0x0028U
+#define BCM6856_BBH_RX_MAXPKT1		0x002cU
+#define BCM6856_BBH_RX_SOPOFFSET	0x0030U
+#define BCM6856_BBH_RX_FLOWCTRL		0x0034U
+#define BCM6856_BBH_RX_CRCOMITDIS	0x0038U
+#define BCM6856_BBH_RX_ENABLE		0x003cU
+#define BCM6856_BBH_RX_G9991EN		0x0040U
+#define BCM6856_BBH_RX_PERFLOWTH	0x0044U
+#define BCM6856_BBH_RX_PERFLOWSETS	0x0048U
+#define BCM6856_BBH_RX_MINPKTSEL0	0x0050U
+#define BCM6856_BBH_RX_MINPKTSEL1	0x0054U
+#define BCM6856_BBH_RX_MAXPKTSEL0	0x0058U
+#define BCM6856_BBH_RX_MAXPKTSEL1	0x005cU
+#define BCM6856_BBH_RX_MACMODE		0x0060U
+#define BCM6856_BBH_RX_SBPMCFG		0x0064U
+#define BCM6856_BBH_RX_RXRSTRST		0x0068U
+#define BCM6856_BBH_RX_NONETH		0x0074U
+#define BCM6856_BBH_RX_CLK_GATE		0x0078U
+#define BCM6856_BBH_RX_PM_INPKT		0x0100U
+#define BCM6856_BBH_RX_PM_THIRDFLOW	0x0104U
+#define BCM6856_BBH_RX_PM_SOPASOP	0x0108U
+#define BCM6856_BBH_RX_PM_TOOSHORT	0x010cU
+#define BCM6856_BBH_RX_PM_TOOLONG	0x0110U
+#define BCM6856_BBH_RX_PM_CRCERROR	0x0114U
+#define BCM6856_BBH_RX_PM_ENCRYPTERROR	0x0118U
+#define BCM6856_BBH_RX_PM_DISPCONG	0x011cU
+#define BCM6856_BBH_RX_PM_NOSBPMSBN	0x0124U
+#define BCM6856_BBH_RX_PM_NOSDMACD	0x012cU
+#define BCM6856_BBH_RX_PM_INPLOAM	0x0130U
+#define BCM6856_BBH_RX_PM_CRCERRORPLOAM	0x0134U
+#define BCM6856_BBH_RX_PM_DISPCONGPLOAM	0x0138U
+#define BCM6856_BBH_RX_PM_NOSBPMSBNPLOAM 0x013cU
+#define BCM6856_BBH_RX_PM_NOSDMACDPLOAM	0x0140U
+#define BCM6856_BBH_RX_PM_EPONTYPERROR	0x0144U
+#define BCM6856_BBH_RX_PM_RUNTERROR	0x0148U
+#define BCM6856_BBH_RX_DBG_CREDITCNT	0x0234U
+#define BCM6856_BBH_RX_DBG_SDMACNT	0x0238U
+#define BCM6856_BBH_RX_DBG_DROPSTATUS	0x02a4U
+
+/* DSPTCHR (0x82d80000) registers for VIQ 6 & VIQ 7 delta programming */
+#define BCM6856_DSPTCHR_VQ_EN		0x0004U
+#define BCM6856_DSPTCHR_Q_LIMITS(q)	(0x0300U + ((q) * 4U))
+#define BCM6856_DSPTCHR_Q_COHRENCY(q)	(0x0380U + ((q) * 4U))
+#define BCM6856_DSPTCHR_CRDT_CFG(q)	(0x0400U + ((q) * 4U))
+#define BCM6856_DSPTCHR_Q_DEST		0x04c0U
+#define BCM6856_DSPTCHR_MASK_MSK_Q(rg)	(0x0600U + ((rg) * 4U))
+#define BCM6856_DSPTCHR_MASK_DLY_Q	0x0620U
+#define BCM6856_DSPTCHR_MASK_NON_DLY_Q	0x0624U
+#define BCM6856_DSPTCHR_QDES_HEAD(q)	(0x2000U + ((q) * 0x20U))
+#define BCM6856_DSPTCHR_QDES_TAIL(q)	(0x200cU + ((q) * 0x20U))
+#define BCM6856_DSPTCHR_FLLDES_HEAD	0x2700U
+#define BCM6856_DSPTCHR_FLLDES_BFOUT	0x2704U
+#define BCM6856_DSPTCHR_FLLDES_BFIN	0x2708U
+#define BCM6856_DSPTCHR_FLLDES_TAIL	0x270cU
+#define BCM6856_DSPTCHR_FLLDES_BUFAVAIL	0x2720U
+#define BCM6856_DSPTCHR_BDRAM_NEXT(i)	(0x3000U + ((i) * 4U))
+
 #define BCM6856_XRDP_UBUS_SLV_ISR	0x098080U
 #define BCM6856_XRDP_UBUS_SLV_ISM	0x098084U
 #define BCM6856_XRDP_UBUS_SLV_IER	0x098088U
 #define BCM6856_XRDP_UBUS_SLV_ITR	0x09808cU
 #define BCM6856_XRDP_SBPM		0x099000U
+#define BCM6856_XRDP_DMA1		0x099c00U /* DDR DMA1 (BBH_TX_WAN) */
+#define BCM6856_XRDP_SDMA1		0x09a400U /* PSRAM SDMA1 (BBH_RX/TX_WAN) */
+
+/* DMA1 / SDMA1 registers */
+#define BCM6856_DMA_NUM_OF_WRITES(p)	(0x0004U + ((p) * 4U))
+#define BCM6856_DMA_NUM_OF_READS(p)	(0x0024U + ((p) * 4U))
+#define BCM6856_DMA_U_THRESH(p)		(0x0044U + ((p) * 4U))
+#define BCM6856_DMA_PRI(p)		(0x0064U + ((p) * 4U))
+#define BCM6856_DMA_PERIPH_SOURCE(p)	(0x0084U + ((p) * 4U))
+#define BCM6856_DMA_WEIGHT(p)		(0x00a4U + ((p) * 4U))
+#define BCM6856_DMA_PTRRST		0x00d0U
+#define BCM6856_DMA_MAX_OTF		0x00d4U
 
 /* FPM (0x82a00000) hardware buffer pool registers (512B base, Pool 2 = 2048B) */
 #define BCM6856_FPM_CTL			0x0000U
@@ -367,6 +512,33 @@ struct bcm6856_rxq_stats {
 	u64_stats_t rx_errors;
 } ____cacheline_aligned;
 
+struct bcm6856_pon_bbh_cnts {
+	u64 rx_inpkt;
+	u64 rx_inploam;
+	u64 rx_tooshort;
+	u64 rx_toolong;
+	u64 rx_crcerror;
+	u64 rx_encrypterror;
+	u64 rx_dispcong;
+	u64 rx_dispcong_ploam;
+	u64 rx_nosbpmsbn;
+	u64 rx_nosbpmsbn_ploam;
+	u64 rx_nosdmacd;
+	u64 rx_nosdmacd_ploam;
+	u64 rx_epontyperror;
+	u64 rx_runterror;
+	u64 tx_ddrpd;
+	u64 tx_srampd;
+	u64 tx_pddrop;
+	u64 tx_ddrpkt;
+	u64 tx_srampkt;
+	u64 tx_ddrbyte;
+	u64 tx_srambyte;
+	u64 tx_flushpkts;
+	u64 tx_lenerr;
+	u64 tx_getnextnull;
+};
+
 struct bcm6856_port {
 	struct bcm6856_xrdp_priv *priv;
 	struct net_device *ndev;
@@ -374,10 +546,11 @@ struct bcm6856_port {
 	struct device_node *phy_np;
 	struct phy_device *phydev;
 	phy_interface_t phy_mode;
-	u32 port_id;			/* UNIMAC/BBH index: 0, 1, 2, 5 */
-	u32 phy_addr;			/* 1, 2, 3, 7 */
+	u32 port_id;			/* UNIMAC/BBH index: 0, 1, 2, 5, or 6 (pon0) */
+	u32 phy_addr;			/* 1, 2, 3, 7 (unused when is_pon) */
 	u32 mac_inc;			/* base_mac + mac_inc */
 	bool is_2p5g;
+	bool is_pon;
 	bool opened;
 	int link;
 	int speed;
@@ -420,6 +593,7 @@ struct bcm6856_xrdp_priv {
 	struct mutex state_lock;	/* protects open_ports_mask, timer/irq */
 	struct mutex sgmii_lock;	/* serializes MDIO 6 bank-select ops */
 	u32 open_ports_mask;
+	bool rx_running;		/* true when shared NAPI/IRQ is active */
 	bool attached_running;		/* true if Core 0 was running at probe */
 	bool fw_loaded;			/* true if cold-start FW was loaded */
 	char fw_source[64];		/* "uboot-handoff" or firmware path */
@@ -481,9 +655,24 @@ struct bcm6856_xrdp_priv {
 	u32 dpi_c2_prod;
 	u64 dpi_c2_tapped;
 
-	/* Ports indexed by UNIMAC/BBH port number (0, 1, 2, 5 populated) */
+	/* Ports indexed by UNIMAC/BBH port number (0, 1, 2, 5 LAN; 6 pon0) */
 	struct bcm6856_port *ports[BCM6856_MAX_PORTS];
 	u32 active_port_mask;
+
+	/* PON WAN (BBH_RX_WAN / BBH_TX_WAN / DMA1 / SDMA1 / pon0 port 6) state */
+	bool pon_configured;
+	bool pon_tx_en;
+	enum bcm6856_xrdp_pon_mode pon_mode;
+	u8 pon_def_flow;
+	u8 pon_def_tcont;
+	u8 pon_omci_flow;
+	u8 pon_omci_tcont;
+	u64 pon_rx_ploam;
+	u64 pon_rx_omci;
+	u64 pon_rx_oam;
+	u64 pon_tx_raw_pkts;
+	u64 pon_tx_raw_drops;
+	struct bcm6856_pon_bbh_cnts pon_bbh;
 
 	/* Diagnostics */
 	struct bcm6856_sbpm_stats sbpm_stats;
@@ -555,6 +744,31 @@ static inline void __iomem *bcm6856_sgmii_regs(struct bcm6856_xrdp_priv *priv)
 	return priv->xrdp + BCM6856_XRDP_SGMII_BASE;
 }
 
+static inline void __iomem *bcm6856_dsptchr_regs(struct bcm6856_xrdp_priv *priv)
+{
+	return priv->xrdp + BCM6856_XRDP_DSPTCHR;
+}
+
+static inline void __iomem *bcm6856_bbh_tx_wan_regs(struct bcm6856_xrdp_priv *priv)
+{
+	return priv->xrdp + BCM6856_XRDP_BBH_TX_WAN;
+}
+
+static inline void __iomem *bcm6856_bbh_rx_wan_regs(struct bcm6856_xrdp_priv *priv)
+{
+	return priv->xrdp + BCM6856_XRDP_BBH_RX_WAN;
+}
+
+static inline void __iomem *bcm6856_dma1_regs(struct bcm6856_xrdp_priv *priv)
+{
+	return priv->xrdp + BCM6856_XRDP_DMA1;
+}
+
+static inline void __iomem *bcm6856_sdma1_regs(struct bcm6856_xrdp_priv *priv)
+{
+	return priv->xrdp + BCM6856_XRDP_SDMA1;
+}
+
 /* bcm6856_mdio5.c */
 int bcm6856_mdio5_init(struct bcm6856_xrdp_priv *priv,
 		       struct device_node *mdio_np,
@@ -597,6 +811,8 @@ int bcm6856_xrdp_load_rnr_fw_name(struct bcm6856_xrdp_priv *priv,
 				  const char *fw_name, bool fastpath);
 int bcm6856_xrdp_load_rnr_fw(struct bcm6856_xrdp_priv *priv);
 int bcm6856_xrdp_set_fastpath(bool enable);
+void bcm6856_pon_sample_bbh_counters(struct bcm6856_xrdp_priv *priv,
+				     struct bcm6856_pon_bbh_cnts *out);
 
 /* bcm6856_debug.c */
 int bcm6856_debug_init(struct bcm6856_xrdp_priv *priv);
