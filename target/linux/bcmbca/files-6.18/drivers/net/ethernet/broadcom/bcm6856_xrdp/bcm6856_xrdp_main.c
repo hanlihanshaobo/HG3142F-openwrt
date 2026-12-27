@@ -828,7 +828,19 @@ static bool bcm6856_rx_has_pending(struct bcm6856_xrdp_priv *priv)
 	return false;
 }
 
-/* Classify real packet priority into Core 1 4-queue QoS scheduler (0=RT .. 3=Bulk) */
+/*
+ * Classify packet into Core 1 native 8-Queue Hybrid SP/WRR scheduler
+ * (Q7 highest -> Q0 lowest), 1:1 aligned with 802.1p, Linux tc 8-VoQ,
+ * and QoS QUEUE_ROLES / COS_DSCP_MAP ([8, 10, 0, 18, 26, 34, 46, 48]):
+ *   Q7: Control / DNS / ICMP / DHCP / SSH   (DSCP CS6=48)
+ *   Q6: Games / Voice / Pure TCP ACK        (DSCP EF=46)
+ *   Q5: Interactive / Remote / Meetings     (DSCP AF41=34)
+ *   Q4: Video / Streaming / Web Fast        (DSCP AF31=26)
+ *   Q3: Web Balanced (HTTPS/QUIC 443)       (DSCP AF21=18)
+ *   Q2: Default / Normal                    (DSCP BE=0)
+ *   Q1: Elephant / CDN Bulk                 (DSCP AF11=10)
+ *   Q0: BT / P2P / Scavenger                (DSCP CS1=8)
+ */
 static u8 bcm6856_classify_tx_queue(const struct sk_buff *skb)
 {
 	const u8 *data = skb->data;
@@ -836,9 +848,14 @@ static u8 bcm6856_classify_tx_queue(const struct sk_buff *skb)
 	u16 et;
 	u32 off = ETH_HLEN;
 
+	/* 1. Core 0 hardware TCAM QOS_CLASSIFY / PROXY_BYPASS verdict (0..7) */
 	if ((skb->priority & BCM6856_TCAM_SKB_PRIO_MASK) ==
 	    BCM6856_TCAM_SKB_PRIO_MAGIC)
-		return (u8)(skb->priority & 3U);
+		return (u8)(skb->priority & 7U);
+
+	/* 2. Netfilter / QoS ct mark CoS bitfield (DPI_MARK_COS_VALID = 0x08000000) */
+	if (skb->mark & 0x08000000U)
+		return (u8)((skb->mark >> 24) & 7U);
 
 	if (unlikely(len < ETH_HLEN))
 		return 2;
@@ -848,39 +865,80 @@ static u8 bcm6856_classify_tx_queue(const struct sk_buff *skb)
 		off += 4U;
 	}
 	if (et == ETH_P_ARP || et == ETH_P_PAE)
-		return 0;
+		return 7;
+
 	if (et == ETH_P_IP && len >= off + 20U) {
 		u8 dscp = data[off + 1] >> 2;
 		u8 proto = data[off + 9];
 		u32 ihl = (u32)(data[off] & 0x0fU) * 4U;
 
-		if (proto == IPPROTO_ICMP || dscp >= 40U)
-			return 0;
-		if (dscp == 8U)
+		if (dscp >= 48U)
+			return 7;
+		if (dscp >= 40U)
+			return 6;
+		if (dscp >= 32U)
+			return 5;
+		if (dscp >= 24U)
+			return 4;
+		if (dscp >= 16U)
 			return 3;
+		if (dscp == 10U || dscp == 12U || dscp == 14U)
+			return 1;
+		if (dscp == 8U)
+			return 0;
+
+		if (proto == IPPROTO_ICMP)
+			return 7;
 		if (ihl >= 20U && len >= off + ihl + 4U &&
 		    (proto == IPPROTO_TCP || proto == IPPROTO_UDP)) {
 			u16 sp = get_unaligned_be16(data + off + ihl);
 			u16 dp = get_unaligned_be16(data + off + ihl + 2U);
 
 			if (sp == 53U || dp == 53U || sp == 67U || dp == 67U ||
-			    sp == 68U || dp == 68U)
-				return 0;
+			    sp == 68U || dp == 68U || sp == 22U || dp == 22U)
+				return 7;
 			if (proto == IPPROTO_TCP && len <= 74U)
-				return 0;
-			if (skb->mark != 0U || sp == 22U || dp == 22U ||
-			    sp == 443U || dp == 443U || dscp >= 24U)
-				return 1;
+				return 6;
+			if (sp == 443U || dp == 443U)
+				return 3;
 		}
 	} else if (et == ETH_P_IPV6 && len >= off + 40U) {
+		u8 dscp = (u8)((((u32)(data[off] & 0x0fU) << 4) |
+				((u32)(data[off + 1] >> 4))) >> 2);
 		u8 nexthdr = data[off + 6];
 
-		if (nexthdr == IPPROTO_ICMPV6)
-			return 0;
-		if (skb->mark != 0U)
+		if (dscp >= 48U)
+			return 7;
+		if (dscp >= 40U)
+			return 6;
+		if (dscp >= 32U)
+			return 5;
+		if (dscp >= 24U)
+			return 4;
+		if (dscp >= 16U)
+			return 3;
+		if (dscp == 10U || dscp == 12U || dscp == 14U)
 			return 1;
+		if (dscp == 8U)
+			return 0;
+
+		if (nexthdr == IPPROTO_ICMPV6)
+			return 7;
+		if (len >= off + 44U &&
+		    (nexthdr == IPPROTO_TCP || nexthdr == IPPROTO_UDP)) {
+			u16 sp = get_unaligned_be16(data + off + 40U);
+			u16 dp = get_unaligned_be16(data + off + 42U);
+
+			if (sp == 53U || dp == 53U || sp == 546U || dp == 546U ||
+			    sp == 547U || dp == 547U || sp == 22U || dp == 22U)
+				return 7;
+			if (nexthdr == IPPROTO_TCP && len <= 94U)
+				return 6;
+			if (sp == 443U || dp == 443U)
+				return 3;
+		}
 	}
-	return skb->mark ? 1 : 2;
+	return skb->mark ? 5 : 2;
 }
 
 /* Drain FPM tokens RED-dropped by Core 1 hardware CNPL trTCM policer (0 leaks!) */
@@ -1140,7 +1198,7 @@ static int bcm6856_rx_poll_q1(struct napi_struct *napi, int budget)
 					}
 					if (unlikely(w2 & BIT(23)))
 						skb->priority = BCM6856_TCAM_SKB_PRIO_MAGIC |
-								((w2 >> 21) & 3U);
+								((w2 >> 20) & 7U);
 					batch_skbs[bcnt] = skb;
 					batch_ports[bcnt] = port;
 					batch_lens[bcnt] = len;
@@ -1281,7 +1339,7 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 							}
 							if (unlikely(w2 & BIT(23)))
 								skb->priority = BCM6856_TCAM_SKB_PRIO_MAGIC |
-										((w2 >> 21) & 3U);
+										((w2 >> 20) & 7U);
 							batch_skbs[bcnt] = skb;
 							batch_ports[bcnt] = port;
 							batch_lens[bcnt] = len;
@@ -1404,7 +1462,7 @@ static int bcm6856_rx_poll(struct napi_struct *napi, int budget)
 				}
 				if (unlikely(w2 & BIT(23)))
 					skb->priority = BCM6856_TCAM_SKB_PRIO_MAGIC |
-							((w2 >> 21) & 3U);
+							((w2 >> 20) & 7U);
 
 				batch_skbs[bcnt] = skb;
 				batch_ports[bcnt] = port;
@@ -1728,7 +1786,7 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 				spin_lock_bh(&priv->tx_lock);
 				if (likely(priv->tx_core1_active && priv->tx_c1_mem &&
 					   priv->tx_c1_wakeup)) {
-					u8 q = bcm6856_classify_tx_queue(skb);
+					u8 q = bcm6856_classify_tx_queue(skb) & 7U;
 					u32 sidx = priv->tx_c1_prod[q] & 31U;
 					void __iomem *slot = priv->tx_c1_mem +
 							     0x0800U + ((u32)q << 9) +
@@ -2556,7 +2614,7 @@ int bcm6856_xrdp_set_tx_core(bool enable, void __iomem *c1_mem,
 				bool busy = false;
 
 				bcm6856_tx_c1_drain_red_locked(priv);
-				for (q = 0; q < 4U && !busy; q++) {
+				for (q = 0; q < BCM6856_TX_C1_NUM_QUEUES && !busy; q++) {
 					for (s = 0; s < 32U; s++) {
 						void __iomem *sl = priv->tx_c1_mem + 0x0800U +
 								   (q << 9) + (s << 4);
@@ -2629,8 +2687,8 @@ void bcm6856_xrdp_reclaim_tx_core(void __iomem *c1_mem)
 		}
 	}
 
-	/* 2. Free any stranded Host TX Q0..Q3 FPM/SBPM descriptors */
-	for (q = 0; q < 4U; q++) {
+	/* 2. Free any stranded Host TX Q0..Q7 FPM/SBPM descriptors */
+	for (q = 0; q < BCM6856_TX_C1_NUM_QUEUES; q++) {
 		for (s = 0; s < 32U; s++) {
 			void __iomem *sl = c1_mem + 0x0800U + (q << 9) + (s << 4);
 			u32 w1 = bcm6856_be32_read(sl + 0x00U);

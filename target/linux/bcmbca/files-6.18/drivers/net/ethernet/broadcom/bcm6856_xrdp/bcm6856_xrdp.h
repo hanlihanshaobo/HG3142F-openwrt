@@ -93,7 +93,8 @@
 #define BCM6856_BBH_FP_TCAM_RULE_HITS	0x1200U	/* 512 x BE32 per-slot hardware hit counters (0x1200..0x19ff) */
 #define BCM6856_TCAM_RULE_HIT_SLOTS	512U
 #define BCM6856_TCAM_SKB_PRIO_MAGIC	0x6850U
-#define BCM6856_TCAM_SKB_PRIO_MASK	0xfffcU
+#define BCM6856_TCAM_SKB_PRIO_MASK	0xfffffff8U
+#define BCM6856_TX_C1_NUM_QUEUES	8U
 #define BCM6856_BBH_FP_STAT_V6_HITS	0x0118U	/* BE32: IPv6 NATC tbl1 HW-forwarded */
 #define BCM6856_BBH_FP_STAT_V6_MISS	0x011cU	/* BE32: IPv6 NATC tbl1 misses */
 #define BCM6856_BBH_FP_STAT_FAKEIP	0x0120U	/* BE32: Fake-IP/DNS proxy bypasses */
@@ -451,10 +452,10 @@ struct bcm6856_xrdp_priv {
 	/* v3.0 Multi-core Runner Packet-Plane Offload Handles */
 	u32 fp_dispatch_mask;		/* Core 0 hardware inter-core tap bitmask */
 	bool tx_pktgen_quiesced;	/* Host TX paused while Core 7 runs pktgen */
-	bool tx_core1_active;		/* Core 1 dedicated 4-queue TX + CNPL QoS */
+	bool tx_core1_active;		/* Core 1 dedicated 8-queue TX + CNPL QoS */
 	void __iomem *tx_c1_mem;
 	void __iomem *tx_c1_wakeup;
-	u32 tx_c1_prod[4];
+	u32 tx_c1_prod[BCM6856_TX_C1_NUM_QUEUES];
 	u32 tx_c1_red_cons;
 	bool rx_c3_active;		/* Core 3 zero-poll SBPM->DDR RX DMA Q0 (CPU 0) */
 	u8 rx_c3_legacy_flush;		/* one-time legacy ring drain passes on C3 enable */
