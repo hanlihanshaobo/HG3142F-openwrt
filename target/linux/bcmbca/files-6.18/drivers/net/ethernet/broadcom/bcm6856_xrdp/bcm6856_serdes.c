@@ -14,6 +14,7 @@
 #include <linux/errno.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
+#include <linux/mdio.h>
 #include <linux/module.h>
 #include <linux/phy.h>
 
@@ -38,6 +39,21 @@
 #define YT8821_RSSR_UTP_SPACE		0x0000U
 #define YT8821_RSSR_FIBER_BIT		BIT(1)
 #define YT8821_SLEEP_SW_BIT		BIT(15)
+
+/* Realtek RTL8221B MMD30 (VEND1) & MMD31 (VEND2) registers */
+#define RTL8221B_VND1_SERDES_OPTION	0x697aU
+#define RTL8221B_VND1_SERDES_OPT_MASK	0x003fU
+#define RTL8221B_VND1_SERDES_2500_SGMII	0x0000U
+#define RTL8221B_VND1_SERDES_CMD	0x7587U
+#define RTL8221B_VND1_SERDES_CMD_WR	BIT(1)
+#define RTL8221B_VND1_SERDES_CMD_BUSY	BIT(0)
+#define RTL8221B_VND1_SERDES_ADDR	0x7588U
+#define RTL8221B_VND1_SERDES_ADDR_AN	0x0002U
+#define RTL8221B_VND1_SERDES_DATA	0x7589U
+#define RTL8221B_VND1_SERDES_INBAND_OFF	0x71d0U
+#define RTL8221B_VND1_SERDES_PREP	0x75f3U
+#define RTL8221B_VND2_PHYCR1		0xa430U
+#define RTL8221B_VND2_PHYCR1_PHYAD0_EN	BIT(13)
 
 /* ------------------------------------------------------------------
  * BPCM / PMC master (0xffb20100)
@@ -677,6 +693,114 @@ int bcm6856_yt8821_apply_board_tuning(struct phy_device *phydev)
 			    "TEWA-1108V YT8821C UTP AFE tuning applied (AUTO_BX2500_SGMII)\n");
 
 	return ret;
+}
+
+static u32 bcm6856_phy_get_id(struct phy_device *phydev)
+{
+	if (!phydev)
+		return 0;
+	if (!phydev->is_c45)
+		return phydev->phy_id;
+	if (phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD] &&
+	    phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD] != 0xffffffffU)
+		return phydev->c45_ids.device_ids[MDIO_MMD_PMAPMD];
+	return phydev->phy_id;
+}
+
+static bool bcm6856_phy_is_rtl8221b(struct phy_device *phydev)
+{
+	u32 id = bcm6856_phy_get_id(phydev);
+
+	return (id & BCM6856_RTL8221B_PHY_ID_MASK) == BCM6856_RTL8221B_PHY_ID_BASE;
+}
+
+/*
+ * Realtek RTL8221B board tuning verified against stock TEWA-1108V U-Boot
+ * (fdt_68560NWVEYTDL2 + EXT_RTL8221B):
+ *   - Select 2500BASE-X / SGMII auto-switching (MMD30:0x697a[5:0] = 0)
+ *   - Disable SerDes in-band auto-negotiation (MMD30:0x7588=0x0002,
+ *     0x7589=0x71d0, 0x7587=0x0003) to match BCM6856 SGMIIPLUS2 fixed speed
+ *   - Disable MDIO broadcast addr 0 (MMD31:0xa430 bit 13)
+ *   - Set rate_matching = RATE_MATCH_NONE so adjust_link switches SGMIIPLUS2
+ */
+static int bcm6856_rtl8221b_apply_board_tuning(struct phy_device *phydev)
+{
+	int val, ret;
+
+	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1, RTL8221B_VND1_SERDES_PREP,
+			     BIT(0), 0);
+	if (ret < 0)
+		goto out;
+
+	ret = phy_modify_mmd(phydev, MDIO_MMD_VEND1,
+			     RTL8221B_VND1_SERDES_OPTION,
+			     RTL8221B_VND1_SERDES_OPT_MASK,
+			     RTL8221B_VND1_SERDES_2500_SGMII);
+	if (ret < 0)
+		goto out;
+
+	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6a04U, 0x0503U);
+	if (ret < 0)
+		goto out;
+	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6f10U, 0xd455U);
+	if (ret < 0)
+		goto out;
+	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, 0x6f11U, 0x8020U);
+	if (ret < 0)
+		goto out;
+
+	/* Disable SerDes in-band auto-negotiation for BCM6856 SGMIIPLUS2 */
+	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, RTL8221B_VND1_SERDES_ADDR,
+			    RTL8221B_VND1_SERDES_ADDR_AN);
+	if (ret < 0)
+		goto out;
+	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, RTL8221B_VND1_SERDES_DATA,
+			    RTL8221B_VND1_SERDES_INBAND_OFF);
+	if (ret < 0)
+		goto out;
+	ret = phy_write_mmd(phydev, MDIO_MMD_VEND1, RTL8221B_VND1_SERDES_CMD,
+			    RTL8221B_VND1_SERDES_CMD_WR |
+			    RTL8221B_VND1_SERDES_CMD_BUSY);
+	if (ret < 0)
+		goto out;
+
+	ret = phy_read_mmd_poll_timeout(phydev, MDIO_MMD_VEND1,
+					RTL8221B_VND1_SERDES_CMD, val,
+					!(val & RTL8221B_VND1_SERDES_CMD_BUSY),
+					1000, 100000, false);
+	if (ret < 0)
+		goto out;
+
+	/* Disable MDIO broadcast address 0 */
+	(void)phy_modify_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_VND2_PHYCR1,
+			     RTL8221B_VND2_PHYCR1_PHYAD0_EN, 0);
+
+	phydev->rate_matching = RATE_MATCH_NONE;
+
+out:
+	if (ret)
+		phydev_warn(phydev, "TEWA-1108V RTL8221B tuning failed: %d\n",
+			    ret);
+	else
+		phydev_info(phydev,
+			    "TEWA-1108V RTL8221B SerDes tuning applied (2500BASE-X/SGMII, inband AN off, c45=%d)\n",
+			    phydev->is_c45 ? 1 : 0);
+
+	return ret;
+}
+
+int bcm6856_ext_phy_apply_board_tuning(struct phy_device *phydev)
+{
+	if (!phydev)
+		return 0;
+
+	if (!phydev->is_c45 && phydev->phy_id == BCM6856_YT8821_PHY_ID)
+		return bcm6856_yt8821_apply_board_tuning(phydev);
+
+	if (bcm6856_phy_is_rtl8221b(phydev))
+		return bcm6856_rtl8221b_apply_board_tuning(phydev);
+
+	return 0;
 }
 
 int bcm6856_yt8821_register_fixup(void)

@@ -35,10 +35,13 @@
 #define BCM6856_PON_MAX_FLOWS		256U
 #define BCM6856_PON_MAX_MTU		2000U	/* QinQ + PPPoE + OMCI headroom */
 #define BCM6856_ACTIVE_PORT_COUNT	4	/* LAN ports 0, 1, 2, 5 */
-#define BCM6856_PORT_WAN_2P5G		5	/* eth0: SGMIIPLUS2 + YT8821C */
+#define BCM6856_PORT_WAN_2P5G		5	/* eth0: SGMIIPLUS2 + 2.5G PHY */
 #define BCM6856_SGMII_MDIO_ADDR		6	/* internal SGMIIPLUS2 SerDes */
-#define BCM6856_YT8821_MDIO_ADDR	7	/* external Motorcomm YT8821C */
+#define BCM6856_YT8821_MDIO_ADDR	7	/* external 2.5G PHY (YT8821C / RTL8221B) */
+#define BCM6856_EXT_PHY_MDIO_ADDR	BCM6856_YT8821_MDIO_ADDR
 #define BCM6856_YT8821_PHY_ID		0x4f51ea19U
+#define BCM6856_RTL8221B_PHY_ID_BASE	0x001cc840U
+#define BCM6856_RTL8221B_PHY_ID_MASK	0xfffffff0U
 #define BCM6856_YT8821_RESET_GPIO	23U
 #define BCM6856_RNR_NUM_CORES		8
 
@@ -837,6 +840,7 @@ int bcm6856_sgmii_set_speed(struct bcm6856_xrdp_priv *priv, int speed);
 int bcm6856_yt8821_register_fixup(void);
 void bcm6856_yt8821_unregister_fixup(void);
 int bcm6856_yt8821_apply_board_tuning(struct phy_device *phydev);
+int bcm6856_ext_phy_apply_board_tuning(struct phy_device *phydev);
 
 /* bcm6856_xrdp_main.c */
 extern spinlock_t bcm6856_xrdp_reg_lock;

@@ -246,28 +246,66 @@ static int bcm6856_serdes_yt8821_show(struct seq_file *s, void *unused)
 	seq_printf(s, "1G (0x8470:0x13):        0x%04x\n",
 		   bcm6856_sgmii_read(priv, 0x8473U) & 0xffff);
 
-	seq_puts(s, "\n=== Motorcomm YT8821C (ext MDIO 7) ===\n");
-	seq_printf(s, "BMCR (0x00):     0x%04x\n",
-		   bcm6856_mdio5_read_c22(&priv->mdio,
-					  BCM6856_YT8821_MDIO_ADDR, 0x00) & 0xffff);
-	seq_printf(s, "BMSR (0x01):     0x%04x\n",
-		   bcm6856_mdio5_read_c22(&priv->mdio,
-					  BCM6856_YT8821_MDIO_ADDR, 0x01) & 0xffff);
-	seq_printf(s, "PHYSID1 (0x02):  0x%04x\n",
-		   bcm6856_mdio5_read_c22(&priv->mdio,
-					  BCM6856_YT8821_MDIO_ADDR, 0x02) & 0xffff);
-	seq_printf(s, "PHYSID2 (0x03):  0x%04x\n",
-		   bcm6856_mdio5_read_c22(&priv->mdio,
-					  BCM6856_YT8821_MDIO_ADDR, 0x03) & 0xffff);
-	seq_printf(s, "PHYSR (0x11):    0x%04x\n",
-		   bcm6856_mdio5_read_c22(&priv->mdio,
-					  BCM6856_YT8821_MDIO_ADDR, 0x11) & 0xffff);
-	seq_printf(s, "EXT 0xa000:      0x%04x\n",
-		   yt8821_dbg_read_ext(&priv->mdio, 0xa000U) & 0xffff);
-	seq_printf(s, "EXT 0xa001:      0x%04x\n",
-		   yt8821_dbg_read_ext(&priv->mdio, 0xa001U) & 0xffff);
-	seq_printf(s, "EXT 0x0027:      0x%04x\n",
-		   yt8821_dbg_read_ext(&priv->mdio, 0x0027U) & 0xffff);
+	{
+		int id1 = bcm6856_mdio5_read_c22(&priv->mdio,
+						 BCM6856_EXT_PHY_MDIO_ADDR, 0x02);
+		int id2 = bcm6856_mdio5_read_c22(&priv->mdio,
+						 BCM6856_EXT_PHY_MDIO_ADDR, 0x03);
+		int c45_id1 = bcm6856_mdio5_read_c45(&priv->mdio,
+						     BCM6856_EXT_PHY_MDIO_ADDR,
+						     MDIO_MMD_PMAPMD, 0x02);
+		int c45_id2 = bcm6856_mdio5_read_c45(&priv->mdio,
+						     BCM6856_EXT_PHY_MDIO_ADDR,
+						     MDIO_MMD_PMAPMD, 0x03);
+
+		if (id1 == 0x4f51) {
+			seq_puts(s, "\n=== Motorcomm YT8821C (ext MDIO 7, C22) ===\n");
+			seq_printf(s, "BMCR (0x00):     0x%04x\n",
+				   bcm6856_mdio5_read_c22(&priv->mdio,
+							  BCM6856_EXT_PHY_MDIO_ADDR, 0x00) & 0xffff);
+			seq_printf(s, "BMSR (0x01):     0x%04x\n",
+				   bcm6856_mdio5_read_c22(&priv->mdio,
+							  BCM6856_EXT_PHY_MDIO_ADDR, 0x01) & 0xffff);
+			seq_printf(s, "PHYSID1 (0x02):  0x%04x\n", id1 & 0xffff);
+			seq_printf(s, "PHYSID2 (0x03):  0x%04x\n", id2 & 0xffff);
+			seq_printf(s, "PHYSR (0x11):    0x%04x\n",
+				   bcm6856_mdio5_read_c22(&priv->mdio,
+							  BCM6856_EXT_PHY_MDIO_ADDR, 0x11) & 0xffff);
+			seq_printf(s, "EXT 0xa000:      0x%04x\n",
+				   yt8821_dbg_read_ext(&priv->mdio, 0xa000U) & 0xffff);
+			seq_printf(s, "EXT 0xa001:      0x%04x\n",
+				   yt8821_dbg_read_ext(&priv->mdio, 0xa001U) & 0xffff);
+			seq_printf(s, "EXT 0x0027:      0x%04x\n",
+				   yt8821_dbg_read_ext(&priv->mdio, 0x0027U) & 0xffff);
+		} else if (c45_id1 == 0x001c || id1 == 0x001c) {
+			seq_puts(s, "\n=== Realtek RTL8221B (ext MDIO 7, C45) ===\n");
+			seq_printf(s, "PMA ID1/ID2:     0x%04x:0x%04x (C22 0x%04x:0x%04x)\n",
+				   c45_id1 & 0xffff, c45_id2 & 0xffff,
+				   id1 & 0xffff, id2 & 0xffff);
+			seq_printf(s, "PMA CTRL1/STAT1: 0x%04x / 0x%04x\n",
+				   bcm6856_mdio5_read_c45(&priv->mdio,
+							  BCM6856_EXT_PHY_MDIO_ADDR,
+							  MDIO_MMD_PMAPMD, 0x0000) & 0xffff,
+				   bcm6856_mdio5_read_c45(&priv->mdio,
+							  BCM6856_EXT_PHY_MDIO_ADDR,
+							  MDIO_MMD_PMAPMD, 0x0001) & 0xffff);
+			seq_printf(s, "VND1 0x697a/7580:0x%04x / 0x%04x\n",
+				   bcm6856_mdio5_read_c45(&priv->mdio,
+							  BCM6856_EXT_PHY_MDIO_ADDR,
+							  MDIO_MMD_VEND1, 0x697a) & 0xffff,
+				   bcm6856_mdio5_read_c45(&priv->mdio,
+							  BCM6856_EXT_PHY_MDIO_ADDR,
+							  MDIO_MMD_VEND1, 0x7580) & 0xffff);
+			seq_printf(s, "VND2 PHYSR a434: 0x%04x\n",
+				   bcm6856_mdio5_read_c45(&priv->mdio,
+							  BCM6856_EXT_PHY_MDIO_ADDR,
+							  MDIO_MMD_VEND2, 0xa434) & 0xffff);
+		} else {
+			seq_printf(s, "\n=== External 2.5G PHY (MDIO 7): C22=%04x:%04x C45=%04x:%04x ===\n",
+				   id1 & 0xffff, id2 & 0xffff,
+				   c45_id1 & 0xffff, c45_id2 & 0xffff);
+		}
+	}
 
 	if (ext_bus)
 		mutex_unlock(&ext_bus->mdio_lock);

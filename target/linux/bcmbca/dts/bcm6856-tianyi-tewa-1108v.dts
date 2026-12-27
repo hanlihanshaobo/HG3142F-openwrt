@@ -6,7 +6,7 @@
  * and custom U-Boot 2026.07.
  *   - 2x Cortex-A53 (Brahma-B53) @ 1500 MHz, PSCI v1.1 (TF-A v2.2 @ 0x0..0x100000)
  *   - 512 MiB DDR3, 256 MiB Toshiba SLC NAND (BCH-4)
- *   - 4x RJ45: eth0 (2.5G Motorcomm YT8821C, port 5), eth1..eth3 (1G EGPHY, ports 2,1,0)
+ *   - 4x RJ45: eth0 (2.5G YT8821C or RTL8221B, port 5), eth1..eth3 (1G EGPHY, ports 2,1,0)
  *   - 64 KiB static UBI `factory` volume (nvmem-layout fixed-layout)
  *   - I2C0 -> Semtech GN28L97B optical transceiver DDM (0x50/0x51)
  *   - HSSPI CS7 + PCM/ISI -> Silicon Labs Si32192-FM1 FXS (pure-source driver)
@@ -147,7 +147,7 @@
 			compatible = "brcm,bcm6856-mdio5";
 			#address-cells = <1>;
 			#size-cells = <0>;
-			/* Verified live on TEWA-1108V: MdioMasterSelect(0xff85a068)=0 serves EGPHY 1..3, SGMII 6, AND YT8821C 7! */
+			/* Verified live on TEWA-1108V: MdioMasterSelect(0xff85a068)=0 serves EGPHY 1..3, SGMII 6, AND 2.5G PHY 7! */
 			brcm,external-phy-mask = <0x00>;
 
 			phy_egphy1: ethernet-phy@1 {
@@ -164,11 +164,18 @@
 
 			/* addr 6 is reserved internally for SGMIIPLUS2 SerDes */
 
-			phy_yt8821: ethernet-phy@7 {
+			/*
+			 * External 2.5G PHY (Motorcomm YT8821C C22 or Realtek
+			 * RTL8221B C22/C45, auto-detected by bcm6856-mdio5).
+			 * 200 ms deassert delay satisfies both YT8821C (>=50 ms)
+			 * and RTL8221B (stock 200 ms).
+			 */
+			phy_2p5g: ethernet-phy@7 {
 				reg = <7>;
 				reset-gpios = <&gpio0 23 GPIO_ACTIVE_LOW>;
 				reset-assert-us = <100000>;
-				reset-deassert-us = <50000>;
+				reset-deassert-us = <200000>;
+				reset-before-id-read;
 			};
 		};
 
@@ -179,7 +186,7 @@
 			port@5 {
 				reg = <5>;
 				label = "eth0";
-				phy-handle = <&phy_yt8821>;
+				phy-handle = <&phy_2p5g>;
 				phy-mode = "sgmii";
 				nvmem-cells = <&base_mac 0>;
 				nvmem-cell-names = "mac-address";

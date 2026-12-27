@@ -64,7 +64,7 @@ static int bcm6856_mdio5_wait(struct bcm6856_mdio5 *mdio, bool check_read_fail)
 		return ret;
 	if (check_read_fail && (v & BCM6856_MDIO_CMD_READ_FAIL)) {
 		writel_relaxed(0, mdio->base + BCM6856_MDIO_CMD);
-		return -EIO;
+		return -ENODEV;
 	}
 	return 0;
 }
@@ -91,7 +91,9 @@ static int __bcm6856_mdio5_read_c22(struct bcm6856_mdio5 *mdio, int phy,
 	writel_relaxed(bcm6856_mdio5_cmd(BCM6856_MDIO_OP_RD_C22, phy, reg, 0),
 		       mdio->base + BCM6856_MDIO_CMD);
 	ret = bcm6856_mdio5_wait(mdio, true);
-	if (!ret)
+	if (ret == -ENODEV)
+		ret = 0xffff;
+	else if (!ret)
 		ret = readl_relaxed(mdio->base + BCM6856_MDIO_CMD) & 0xffff;
 	mutex_unlock(&mdio->lock);
 
@@ -140,7 +142,9 @@ static int __bcm6856_mdio5_read_c45(struct bcm6856_mdio5 *mdio, int phy,
 	writel_relaxed(bcm6856_mdio5_cmd(BCM6856_MDIO_OP_RD_C45, phy, devad, 0),
 		       mdio->base + BCM6856_MDIO_CMD);
 	ret = bcm6856_mdio5_wait(mdio, true);
-	if (!ret)
+	if (ret == -ENODEV)
+		ret = 0xffff;
+	else if (!ret)
 		ret = readl_relaxed(mdio->base + BCM6856_MDIO_CMD) & 0xffff;
 
 out:
@@ -237,6 +241,58 @@ static int bcm6856_mii_write_c45(struct mii_bus *bus, int addr, int devnum,
 					 bcm6856_mii_bus_master(bus));
 }
 
+/*
+ * Single-DTS multi-variant 2.5G PHY fallback:
+ * TEWA-1108V ships with either Motorcomm YT8821C (Clause 22) or Realtek
+ * RTL8221B (Clause 22/45) on MDIO addr 7 / GPIO 23.  When the DT node omits
+ * "ethernet-phy-ieee802.3-c45", of_mdiobus_register() probes Clause 22 first;
+ * if no C22 PHY answered (e.g. C45-only strapped RTL8221B), retry with native
+ * Clause 45 and bind it to the exact same DT child node.
+ */
+static void bcm6856_mdio5_probe_c45_fallback(struct bcm6856_xrdp_priv *priv,
+					     struct mii_bus *bus,
+					     struct device_node *np)
+{
+	struct device_node *child;
+
+	if (!np)
+		return;
+
+	for_each_available_child_of_node(np, child) {
+		struct phy_device *phy;
+		int addr, ret;
+
+		if (!of_mdiobus_child_is_phy(child) ||
+		    of_device_is_compatible(child, "ethernet-phy-ieee802.3-c45"))
+			continue;
+
+		addr = of_mdio_parse_addr(&bus->dev, child);
+		if (addr < 0 || addr >= PHY_MAX_ADDR ||
+		    addr == BCM6856_SGMII_MDIO_ADDR)
+			continue;
+
+		if (mdiobus_get_phy(bus, addr))
+			continue;
+
+		phy = get_phy_device(bus, addr, true);
+		if (IS_ERR(phy))
+			continue;
+
+		ret = of_mdiobus_phy_device_register(bus, phy, child, addr);
+		if (ret) {
+			phy_device_free(phy);
+			dev_warn(priv->dev,
+				 "MDIO5 addr %d: C45 PHY register failed: %d\n",
+				 addr, ret);
+			continue;
+		}
+
+		dev_info(priv->dev,
+			 "MDIO5 addr %d: auto-probed Clause 45 PHY (PMA ID 0x%08x)\n",
+			 addr, phy->c45_ids.device_ids[MDIO_MMD_PMAPMD]);
+	}
+}
+
 static struct mii_bus *bcm6856_mdio5_alloc_bus(struct bcm6856_xrdp_priv *priv,
 						 const char *suffix,
 						 struct device_node *np,
@@ -271,6 +327,8 @@ static struct mii_bus *bcm6856_mdio5_alloc_bus(struct bcm6856_xrdp_priv *priv,
 		*err_out = ret;
 		return NULL;
 	}
+
+	bcm6856_mdio5_probe_c45_fallback(priv, bus, np);
 
 	*err_out = 0;
 	return bus;

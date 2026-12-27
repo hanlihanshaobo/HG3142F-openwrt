@@ -202,7 +202,7 @@ static void bcm6856_yt8821_mmio_reset(struct bcm6856_xrdp_priv *priv)
 	if (!priv->gpio)
 		return;
 
-	/* Drive active-low GPIO 23 LOW for 100 ms, then HIGH for 50 ms. */
+	/* Drive active-low GPIO 23 LOW for 100 ms, then HIGH for 200 ms (YT8821C & RTL8221B). */
 	val = readl_relaxed(priv->gpio + BCM6856_GPIO_DATA(0));
 	writel_relaxed(val & ~bit, priv->gpio + BCM6856_GPIO_DATA(0));
 	val = readl_relaxed(priv->gpio + BCM6856_GPIO_DIR(0));
@@ -211,7 +211,7 @@ static void bcm6856_yt8821_mmio_reset(struct bcm6856_xrdp_priv *priv)
 
 	val = readl_relaxed(priv->gpio + BCM6856_GPIO_DATA(0));
 	writel_relaxed(val | bit, priv->gpio + BCM6856_GPIO_DATA(0));
-	msleep(50);
+	msleep(200);
 }
 
 /* ------------------------------------------------------------------
@@ -1941,8 +1941,8 @@ static int bcm6856_ndo_open(struct net_device *ndev)
 	}
 
 	if (port->is_2p5g) {
-		/* Apply TEWA-1108V YT8821C AFE overrides post config_init() */
-		bcm6856_yt8821_apply_board_tuning(port->phydev);
+		/* Apply TEWA-1108V 2.5G PHY tuning (YT8821C or RTL8221B) post config_init() */
+		bcm6856_ext_phy_apply_board_tuning(port->phydev);
 	} else {
 		phy_set_max_speed(port->phydev, SPEED_1000);
 	}
