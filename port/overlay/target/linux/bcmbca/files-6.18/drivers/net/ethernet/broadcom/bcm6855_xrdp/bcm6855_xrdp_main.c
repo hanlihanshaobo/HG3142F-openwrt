@@ -293,7 +293,7 @@ static void bcm6855_xrdp_phy_init(struct bcm6855_xrdp_priv *priv)
 	int addr;
 
 	for (addr = 1; addr <= 4; addr++) {
-		u16 bmcr = 0, bmsr = 0;
+		u16 bmcr = 0;
 		int ret;
 
 		ret = bcm6855_xrdp_mdio_read(priv, addr, MII_BMCR, &bmcr);
