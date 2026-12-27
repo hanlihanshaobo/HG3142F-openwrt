@@ -843,33 +843,69 @@ static bool bcm6856_rx_has_pending(struct bcm6856_xrdp_priv *priv)
  */
 static u8 bcm6856_classify_tx_queue(const struct sk_buff *skb)
 {
+	u32 wire_len = skb->len;
+	u32 hlen = skb_headlen(skb);
+	u8 hdr[96];
 	const u8 *data = skb->data;
-	u32 len = skb->len;
 	u16 et;
 	u32 off = ETH_HLEN;
+	int vlan_depth;
 
-	/* 1. Core 0 hardware TCAM QOS_CLASSIFY / PROXY_BYPASS verdict (0..7) */
+	/* 1. Post-ingress Netfilter / L7 DPI / Manual QoS CoS mark (highest precedence) */
+	if (skb->mark & 0x08000000U)
+		return (u8)((skb->mark >> 24) & 7U);
+
+	/* 2. Core 0 hardware TCAM QOS_CLASSIFY / PROXY_BYPASS verdict (0..7) */
 	if ((skb->priority & BCM6856_TCAM_SKB_PRIO_MASK) ==
 	    BCM6856_TCAM_SKB_PRIO_MAGIC)
 		return (u8)(skb->priority & 7U);
 
-	/* 2. Netfilter / QoS ct mark CoS bitfield (DPI_MARK_COS_VALID = 0x08000000) */
-	if (skb->mark & 0x08000000U)
-		return (u8)((skb->mark >> 24) & 7U);
-
-	if (unlikely(len < ETH_HLEN))
+	if (unlikely(wire_len < ETH_HLEN))
 		return 2;
-	et = get_unaligned_be16(data + 12);
-	if (et == ETH_P_8021Q && len >= ETH_HLEN + 4U) {
-		et = get_unaligned_be16(data + 16);
-		off += 4U;
+
+	/* Nonlinear skb OOB protection: copy up to 96B header into stack buffer */
+	if (unlikely(hlen < min_t(u32, wire_len, sizeof(hdr)))) {
+		u32 copy_len = min_t(u32, wire_len, sizeof(hdr));
+
+		if (skb_copy_bits(skb, 0, hdr, copy_len))
+			return 2;
+		data = hdr;
+		hlen = copy_len;
 	}
-	if (et == ETH_P_ARP || et == ETH_P_PAE)
+
+	et = get_unaligned_be16(data + 12);
+	for (vlan_depth = 0; vlan_depth < 2 &&
+	     (et == ETH_P_8021Q || et == ETH_P_8021AD); vlan_depth++) {
+		if (hlen < off + 4U)
+			return 2;
+		off += 4U;
+		et = get_unaligned_be16(data + off - 2U);
+	}
+
+	if (et == ETH_P_ARP || et == ETH_P_PAE || et == ETH_P_PPP_DISC)
 		return 7;
 
-	if (et == ETH_P_IP && len >= off + 20U) {
-		u8 dscp = data[off + 1] >> 2;
-		u8 proto = data[off + 9];
+	if (et == ETH_P_PPP_SES && hlen >= off + 8U) {
+		if (data[off] == 0x11U && data[off + 1U] == 0x00U) {
+			u16 ppp_proto = get_unaligned_be16(data + off + 6U);
+
+			off += 8U;
+			if (ppp_proto == 0x0021U)
+				et = ETH_P_IP;
+			else if (ppp_proto == 0x0057U)
+				et = ETH_P_IPV6;
+			else if (ppp_proto == 0xc021U || ppp_proto == 0xc023U ||
+				 ppp_proto == 0xc223U || ppp_proto == 0x8021U ||
+				 ppp_proto == 0x8057U)
+				return 7;
+			else
+				return 2;
+		}
+	}
+
+	if (et == ETH_P_IP && hlen >= off + 20U && (data[off] >> 4) == 4U) {
+		u8 dscp = data[off + 1U] >> 2;
+		u8 proto = data[off + 9U];
 		u32 ihl = (u32)(data[off] & 0x0fU) * 4U;
 
 		if (dscp >= 48U)
@@ -889,7 +925,9 @@ static u8 bcm6856_classify_tx_queue(const struct sk_buff *skb)
 
 		if (proto == IPPROTO_ICMP)
 			return 7;
-		if (ihl >= 20U && len >= off + ihl + 4U &&
+		if (ihl >= 20U && ihl <= 60U &&
+		    !(get_unaligned_be16(data + off + 6U) & 0x1fffU) &&
+		    hlen >= off + ihl + 4U &&
 		    (proto == IPPROTO_TCP || proto == IPPROTO_UDP)) {
 			u16 sp = get_unaligned_be16(data + off + ihl);
 			u16 dp = get_unaligned_be16(data + off + ihl + 2U);
@@ -897,15 +935,18 @@ static u8 bcm6856_classify_tx_queue(const struct sk_buff *skb)
 			if (sp == 53U || dp == 53U || sp == 67U || dp == 67U ||
 			    sp == 68U || dp == 68U || sp == 22U || dp == 22U)
 				return 7;
-			if (proto == IPPROTO_TCP && len <= 74U)
+			if (proto == IPPROTO_TCP && wire_len <= off + 60U)
 				return 6;
 			if (sp == 443U || dp == 443U)
 				return 3;
 		}
-	} else if (et == ETH_P_IPV6 && len >= off + 40U) {
+	} else if (et == ETH_P_IPV6 && hlen >= off + 40U && (data[off] >> 4) == 6U) {
 		u8 dscp = (u8)((((u32)(data[off] & 0x0fU) << 4) |
-				((u32)(data[off + 1] >> 4))) >> 2);
-		u8 nexthdr = data[off + 6];
+				((u32)(data[off + 1U] >> 4))) >> 2);
+		u8 nexthdr = data[off + 6U];
+		u32 l4_off = off + 40U;
+		bool l4_valid = true;
+		int ext_depth;
 
 		if (dscp >= 48U)
 			return 7;
@@ -922,23 +963,54 @@ static u8 bcm6856_classify_tx_queue(const struct sk_buff *skb)
 		if (dscp == 8U)
 			return 0;
 
-		if (nexthdr == IPPROTO_ICMPV6)
+		for (ext_depth = 0; ext_depth < 4; ext_depth++) {
+			u32 ext_len;
+
+			if (nexthdr == 0U || nexthdr == 43U || nexthdr == 60U) {
+				if (hlen < l4_off + 2U) {
+					l4_valid = false;
+					break;
+				}
+				ext_len = ((u32)data[l4_off + 1U] + 1U) * 8U;
+				if (hlen < l4_off + ext_len) {
+					l4_valid = false;
+					break;
+				}
+				nexthdr = data[l4_off];
+				l4_off += ext_len;
+			} else if (nexthdr == 44U) {
+				if (hlen < l4_off + 8U) {
+					l4_valid = false;
+					break;
+				}
+				if (get_unaligned_be16(data + l4_off + 2U) & 0xfff8U) {
+					l4_valid = false;
+					break;
+				}
+				nexthdr = data[l4_off];
+				l4_off += 8U;
+			} else {
+				break;
+			}
+		}
+
+		if (l4_valid && nexthdr == IPPROTO_ICMPV6)
 			return 7;
-		if (len >= off + 44U &&
+		if (l4_valid && hlen >= l4_off + 4U &&
 		    (nexthdr == IPPROTO_TCP || nexthdr == IPPROTO_UDP)) {
-			u16 sp = get_unaligned_be16(data + off + 40U);
-			u16 dp = get_unaligned_be16(data + off + 42U);
+			u16 sp = get_unaligned_be16(data + l4_off);
+			u16 dp = get_unaligned_be16(data + l4_off + 2U);
 
 			if (sp == 53U || dp == 53U || sp == 546U || dp == 546U ||
 			    sp == 547U || dp == 547U || sp == 22U || dp == 22U)
 				return 7;
-			if (nexthdr == IPPROTO_TCP && len <= 94U)
+			if (nexthdr == IPPROTO_TCP && wire_len <= off + 80U)
 				return 6;
 			if (sp == 443U || dp == 443U)
 				return 3;
 		}
 	}
-	return skb->mark ? 5 : 2;
+	return 2;
 }
 
 /* Drain FPM tokens RED-dropped by Core 1 hardware CNPL trTCM policer (0 leaks!) */
@@ -1791,27 +1863,28 @@ static netdev_tx_t bcm6856_ndo_start_xmit(struct sk_buff *skb,
 					void __iomem *slot = priv->tx_c1_mem +
 							     0x0800U + ((u32)q << 9) +
 							     (sidx << 4);
+					u32 max_spin = (q >= 6U) ? 96U : 16U;
 
 					bcm6856_tx_c1_drain_red_locked(priv);
 
-					for (i = 0; i < 400; i++) {
+					for (i = 0; i < (int)max_spin; i++) {
 						if (likely(bcm6856_be32_read(slot + 0x00) == 0))
 							break;
 						if (unlikely(priv->tx_doorbell_pending ||
-							     i == 100 || i == 250)) {
+							     i == 0 || i == 64)) {
 							wmb();
 							writel_relaxed(0U, priv->tx_c1_wakeup);
 							priv->tx_doorbell_pending = 0;
 						}
-						if (i < 100)
+						if (i < 64)
 							cpu_relax();
 						else
 							udelay(2);
 					}
 
-					if (unlikely(i == 400)) {
+					if (unlikely(i == (int)max_spin)) {
 						u64_stats_update_begin(&port->tx_stats.syncp);
-						u64_stats_inc(&port->tx_stats.tx_errors);
+						u64_stats_inc(&port->tx_stats.tx_dropped);
 						u64_stats_update_end(&port->tx_stats.syncp);
 						spin_unlock_bh(&priv->tx_lock);
 						bcm6856_fpm_free_token(priv, fpm_idx, len);
