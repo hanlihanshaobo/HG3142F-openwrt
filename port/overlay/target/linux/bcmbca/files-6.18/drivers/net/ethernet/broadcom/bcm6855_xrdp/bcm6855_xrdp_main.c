@@ -73,6 +73,11 @@ module_param(probe_mdio, bool, 0444);
 MODULE_PARM_DESC(probe_mdio,
 		 "Read PHY IDs over the MDIO_V1 bus on probe (read-only)");
 
+static bool init_phy = true;
+module_param(init_phy, bool, 0444);
+MODULE_PARM_DESC(init_phy,
+		 "Reset/init the four internal EGPHYs and start auto-negotiation");
+
 struct bcm6855_xrdp_priv {
 	struct device *dev;
 	void __iomem *xrdp;	/* XRDP window, BCM6855_XRDP_SIZE bytes */
@@ -192,6 +197,145 @@ static void bcm6855_xrdp_probe_mdio(struct bcm6855_xrdp_priv *priv)
 	}
 }
 
+static int bcm6855_xrdp_mdio_write(struct bcm6855_xrdp_priv *priv, int addr,
+				   int reg, u16 val)
+{
+	u32 cfg, cmd;
+	int retry;
+
+	if (!priv->mdio)
+		return -ENODEV;
+
+	cfg = readl(priv->mdio + BCM6855_MDIO_CFG);
+	cfg |= BCM6855_MDIO_CFG_C22 | BCM6855_MDIO_CFG_FREERUN;
+	writel(cfg, priv->mdio + BCM6855_MDIO_CFG);
+
+	cmd = BCM6855_MDIO_CMD_OP_W22 |
+	      (((u32)addr & 0x1fU) << 21) |
+	      (((u32)reg & 0x1fU) << 16) |
+	      (u32)val | BCM6855_MDIO_CMD_BUSY;
+	writel(cmd, priv->mdio + BCM6855_MDIO_CMD);
+
+	retry = 2000;
+	do {
+		cmd = readl(priv->mdio + BCM6855_MDIO_CMD);
+		if (!(cmd & BCM6855_MDIO_CMD_BUSY))
+			break;
+		udelay(10);
+	} while (--retry);
+
+	if (!retry)
+		return -ETIMEDOUT;
+	if (cmd & BCM6855_MDIO_CMD_FAIL)
+		return -EIO;
+	return 0;
+}
+
+/* EGPHY RDB (shadow register) access, same encoding as the BCM6855 vendor
+ * GPL SDK (phy_drv_6846_egphy.c): exp reg 0x17=0x0f7e/0x15=0, RDB addr 0x1e,
+ * data 0x1f, then commit 0x87=0x8000.
+ */
+static int bcm6855_egphy_rdb_write(struct bcm6855_xrdp_priv *priv, int phy,
+				   u16 addr, u16 val)
+{
+	int ret;
+
+	ret = bcm6855_xrdp_mdio_write(priv, phy, 0x17, 0x0f00 | 0x7e);
+	if (ret)
+		return ret;
+	ret = bcm6855_xrdp_mdio_write(priv, phy, 0x15, 0);
+	if (ret)
+		return ret;
+	ret = bcm6855_xrdp_mdio_write(priv, phy, 0x1e, addr & 0x7fff);
+	if (ret)
+		return ret;
+	ret = bcm6855_xrdp_mdio_write(priv, phy, 0x1f, val);
+	if (ret)
+		return ret;
+	ret = bcm6855_xrdp_mdio_write(priv, phy, 0x1e, 0x0087);
+	if (ret)
+		return ret;
+	return bcm6855_xrdp_mdio_write(priv, phy, 0x1f, 0x8000);
+}
+
+/* 1G AFE/DSP calibration sequence (BCM96855) */
+static int bcm6855_egphy_afe_init(struct bcm6855_xrdp_priv *priv, int phy)
+{
+	static const struct {
+		u16 reg;
+		u16 val;
+	} seq[] = {
+		{ 0x0028, 0x0c30 },	/* DSP clock enable */
+		{ 0x01e5, 0x0000 },	/* AOF off */
+		{ 0x01ea, 0x0bcc },	/* 1g AB symmetry Iq */
+		{ 0x01eb, 0x005e },	/* BCM96855 */
+		{ 0x01e4, 0x233f },	/* LPF BW */
+		{ 0x01ec, 0xad40 },	/* RCAL +6LSB */
+		{ 0x0125, 0x211b },	/* BCM96855 */
+		{ 0x0152, 0x87f6 },	/* rx_on_tune */
+		{ 0x0156, 0x017d },	/* EEE 100TX BW */
+		{ 0x0166, 0x0015 },	/* FFE zero det */
+		{ 0x00b0, 0x0010 },	/* reset R_CAL engine */
+		{ 0x00b0, 0x0000 },	/* release */
+	};
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(seq); i++) {
+		ret = bcm6855_egphy_rdb_write(priv, phy, seq[i].reg, seq[i].val);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static void bcm6855_xrdp_phy_init(struct bcm6855_xrdp_priv *priv)
+{
+	int addr;
+
+	for (addr = 1; addr <= 4; addr++) {
+		u16 bmcr = 0, bmsr = 0;
+		int ret;
+
+		ret = bcm6855_xrdp_mdio_read(priv, addr, MII_BMCR, &bmcr);
+		if (ret) {
+			pr_info("%s: egphy%d bmcr read failed (%d)\n",
+				BCM6855_XRDP_DRV_NAME, addr, ret);
+			continue;
+		}
+		/* PHY reset, wait, then re-read */
+		ret = bcm6855_xrdp_mdio_write(priv, addr, MII_BMCR, BMCR_RESET);
+		msleep(100);
+		bmcr = 0;
+		bcm6855_xrdp_mdio_read(priv, addr, MII_BMCR, &bmcr);
+
+		bcm6855_xrdp_mdio_write(priv, addr, MII_ADVERTISE, 0x01e1);
+		bcm6855_xrdp_mdio_write(priv, addr, MII_CTRL1000, 0x0200);
+		ret = bcm6855_egphy_afe_init(priv, addr);
+
+		bmcr &= ~BMCR_PDOWN;
+		bmcr |= BMCR_ANENABLE | BMCR_FULLDPLX | BMCR_SPEED1000 |
+			BMCR_ANRESTART;
+		bcm6855_xrdp_mdio_write(priv, addr, MII_BMCR, bmcr);
+		pr_info("%s: egphy%d init%s bmcr=%04x\n",
+			BCM6855_XRDP_DRV_NAME, addr, ret ? " (AFE failed)" : "",
+			bmcr);
+	}
+
+	msleep(300);
+	for (addr = 1; addr <= 4; addr++) {
+		u16 bmsr = 0, bmcr = 0;
+		int r1, r2;
+
+		r1 = bcm6855_xrdp_mdio_read(priv, addr, MII_BMSR, &bmsr);
+		r2 = bcm6855_xrdp_mdio_read(priv, addr, MII_BMCR, &bmcr);
+		if (r1 || r2)
+			continue;
+		pr_info("%s: egphy%d link=%s bmsr=%04x bmcr=%04x\n",
+			BCM6855_XRDP_DRV_NAME, addr,
+			(bmsr & BMSR_LSTATUS) ? "up" : "down", bmsr, bmcr);
+	}
+}
+
 static int bcm6855_xrdp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -234,6 +378,9 @@ static int bcm6855_xrdp_probe(struct platform_device *pdev)
 
 	if (probe_mdio)
 		bcm6855_xrdp_probe_mdio(priv);
+
+	if (init_phy)
+		bcm6855_xrdp_phy_init(priv);
 
 	return 0;
 }
