@@ -1941,6 +1941,17 @@ static int bcm6856_ndo_open(struct net_device *ndev)
 	}
 
 	if (port->is_2p5g) {
+		/*
+		 * Match stock BCM6856 port 5 DT (caps-no-hdx): SGMIIPLUS2 runs
+		 * fixed full-duplex across 2500/1000/100/10 Mbps, so strip all
+		 * half-duplex modes from both YT8821C and RTL8221B.
+		 */
+		phy_remove_link_mode(port->phydev,
+				     ETHTOOL_LINK_MODE_10baseT_Half_BIT);
+		phy_remove_link_mode(port->phydev,
+				     ETHTOOL_LINK_MODE_100baseT_Half_BIT);
+		phy_remove_link_mode(port->phydev,
+				     ETHTOOL_LINK_MODE_1000baseT_Half_BIT);
 		/* Apply TEWA-1108V 2.5G PHY tuning (YT8821C or RTL8221B) post config_init() */
 		bcm6856_ext_phy_apply_board_tuning(port->phydev);
 	} else {
