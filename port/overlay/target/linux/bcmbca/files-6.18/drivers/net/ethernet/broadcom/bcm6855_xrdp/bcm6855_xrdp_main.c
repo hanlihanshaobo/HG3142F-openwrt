@@ -313,8 +313,11 @@ static void bcm6855_xrdp_qegphy_ctrl_init(struct bcm6855_xrdp_priv *priv)
 	writel(v, q);
 	mdelay(1);
 
-	v = readl(q) & ~0x1eu;			/* EXT_PWR_DOWN=0 */
-	v = (v & ~(0x1fu << 12)) | (2u << 12);	/* base_addr=2 */
+	v = readl(q) & ~0x1eu;			/* EXT_PWR_DOWN=0: power all 4 ports */
+	/* PHY_PHYAD = base_addr = 1 (vendor DT has no base-addr; default 1).
+	 * Setting 2 here would shift the quad PHY MDIO addresses to 2..5.
+	 */
+	v = (v & ~(0x1fu << 12)) | (1u << 12);
 	writel(v, q);
 	mdelay(1);
 
@@ -330,7 +333,7 @@ static void bcm6855_xrdp_qegphy_ctrl_init(struct bcm6855_xrdp_priv *priv)
 
 static void bcm6855_xrdp_phy_init(struct bcm6855_xrdp_priv *priv)
 {
-	int addr;
+	int addr, i, up;
 
 	bcm6855_xrdp_qegphy_ctrl_init(priv);
 
@@ -364,6 +367,21 @@ static void bcm6855_xrdp_phy_init(struct bcm6855_xrdp_priv *priv)
 	}
 
 	msleep(300);
+	/* 1G autonegotiation can take a couple of seconds */
+	for (i = 0; i < 40; i++) {
+		up = 0;
+		for (addr = 1; addr <= 4; addr++) {
+			u16 bmsr = 0;
+
+			bcm6855_xrdp_mdio_read(priv, addr, MII_BMSR, &bmsr);
+			bcm6855_xrdp_mdio_read(priv, addr, MII_BMSR, &bmsr);
+			if (bmsr & BMSR_LSTATUS)
+				up++;
+		}
+		if (up)
+			break;
+		msleep(100);
+	}
 	for (addr = 1; addr <= 4; addr++) {
 		u16 bmsr = 0, bmcr = 0, stat1000 = 0;
 		int r1, r2;
