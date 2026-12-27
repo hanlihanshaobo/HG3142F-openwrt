@@ -323,16 +323,20 @@ static void bcm6855_xrdp_phy_init(struct bcm6855_xrdp_priv *priv)
 
 	msleep(300);
 	for (addr = 1; addr <= 4; addr++) {
-		u16 bmsr = 0, bmcr = 0;
+		u16 bmsr = 0, bmcr = 0, stat1000 = 0;
 		int r1, r2;
 
+		/* BMSR link status is latch-low: the 2nd read is the live value */
 		r1 = bcm6855_xrdp_mdio_read(priv, addr, MII_BMSR, &bmsr);
+		r1 |= bcm6855_xrdp_mdio_read(priv, addr, MII_BMSR, &bmsr);
 		r2 = bcm6855_xrdp_mdio_read(priv, addr, MII_BMCR, &bmcr);
+		r2 |= bcm6855_xrdp_mdio_read(priv, addr, 0x0a, &stat1000);
 		if (r1 || r2)
 			continue;
-		pr_info("%s: egphy%d link=%s bmsr=%04x bmcr=%04x\n",
+		pr_info("%s: egphy%d link=%s bmsr=%04x bmcr=%04x stat1000=%04x\n",
 			BCM6855_XRDP_DRV_NAME, addr,
-			(bmsr & BMSR_LSTATUS) ? "up" : "down", bmsr, bmcr);
+			(bmsr & BMSR_LSTATUS) ? "up" : "down", bmsr, bmcr,
+			stat1000);
 	}
 }
 
