@@ -99,5 +99,6 @@ int bcm6856_xrdp_pon_get_stats(u32 *bbh_rx_in, u32 *bbh_rx_err,
 int bcm6856_xrdp_pon_get_bbh_diag(u32 *tx_ddr_pd, u32 *tx_sram_pd,
 				  u32 *tx_flush, u32 *rx_cong,
 				  u32 *rx_nosbpm);
+void bcm6856_xrdp_pon_add_offload_rx(u64 pkts, u64 bytes);
 
 #endif /* _LINUX_BCM6856_XRDP_OFFLOAD_H_ */

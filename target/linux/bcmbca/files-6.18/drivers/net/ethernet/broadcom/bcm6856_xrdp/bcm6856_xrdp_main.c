@@ -37,6 +37,7 @@
 #include <linux/rtnetlink.h>
 #include <linux/skbuff.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 #include <net/checksum.h>
 
 #include "bcm6856_xrdp.h"
@@ -2513,27 +2514,120 @@ static int bcm6856_ndo_change_mtu(struct net_device *ndev, int new_mtu)
 	return 0;
 }
 
+static const u16 bcm6856_umac_mib_regs[BCM6856_MIB_CNT_NUM] = {
+	[BCM6856_MIB_IDX_RX_PKT]   = BCM6856_MIB_RX_PKT,
+	[BCM6856_MIB_IDX_RX_BYTES] = BCM6856_MIB_RX_BYTES,
+	[BCM6856_MIB_IDX_RX_MCA]   = BCM6856_MIB_RX_MCA,
+	[BCM6856_MIB_IDX_RX_BCA]   = BCM6856_MIB_RX_BCA,
+	[BCM6856_MIB_IDX_RX_UC]    = BCM6856_MIB_RX_UC,
+	[BCM6856_MIB_IDX_RX_POK]   = BCM6856_MIB_RX_POK,
+	[BCM6856_MIB_IDX_RX_FCS]   = BCM6856_MIB_RX_FCS,
+	[BCM6856_MIB_IDX_RX_PF]    = BCM6856_MIB_RX_PF,
+	[BCM6856_MIB_IDX_RX_ALN]   = BCM6856_MIB_RX_ALN,
+	[BCM6856_MIB_IDX_RX_OVR]   = BCM6856_MIB_RX_OVR,
+	[BCM6856_MIB_IDX_RX_JBR]   = BCM6856_MIB_RX_JBR,
+	[BCM6856_MIB_IDX_RX_MTUE]  = BCM6856_MIB_RX_MTUE,
+	[BCM6856_MIB_IDX_TX_PKTS]  = BCM6856_MIB_TX_PKTS,
+	[BCM6856_MIB_IDX_TX_BYTES] = BCM6856_MIB_TX_BYTES,
+	[BCM6856_MIB_IDX_TX_MCA]   = BCM6856_MIB_TX_MCA,
+	[BCM6856_MIB_IDX_TX_BCA]   = BCM6856_MIB_TX_BCA,
+	[BCM6856_MIB_IDX_TX_UC]    = BCM6856_MIB_TX_UC,
+	[BCM6856_MIB_IDX_TX_POK]   = BCM6856_MIB_TX_POK,
+	[BCM6856_MIB_IDX_TX_FCS]   = BCM6856_MIB_TX_FCS,
+	[BCM6856_MIB_IDX_TX_PF]    = BCM6856_MIB_TX_PF,
+	[BCM6856_MIB_IDX_TX_OVR]   = BCM6856_MIB_TX_OVR,
+	[BCM6856_MIB_IDX_TX_JBR]   = BCM6856_MIB_TX_JBR,
+};
+
+/*
+ * Sample 32-bit hardware UNIMAC MIB registers into 64-bit monotonic shadows.
+ * Safe in atomic/softirq context (ndo_get_stats64) and periodic 2s mib_work
+ * (at 2.5 Gbps line rate, a 32-bit byte counter wraps every ~13.7 s).
+ */
+static void bcm6856_port_sync_mib(struct bcm6856_port *port, bool reset_base,
+				  u64 out_acc[BCM6856_MIB_CNT_NUM])
+{
+	struct bcm6856_xrdp_priv *priv = port->priv;
+	void __iomem *mib;
+	unsigned long flags;
+	int i;
+
+	if (!priv || !priv->xrdp || port->is_pon ||
+	    port->port_id >= BCM6856_MAX_LAN_PORTS) {
+		if (out_acc)
+			memset(out_acc, 0, sizeof(u64) * BCM6856_MIB_CNT_NUM);
+		return;
+	}
+
+	mib = bcm6856_umac_mib(priv, port->port_id);
+	spin_lock_irqsave(&port->mib_lock, flags);
+	for (i = 0; i < BCM6856_MIB_CNT_NUM; i++) {
+		u32 raw = readl_relaxed(mib + bcm6856_umac_mib_regs[i]);
+
+		if (!port->mib_inited || reset_base) {
+			port->mib_last[i] = raw;
+			port->mib_acc[i] = 0;
+		} else {
+			u32 delta = raw - port->mib_last[i];
+
+			port->mib_last[i] = raw;
+			port->mib_acc[i] += (u64)delta;
+		}
+		if (out_acc)
+			out_acc[i] = port->mib_acc[i];
+	}
+	port->mib_inited = true;
+	spin_unlock_irqrestore(&port->mib_lock, flags);
+}
+
+static void bcm6856_mib_work_fn(struct work_struct *work)
+{
+	struct bcm6856_xrdp_priv *priv =
+		container_of(work, struct bcm6856_xrdp_priv, mib_work.work);
+	int i;
+
+	if (READ_ONCE(priv->stopping))
+		return;
+
+	for (i = 0; i < BCM6856_MAX_PORTS; i++) {
+		struct bcm6856_port *port = priv->ports[i];
+
+		if (!port)
+			continue;
+		if (port->is_pon)
+			bcm6856_pon_sample_bbh_counters(priv, NULL);
+		else
+			bcm6856_port_sync_mib(port, false, NULL);
+	}
+
+	if (!READ_ONCE(priv->stopping))
+		schedule_delayed_work(&priv->mib_work, 2 * HZ);
+}
+
 static void bcm6856_ndo_get_stats64(struct net_device *ndev,
 				    struct rtnl_link_stats64 *storage)
 {
 	struct bcm6856_port *port = netdev_priv(ndev);
+	struct bcm6856_xrdp_priv *priv = port->priv;
 	unsigned int start;
+	u64 sw_rx_pkts, sw_rx_bytes, sw_rx_drop, sw_rx_err;
+	u64 sw_tx_pkts, sw_tx_bytes, sw_tx_drop, sw_tx_err;
 	u64 q1_pkts, q1_bytes, q1_drop, q1_err;
 
 	do {
 		start = u64_stats_fetch_begin(&port->rx_stats.syncp);
-		storage->rx_packets = u64_stats_read(&port->rx_stats.rx_packets);
-		storage->rx_bytes = u64_stats_read(&port->rx_stats.rx_bytes);
-		storage->rx_dropped = u64_stats_read(&port->rx_stats.rx_dropped);
-		storage->rx_errors = u64_stats_read(&port->rx_stats.rx_errors);
+		sw_rx_pkts = u64_stats_read(&port->rx_stats.rx_packets);
+		sw_rx_bytes = u64_stats_read(&port->rx_stats.rx_bytes);
+		sw_rx_drop = u64_stats_read(&port->rx_stats.rx_dropped);
+		sw_rx_err = u64_stats_read(&port->rx_stats.rx_errors);
 	} while (u64_stats_fetch_retry(&port->rx_stats.syncp, start));
 
 	do {
 		start = u64_stats_fetch_begin(&port->tx_stats.syncp);
-		storage->tx_packets = u64_stats_read(&port->tx_stats.tx_packets);
-		storage->tx_bytes = u64_stats_read(&port->tx_stats.tx_bytes);
-		storage->tx_dropped = u64_stats_read(&port->tx_stats.tx_dropped);
-		storage->tx_errors = u64_stats_read(&port->tx_stats.tx_errors);
+		sw_tx_pkts = u64_stats_read(&port->tx_stats.tx_packets);
+		sw_tx_bytes = u64_stats_read(&port->tx_stats.tx_bytes);
+		sw_tx_drop = u64_stats_read(&port->tx_stats.tx_dropped);
+		sw_tx_err = u64_stats_read(&port->tx_stats.tx_errors);
 	} while (u64_stats_fetch_retry(&port->tx_stats.syncp, start));
 
 	do {
@@ -2544,10 +2638,79 @@ static void bcm6856_ndo_get_stats64(struct net_device *ndev,
 		q1_err = u64_stats_read(&port->rx_q1_stats.rx_errors);
 	} while (u64_stats_fetch_retry(&port->rx_q1_stats.syncp, start));
 
-	storage->rx_packets += q1_pkts;
-	storage->rx_bytes += q1_bytes;
-	storage->rx_dropped += q1_drop;
-	storage->rx_errors += q1_err;
+	sw_rx_pkts += q1_pkts;
+	sw_rx_bytes += q1_bytes;
+	sw_rx_drop += q1_drop;
+	sw_rx_err += q1_err;
+
+	if (port->is_pon) {
+		struct bcm6856_pon_bbh_cnts c;
+		u64 off_rx_pkts, off_rx_bytes;
+
+		bcm6856_pon_sample_bbh_counters(priv, &c);
+		do {
+			start = u64_stats_fetch_begin(&port->pon_offload_rx_stats.syncp);
+			off_rx_pkts = u64_stats_read(&port->pon_offload_rx_stats.rx_packets);
+			off_rx_bytes = u64_stats_read(&port->pon_offload_rx_stats.rx_bytes);
+		} while (u64_stats_fetch_retry(&port->pon_offload_rx_stats.syncp, start));
+
+		storage->rx_packets = max_t(u64, c.rx_inpkt, sw_rx_pkts + off_rx_pkts);
+		storage->rx_bytes = sw_rx_bytes + off_rx_bytes;
+		storage->rx_crc_errors = c.rx_crcerror;
+		storage->rx_length_errors = c.rx_tooshort + c.rx_toolong + c.rx_runterror;
+		storage->rx_errors = c.rx_tooshort + c.rx_toolong + c.rx_crcerror +
+				     c.rx_encrypterror + c.rx_epontyperror +
+				     c.rx_runterror + sw_rx_err;
+		storage->rx_dropped = c.rx_dispcong + c.rx_nosbpmsbn +
+				      c.rx_nosdmacd + sw_rx_drop;
+		storage->tx_packets = max_t(u64, c.tx_ddrpkt + c.tx_srampkt, sw_tx_pkts);
+		storage->tx_bytes = max_t(u64, c.tx_ddrbyte + c.tx_srambyte, sw_tx_bytes);
+		storage->tx_dropped = c.tx_pddrop + c.tx_flushpkts + c.tx_lenerr + sw_tx_drop;
+		storage->tx_errors = c.tx_lenerr + sw_tx_err;
+		return;
+	}
+
+	/*
+	 * Physical Ethernet ports (eth0..eth3): report 64-bit hardware UNIMAC
+	 * MIB totals so both Linux CPU traffic AND wire-speed XRDP Runner
+	 * (NATC L3 / HASH L2 / M2U) hardware-offloaded traffic are counted
+	 * accurately in /proc/net/dev, ip -s link, LuCI Port Status, and
+	 * LuCI Realtime Traffic graphs.
+	 */
+	if (priv && priv->xrdp) {
+		u64 mib[BCM6856_MIB_CNT_NUM];
+
+		bcm6856_port_sync_mib(port, false, mib);
+		storage->rx_packets = mib[BCM6856_MIB_IDX_RX_PKT];
+		storage->rx_bytes = mib[BCM6856_MIB_IDX_RX_BYTES];
+		storage->multicast = mib[BCM6856_MIB_IDX_RX_MCA];
+		storage->rx_crc_errors = mib[BCM6856_MIB_IDX_RX_FCS];
+		storage->rx_frame_errors = mib[BCM6856_MIB_IDX_RX_ALN];
+		storage->rx_length_errors = mib[BCM6856_MIB_IDX_RX_MTUE] +
+					    mib[BCM6856_MIB_IDX_RX_OVR] +
+					    mib[BCM6856_MIB_IDX_RX_JBR];
+		storage->rx_errors = storage->rx_crc_errors +
+				     storage->rx_frame_errors +
+				     storage->rx_length_errors + sw_rx_err;
+		storage->rx_dropped = sw_rx_drop;
+
+		storage->tx_packets = mib[BCM6856_MIB_IDX_TX_PKTS];
+		storage->tx_bytes = mib[BCM6856_MIB_IDX_TX_BYTES];
+		storage->tx_errors = mib[BCM6856_MIB_IDX_TX_FCS] +
+				     mib[BCM6856_MIB_IDX_TX_OVR] +
+				     mib[BCM6856_MIB_IDX_TX_JBR] + sw_tx_err;
+		storage->tx_dropped = sw_tx_drop;
+		return;
+	}
+
+	storage->rx_packets = sw_rx_pkts;
+	storage->rx_bytes = sw_rx_bytes;
+	storage->rx_dropped = sw_rx_drop;
+	storage->rx_errors = sw_rx_err;
+	storage->tx_packets = sw_tx_pkts;
+	storage->tx_bytes = sw_tx_bytes;
+	storage->tx_dropped = sw_tx_drop;
+	storage->tx_errors = sw_tx_err;
 }
 
 static int bcm6856_ndo_setup_tc(struct net_device *ndev,
@@ -4386,6 +4549,28 @@ void bcm6856_pon_sample_bbh_counters(struct bcm6856_xrdp_priv *priv,
 	spin_unlock_irqrestore(&bcm6856_xrdp_reg_lock, flags);
 }
 
+void bcm6856_xrdp_pon_add_offload_rx(u64 pkts, u64 bytes)
+{
+	struct bcm6856_xrdp_priv *priv;
+	struct bcm6856_port *port;
+	unsigned long flags;
+
+	if (!pkts && !bytes)
+		return;
+
+	spin_lock_irqsave(&bcm6856_xrdp_reg_lock, flags);
+	priv = g_bcm6856_xrdp_reg_priv;
+	port = priv ? priv->ports[BCM6856_PORT_PON] : NULL;
+	if (port) {
+		u64_stats_update_begin(&port->pon_offload_rx_stats.syncp);
+		u64_stats_add(&port->pon_offload_rx_stats.rx_packets, pkts);
+		u64_stats_add(&port->pon_offload_rx_stats.rx_bytes, bytes);
+		u64_stats_update_end(&port->pon_offload_rx_stats.syncp);
+	}
+	spin_unlock_irqrestore(&bcm6856_xrdp_reg_lock, flags);
+}
+EXPORT_SYMBOL_GPL(bcm6856_xrdp_pon_add_offload_rx);
+
 int bcm6856_xrdp_pon_get_stats(u32 *bbh_rx_in, u32 *bbh_rx_err,
 			       u32 *bbh_tx_pkt, u32 *bbh_tx_drop)
 {
@@ -4644,30 +4829,12 @@ static void bcm6856_get_ethtool_stats(struct net_device *ndev,
 	}
 
 	{
-		void __iomem *mib = bcm6856_umac_mib(priv, port->port_id);
+		u64 mib[BCM6856_MIB_CNT_NUM];
+		int k;
 
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_PKT);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_BYTES);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_MCA);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_BCA);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_UC);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_POK);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_FCS);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_PF);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_ALN);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_OVR);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_JBR);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_RX_MTUE);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_TX_PKTS);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_TX_BYTES);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_TX_MCA);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_TX_BCA);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_TX_UC);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_TX_POK);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_TX_FCS);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_TX_PF);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_TX_OVR);
-		data[i++] = readl_relaxed(mib + BCM6856_MIB_TX_JBR);
+		bcm6856_port_sync_mib(port, false, mib);
+		for (k = 0; k < BCM6856_MIB_CNT_NUM; k++)
+			data[i++] = mib[k];
 		data[i++] = st.alloc_ok;
 		data[i++] = st.alloc_fail;
 		data[i++] = st.link_fail;
@@ -4816,6 +4983,8 @@ static int bcm6856_register_port(struct bcm6856_xrdp_priv *priv,
 	u64_stats_init(&port->rx_stats.syncp);
 	u64_stats_init(&port->tx_stats.syncp);
 	u64_stats_init(&port->rx_q1_stats.syncp);
+	u64_stats_init(&port->pon_offload_rx_stats.syncp);
+	spin_lock_init(&port->mib_lock);
 
 	port->phy_np = bcm6856_find_phy_node(priv, port_np, def->phy_addr);
 	if (!port->phy_np)
@@ -4826,6 +4995,7 @@ static int bcm6856_register_port(struct bcm6856_xrdp_priv *priv,
 	bcm6856_assign_port_mac(port);
 	bcm6856_unimac_init(priv, def->port_id);
 	bcm6856_unimac_set_mac(priv, def->port_id, ndev->dev_addr);
+	bcm6856_port_sync_mib(port, true, NULL);
 
 	ret = register_netdev(ndev);
 	if (ret) {
@@ -4940,6 +5110,8 @@ static int bcm6856_register_pon_port(struct bcm6856_xrdp_priv *priv)
 	u64_stats_init(&port->rx_stats.syncp);
 	u64_stats_init(&port->tx_stats.syncp);
 	u64_stats_init(&port->rx_q1_stats.syncp);
+	u64_stats_init(&port->pon_offload_rx_stats.syncp);
+	spin_lock_init(&port->mib_lock);
 
 	/* Deterministic MAC: base_mac + 6 -> eth0 + 6 -> locally administered fallback */
 	if (priv->has_base_mac) {
@@ -5371,6 +5543,10 @@ static int bcm6856_xrdp_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_ports;
 
+	/* Start 2s 64-bit hardware UNIMAC MIB / PON BBH wrap-protection worker */
+	INIT_DELAYED_WORK(&priv->mib_work, bcm6856_mib_work_fn);
+	schedule_delayed_work(&priv->mib_work, 2 * HZ);
+
 	/* Debugfs (/sys/kernel/debug/xrdp/) & sysfs (/sys/kernel/bcm6856_rnr/) */
 	ret = bcm6856_debug_init(priv);
 	if (ret)
@@ -5433,6 +5609,7 @@ static void bcm6856_xrdp_remove(struct platform_device *pdev)
 		g_bcm6856_xrdp_priv = NULL;
 	mutex_unlock(&bcm6856_offload_lock);
 	hrtimer_cancel(&priv->rx_timer);
+	cancel_delayed_work_sync(&priv->mib_work);
 	bcm6856_debug_remove(priv);
 	bcm6856_unregister_ports(priv);
 	if (priv->napi_dev1) {

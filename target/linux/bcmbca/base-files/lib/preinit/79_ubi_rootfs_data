@@ -1,0 +1,56 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Ensure UBI 'rootfs_data' dynamic volume exists before 80_mount_root runs.
+# Covers first boot after flashing FIT 'owrt' via U-Boot (including older
+# U-Boot builds or after UBI rebuild where only 'owrt' was written).
+
+do_ensure_ubi_rootfs_data() {
+	[ -d /sys/class/ubi/ubi0 ] || return 0
+	[ -x /usr/sbin/ubimkvol ] || return 0
+
+	local ro_mode avail
+	read -r ro_mode < /sys/class/ubi/ubi0/ro_mode 2>/dev/null || return 0
+	[ "$ro_mode" = "0" ] || return 0
+
+	local has_owrt=0 has_data=0 v name
+	for v in /sys/class/ubi/ubi0_*; do
+		[ -r "$v/name" ] || continue
+		read -r name < "$v/name" 2>/dev/null || continue
+		case "$name" in
+		owrt) has_owrt=1 ;;
+		rootfs_data) has_data=1 ;;
+		esac
+	done
+
+	[ "$has_owrt" = "1" ] && [ "$has_data" = "0" ] || return 0
+
+	read -r avail < /sys/class/ubi/ubi0/avail_eraseblocks 2>/dev/null || return 0
+	[ "$avail" -ge 8 ] 2>/dev/null || {
+		echo "bcm685xx: only $avail free UBI LEBs; skipping rootfs_data auto-create" > /dev/kmsg 2>/dev/null || true
+		return 0
+	}
+
+	# Prefer vol_id >= 20 (default 25) so stock dual-boot vol_ids 0..18 stay untouched.
+	local vid="" i
+	for i in 25 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
+		if [ ! -e "/sys/class/ubi/ubi0_${i}" ]; then
+			vid="$i"
+			break
+		fi
+	done
+
+	if [ -n "$vid" ]; then
+		/usr/sbin/ubimkvol /dev/ubi0 -n "$vid" -N rootfs_data -m >/dev/null 2>&1
+	else
+		/usr/sbin/ubimkvol /dev/ubi0 -N rootfs_data -m >/dev/null 2>&1
+	fi
+
+	if [ $? -eq 0 ]; then
+		echo "bcm685xx: auto-created missing UBI volume 'rootfs_data' (vol_id=${vid:-auto}, ${avail} LEBs) for /overlay" > /dev/kmsg 2>/dev/null || true
+	else
+		echo "bcm685xx: failed to auto-create UBI volume 'rootfs_data'" > /dev/kmsg 2>/dev/null || true
+	fi
+}
+
+[ "$INITRAMFS" = "1" ] || boot_hook_add preinit_main do_ensure_ubi_rootfs_data

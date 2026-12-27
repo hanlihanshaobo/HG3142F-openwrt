@@ -407,6 +407,32 @@
 #define BCM6856_MIB_TX_POK		0x0ecU
 #define BCM6856_MIB_TX_UC		0x0f0U
 
+enum bcm6856_umac_mib_idx {
+	BCM6856_MIB_IDX_RX_PKT = 0,
+	BCM6856_MIB_IDX_RX_BYTES,
+	BCM6856_MIB_IDX_RX_MCA,
+	BCM6856_MIB_IDX_RX_BCA,
+	BCM6856_MIB_IDX_RX_UC,
+	BCM6856_MIB_IDX_RX_POK,
+	BCM6856_MIB_IDX_RX_FCS,
+	BCM6856_MIB_IDX_RX_PF,
+	BCM6856_MIB_IDX_RX_ALN,
+	BCM6856_MIB_IDX_RX_OVR,
+	BCM6856_MIB_IDX_RX_JBR,
+	BCM6856_MIB_IDX_RX_MTUE,
+	BCM6856_MIB_IDX_TX_PKTS,
+	BCM6856_MIB_IDX_TX_BYTES,
+	BCM6856_MIB_IDX_TX_MCA,
+	BCM6856_MIB_IDX_TX_BCA,
+	BCM6856_MIB_IDX_TX_UC,
+	BCM6856_MIB_IDX_TX_POK,
+	BCM6856_MIB_IDX_TX_FCS,
+	BCM6856_MIB_IDX_TX_PF,
+	BCM6856_MIB_IDX_TX_OVR,
+	BCM6856_MIB_IDX_TX_JBR,
+	BCM6856_MIB_CNT_NUM
+};
+
 /* SGMIIPLUS2 wrapper registers (relative to 0x82db2280) */
 #define BCM6856_SGMII_CTRL		0x004U	/* 0x82db2284 */
 #define BCM6856_SGMII_STAT		0x008U	/* 0x82db2288 */
@@ -558,6 +584,13 @@ struct bcm6856_port {
 	struct bcm6856_rxq_stats rx_stats;
 	struct bcm6856_tx_stats tx_stats;
 	struct bcm6856_rxq_stats rx_q1_stats;
+	/* 64-bit wrap-safe hardware UNIMAC MIB accumulator (2s periodic + on-demand) */
+	spinlock_t mib_lock;
+	bool mib_inited;
+	u32 mib_last[BCM6856_MIB_CNT_NUM];
+	u64 mib_acc[BCM6856_MIB_CNT_NUM];
+	/* Offloaded PON WAN RX accounting fed from NATC FLOW_CLS_STATS */
+	struct bcm6856_rxq_stats pon_offload_rx_stats;
 };
 
 struct bcm6856_xrdp_priv {
@@ -695,7 +728,8 @@ struct bcm6856_xrdp_priv {
 	u8 base_mac[ETH_ALEN];
 	bool has_base_mac;
 
-	/* Debugfs / sysfs */
+	/* Debugfs / sysfs & 64-bit hardware MIB poll worker */
+	struct delayed_work mib_work;
 	struct dentry *dbg_dir;
 	struct kobject *rnr_kobj;
 };
