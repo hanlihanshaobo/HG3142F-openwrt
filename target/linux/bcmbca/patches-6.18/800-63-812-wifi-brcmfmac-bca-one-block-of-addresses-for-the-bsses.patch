@@ -1,0 +1,28 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: one block of addresses for the BSSes of a radio
+
+A second AP interface without a configured address got one that differs from
+the main AP's in the first octet. The BCM43684 recognises the BSSes of a radio
+by an address mask over the low bits: the beacons of such a BSS go out, but
+the chip drops what stations send to it, and nobody gets past authentication.
+
+Set the address mask of the wiphy to its three low bits, so that userspace
+takes the addresses of further interfaces from the same block of eight.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -10182,6 +10182,12 @@
+ 	}
+ 	wiphy->addresses = drvr->addresses;
+ 	wiphy->n_addresses = i;
++	/* The BSSes of a BCA radio have to share a block of eight addresses:
++	 * out of it the beacons go out, but the chip drops what the stations
++	 * send. Tell userspace that only the three low bits may differ.
++	 */
++	if (brcmf_bus_bca_ipc(drvr->bus_if))
++		wiphy->addr_mask[ETH_ALEN - 1] = 0x07;
+ 
+ 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
+ 	if (brcmf_bus_bca_ipc(drvr->bus_if) && brcmf_bca_gcmp256) {

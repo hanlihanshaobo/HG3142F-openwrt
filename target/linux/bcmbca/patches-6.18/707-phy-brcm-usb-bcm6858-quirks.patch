@@ -1,0 +1,86 @@
+From: bcm685xx port <dev@localhost>
+Subject: [PATCH] phy: brcm-usb: add BCM68580 common EBRIDGE/USB_PM reset, preserve SETUP endian, and xHCI EC errata
+
+--- a/drivers/phy/broadcom/phy-brcm-usb-init.c
++++ b/drivers/phy/broadcom/phy-brcm-usb-init.c
+@@ -13,6 +13,8 @@
+ #include <linux/io.h>
+ 
+ #include <linux/soc/brcmstb/brcmstb.h>
++#include <linux/of.h>
++
+ #include "phy-brcm-usb-init.h"
+ 
+ #define PHY_PORTS 2
+@@ -718,6 +720,25 @@
+ 	void __iomem *xhci_ec_base = params->regs[BRCM_REGS_XHCI_EC];
+ 	u32 val;
+ 
++	if (of_machine_is_compatible("brcm,bcm6858") && xhci_ec_base) {
++		/* Stock bcm_usb.ko BCM68580 xHCI indirect EC errata */
++		brcm_usb_writel(0xa20c, USB_XHCI_EC_REG(xhci_ec_base, IRAADR));
++		val = brcm_usb_readl(USB_XHCI_EC_REG(xhci_ec_base, IRADAT));
++		brcm_usb_writel(0xa20c, USB_XHCI_EC_REG(xhci_ec_base, IRAADR));
++		brcm_usb_writel(val | BIT(16), USB_XHCI_EC_REG(xhci_ec_base, IRADAT));
++
++		brcm_usb_writel(0xc410, USB_XHCI_EC_REG(xhci_ec_base, IRAADR));
++		val = brcm_usb_readl(USB_XHCI_EC_REG(xhci_ec_base, IRADAT));
++		brcm_usb_writel(0xc410, USB_XHCI_EC_REG(xhci_ec_base, IRAADR));
++		brcm_usb_writel(val | BIT(29), USB_XHCI_EC_REG(xhci_ec_base, IRADAT));
++
++		brcm_usb_writel(0xc450, USB_XHCI_EC_REG(xhci_ec_base, IRAADR));
++		val = brcm_usb_readl(USB_XHCI_EC_REG(xhci_ec_base, IRADAT));
++		brcm_usb_writel(0xc450, USB_XHCI_EC_REG(xhci_ec_base, IRAADR));
++		brcm_usb_writel(val | BIT(29), USB_XHCI_EC_REG(xhci_ec_base, IRADAT));
++		return;
++	}
++
+ 	if (params->family_id != 0x74371000 || !xhci_ec_base)
+ 		return;
+ 	brcm_usb_writel(0xa20c, USB_XHCI_EC_REG(xhci_ec_base, IRAADR));
+@@ -928,6 +949,22 @@
+ 			USB_CTRL_UNSET_FAMILY(params, SETUP,
+ 					      CC_DRD_MODE_ENABLE);
+ 	}
++
++	if (of_machine_is_compatible("brcm,bcm6858")) {
++		/*
++		 * Stock bcm_usb.ko (init_module 0x600..0x620): clear EBRIDGE[3:0]
++		 * and pulse USB_PM ONCE during common PHY init (under priv->mutex,
++		 * strictly BEFORE any xHCI/EHCI/OHCI controller starts). Doing
++		 * this in usb_init_eohci() resets xHCI while xhci-hcd is active.
++		 */
++		reg = brcm_usb_readl(USB_CTRL_REG(ctrl, EBRIDGE));
++		brcm_usb_writel(reg & ~0x0fU, USB_CTRL_REG(ctrl, EBRIDGE));
++
++		reg = brcm_usb_readl(USB_CTRL_REG(ctrl, USB_PM));
++		brcm_usb_writel(0U, USB_CTRL_REG(ctrl, USB_PM));
++		brcm_usb_writel(reg, USB_CTRL_REG(ctrl, USB_PM));
++		usleep_range(1000, 1500);
++	}
+ }
+ 
+ static void usb_init_eohci(struct brcm_usb_init_params *params)
+@@ -945,11 +987,17 @@
+ 		 */
+ 		USB_CTRL_SET(ctrl, EBRIDGE, ESTOP_SCB_REQ);
+ 
+-	/* Setup the endian bits */
+-	reg = brcm_usb_readl(USB_CTRL_REG(ctrl, SETUP));
+-	reg &= ~USB_CTRL_SETUP_ENDIAN_BITS;
+-	reg |= USB_CTRL_MASK_FAMILY(params, SETUP, ENDIAN);
+-	brcm_usb_writel(reg, USB_CTRL_REG(ctrl, SETUP));
++	/*
++	 * Setup the endian bits (stock BCM68580 bcm_usb.ko preserves silicon
++	 * default SETUP[3:0]; BRCM_FAMILY_4908 has ENDIAN selector == 0 and
++	 * would otherwise clobber them to 0).
++	 */
++	if (!of_machine_is_compatible("brcm,bcm6858")) {
++		reg = brcm_usb_readl(USB_CTRL_REG(ctrl, SETUP));
++		reg &= ~USB_CTRL_SETUP_ENDIAN_BITS;
++		reg |= USB_CTRL_MASK_FAMILY(params, SETUP, ENDIAN);
++		brcm_usb_writel(reg, USB_CTRL_REG(ctrl, SETUP));
++	}
+ 
+ 	if (params->selected_family == BRCM_FAMILY_7271A0)
+ 		/* Enable LS keep alive fix for certain keyboards */

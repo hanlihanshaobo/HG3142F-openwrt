@@ -1,0 +1,75 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: commonring: order the ring items against their indices
+
+The rings and the index array are coherent DMA memory. On a non-coherent arm64
+SoC such as the BCM4908 that memory is mapped normal non-cacheable, where the
+CPU may reorder its loads and stores. Nothing ordered them: an item read before
+the write index that announced it can be the one of the previous lap, a read
+index published before the items were read hands their slots back too early,
+and a write index may become visible before the items it hands over.
+
+Read the items after the write index (dma_rmb), finish reading them before the
+read index is published (dma_mb), and write them before the write index
+(dma_wmb). The index array is read and written in one access each.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/commonring.c
+@@ -185,6 +185,12 @@ int brcmf_commonring_write_complete(stru
+ 
+ 	commonring->f_ptr = commonring->w_ptr;
+ 
++	/* The work items must reach memory before the write index that hands
++	 * them over. Rings and indices are coherent DMA memory, which on a
++	 * non-coherent arm64 SoC such as the BCM4908 is mapped normal
++	 * non-cacheable, and stores to it may become visible out of order.
++	 */
++	dma_wmb();
+ 	if (commonring->cr_write_wptr)
+ 		commonring->cr_write_wptr(commonring->cr_ctx);
+ 	if (commonring->cr_ring_bell)
+@@ -217,6 +223,11 @@ void *brcmf_commonring_get_read_ptr(stru
+ 	if (*n_items == 0)
+ 		return NULL;
+ 
++	/* Read the items only after the write index that announced them: loads
++	 * from that memory may be reordered too, and an item read too early is
++	 * the one of the previous lap.
++	 */
++	dma_rmb();
+ 	return commonring->buf_addr +
+ 	       (commonring->r_ptr * commonring->item_len);
+ }
+@@ -229,6 +240,10 @@ int brcmf_commonring_read_complete(struc
+ 	if (commonring->r_ptr == commonring->depth)
+ 		commonring->r_ptr = 0;
+ 
++	/* Finish reading the items before the read index gives their slots
++	 * back to the dongle.
++	 */
++	dma_mb();
+ 	if (commonring->cr_write_rptr)
+ 		return commonring->cr_write_rptr(commonring->cr_ctx);
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -755,7 +755,8 @@ brcmf_pcie_read_idx(struct brcmf_pciedev
+ {
+ 	u16 *address = devinfo->idxbuf + mem_offset;
+ 
+-	return (*(address));
++	/* the dongle writes it: read it every time, in one access */
++	return READ_ONCE(*address);
+ }
+ 
+ 
+@@ -765,7 +766,7 @@ brcmf_pcie_write_idx(struct brcmf_pciede
+ {
+ 	u16 *address = devinfo->idxbuf + mem_offset;
+ 
+-	*(address) = value;
++	WRITE_ONCE(*address, value);
+ }
+ 
+ 

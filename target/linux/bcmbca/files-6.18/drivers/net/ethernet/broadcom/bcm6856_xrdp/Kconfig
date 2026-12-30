@@ -2,6 +2,7 @@
 config BCM6856_XRDP
 	tristate "Broadcom BCM685xx XRDP host-channel Ethernet support"
 	depends on OF && (ARCH_BCMBCA || COMPILE_TEST)
+	select BCM685XX_XRDP_CORE
 	select PHYLIB
 	select OF_MDIO
 	select MDIO_DEVICE

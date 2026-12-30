@@ -1,0 +1,78 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Wed, 01 Jan 2025 00:00:00 +0000
+Subject: [PATCH] brcmfmac: add BCM43684 WiFi 6 PCIe support
+
+Add support for the Broadcom BCM43684 802.11ax (WiFi 6) chip used in
+the TP-Link Archer AX6000 v1 router: two chips, one per PCIe controller,
+the 5 GHz 4x4 radio on PCIe0 and the 2.4 GHz 4x4 radio on PCIe1. On this
+board both enumerate with the raw device ID 14e4:aaa4 (added by 708).
+
+Both use chip ID 43684 and one firmware file, brcmfmac43684-pcie.bin.
+linux-firmware has none for this chip; the port takes it from vendor
+images (package bcm43684-firmware).
+
+The chip's CA7 core has its TCM RAM at 0x0, not at 0x200000 as on the
+BCM4365/BCM4366 family (CA7_43684_RAM_BASE in Broadcom's ISC-licensed
+dhd_pcie.c and sbchipc.h).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
+@@ -732,6 +732,9 @@ static u32 brcmf_chip_tcm_rambase(struct brcmf_chip_priv *ci)
+ 	case BRCM_CC_43664_CHIP_ID:
+ 	case BRCM_CC_43666_CHIP_ID:
+ 		return 0x200000;
++	case BRCM_CC_43684_CHIP_ID:
++		/* CA7 RAM base = 0x0 (stock CA7_43684_RAM_BASE); NOT 0x200000 like 4365/6 */
++		return 0x0;
+ 	case BRCM_CC_4355_CHIP_ID:
+ 	case BRCM_CC_4359_CHIP_ID:
+ 		return (ci->pub.chiprev < 9) ? 0x180000 : 0x160000;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -65,6 +65,7 @@ BRCMF_FW_DEF(4365B, "brcmfmac4365b-pcie");
+ BRCMF_FW_DEF(4365C, "brcmfmac4365c-pcie");
+ BRCMF_FW_DEF(4366B, "brcmfmac4366b-pcie");
+ BRCMF_FW_DEF(4366C, "brcmfmac4366c-pcie");
++BRCMF_FW_DEF(43684, "brcmfmac43684-pcie");
+ BRCMF_FW_DEF(4371, "brcmfmac4371-pcie");
+ BRCMF_FW_CLM_DEF(43752, "brcmfmac43752-pcie");
+ BRCMF_FW_CLM_DEF(4377B3, "brcmfmac4377b3-pcie");
+@@ -106,6 +107,7 @@ static const struct brcmf_firmware_mapping brcmf_pcie_fwnames[] = {
+ 	BRCMF_FW_ENTRY(BRCM_CC_4366_CHIP_ID, 0xFFFFFFF0, 4366C),
+ 	BRCMF_FW_ENTRY(BRCM_CC_43664_CHIP_ID, 0xFFFFFFF0, 4366C),
+ 	BRCMF_FW_ENTRY(BRCM_CC_43666_CHIP_ID, 0xFFFFFFF0, 4366C),
++	BRCMF_FW_ENTRY(BRCM_CC_43684_CHIP_ID, 0xFFFFFFFF, 43684),
+ 	BRCMF_FW_ENTRY(BRCM_CC_4371_CHIP_ID, 0xFFFFFFFF, 4371),
+ 	BRCMF_FW_ENTRY(BRCM_CC_43752_CHIP_ID, 0xFFFFFFFF, 43752),
+ 	BRCMF_FW_ENTRY(BRCM_CC_4377_CHIP_ID, 0xFFFFFFFF, 4377B3), /* revision ID 4 */
+@@ -2755,6 +2757,8 @@ static const struct pci_device_id brcmf_pcie_devid_table[] = {
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4366_DEVICE_ID, BCA),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4366_2G_DEVICE_ID, BCA),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4366_5G_DEVICE_ID, BCA),
++	BRCMF_PCIE_DEVICE(BRCM_PCIE_43684_5G_DEVICE_ID, BCA),
++	BRCMF_PCIE_DEVICE(BRCM_PCIE_43684_2G_DEVICE_ID, BCA),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4371_DEVICE_ID, WCC),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_43596_DEVICE_ID, CYW),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4377_DEVICE_ID, WCC_SEED),
+--- a/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
++++ b/drivers/net/wireless/broadcom/brcm80211/include/brcm_hw_ids.h
+@@ -51,6 +51,7 @@
+ #define BRCM_CC_4366_CHIP_ID		0x4366
+ #define BRCM_CC_43664_CHIP_ID		43664
+ #define BRCM_CC_43666_CHIP_ID		43666
++#define BRCM_CC_43684_CHIP_ID		43684
+ #define BRCM_CC_4371_CHIP_ID		0x4371
+ #define BRCM_CC_43751_CHIP_ID		43751
+ #define BRCM_CC_43752_CHIP_ID		43752
+@@ -93,6 +94,8 @@
+ #define BRCM_PCIE_4366_DEVICE_ID	0x43c3
+ #define BRCM_PCIE_4366_2G_DEVICE_ID	0x43c4
+ #define BRCM_PCIE_4366_5G_DEVICE_ID	0x43c5
++#define BRCM_PCIE_43684_5G_DEVICE_ID	0x442b
++#define BRCM_PCIE_43684_2G_DEVICE_ID	0x442a
+ #define BRCM_PCIE_4371_DEVICE_ID	0x440d
+ #define BRCM_PCIE_43596_DEVICE_ID	0x4415
+ #define BRCM_PCIE_43752_DEVICE_ID	0x449d

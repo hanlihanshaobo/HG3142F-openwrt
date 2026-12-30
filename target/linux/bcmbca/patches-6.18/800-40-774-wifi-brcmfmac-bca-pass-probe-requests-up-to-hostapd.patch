@@ -1,0 +1,286 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: pass probe requests up to hostapd, on request
+
+The BCA firmware answers probe requests itself and passes none up, so
+hostapd's "probe" ubus events never come, and usteer, which learns from them
+which clients hear which access points, cannot steer clients between access
+points. hostapd registers for probe requests in AP mode anyway.
+
+Module parameter ap_probereq turns it on, taken at the next access point
+start: 1 with firmware event 137 (PROBREQ_MSG_RX, with the RSSI), 2 with
+event 44 (PROBREQ_MSG); 0, the default, leaves both off, since in a block of
+flats that is tens of frames a second. The handler takes the 16-byte rx
+header with the frame or with its body only, or the bare frame, passes up
+only what hostapd would use (a unicast sender, our or any BSSID, our or any
+SSID), at most one frame per client per ap_probereq_ms (1000), with
+NL80211_RXMGMT_FLAG_ANSWERED.
+
+hostapd answers each of them with a probe response of its own. The firmware
+has answered already: report it sent instead of putting its elements into
+the firmware's probe responses (the guest BSS's would have switched to
+hostapd's) or failing on the main BSS, which has no P2P device vif.
+
+Sources: the event numbers from Broadcom's bcmevent.h (ISC:
+WLC_E_PROBREQ_MSG 44, WLC_E_PROBREQ_MSG_RX 137); the layouts of the
+frames as the firmware sends them, seen on the hardware.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5919,6 +5919,41 @@ module_param_named(bca_stbc, brcmf_bca_s
+ MODULE_PARM_DESC(bca_stbc,
+ 		 "BCA firmware AP: STBC as the vendor sets it, TX auto and RX one stream (default: on)");
+ 
++/*
++ * Probe requests to hostapd: the BCA firmware answers them itself and passes
++ * none up, so hostapd's "probe" events, from which usteer learns which
++ * clients hear which access points, never come. 1 = with firmware event 137
++ * (PROBREQ_MSG_RX, carries the RSSI), 2 = with event 44 (PROBREQ_MSG), 0 =
++ * off: in a block of flats that is tens of frames a second, each one through
++ * the event ring, hostapd and ubus. Taken at the next access point start.
++ */
++static int brcmf_ap_probereq;
++module_param_named(ap_probereq, brcmf_ap_probereq, int, 0644);
++MODULE_PARM_DESC(ap_probereq,
++		 "BCA firmware AP: pass probe requests up to hostapd (0 off, 1 event 137, 2 event 44; default 0)");
++
++static uint brcmf_ap_probereq_ms = 1000;
++module_param_named(ap_probereq_ms, brcmf_ap_probereq_ms, uint, 0644);
++MODULE_PARM_DESC(ap_probereq_ms,
++		 "BCA firmware AP: at most one probe request per client this often, in ms (default 1000)");
++
++static void brcmf_bca_probereq_events(struct brcmf_cfg80211_info *cfg)
++{
++	struct brcmf_fweh_info *fweh = cfg->pub->fweh;
++	u16 code = 0;
++
++	if (cfg->pub->bus_if->fwvid != BRCMF_FWVENDOR_BCA)
++		return;
++	if (brcmf_ap_probereq == 1)
++		code = BRCMF_E_PROBREQ_MSG_RX;
++	else if (brcmf_ap_probereq == 2)
++		code = BRCMF_E_PROBREQ_MSG;
++	if (code == fweh->probereq_code)
++		return;
++	fweh->probereq_code = code;
++	brcmf_fweh_activate_events(brcmf_get_ifp(cfg->pub, 0));
++}
++
+ static int brcmf_bca_he_features = -1;
+ module_param_named(he_features, brcmf_bca_he_features, int, 0644);
+ MODULE_PARM_DESC(he_features,
+@@ -6790,6 +6825,8 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 		else if (zwd)
+ 			brcmf_zwd_start(cfg, ndev, &settings->chandef, &zwd_fb);
+ 
++		brcmf_bca_probereq_events(cfg);
++
+ 		brcmf_dbg(TRACE, "AP mode configuration complete\n");
+ 	} else if (dev_role == NL80211_IFTYPE_P2P_GO) {
+ 		err = brcmf_fil_iovar_int_set(ifp, "chanspec", chanspec);
+@@ -7080,6 +7117,19 @@ brcmf_cfg80211_mgmt_tx(struct wiphy *wip
+ 
+ 	vif = container_of(wdev, struct brcmf_cfg80211_vif, wdev);
+ 
++	/* A BCA access point: the firmware has answered the probe request
++	 * already, hostapd answers those brcmf_notify_ap_probereq() passes
++	 * up as well. Report it sent; its elements must not replace those of
++	 * the firmware's probe responses, as below.
++	 */
++	if (ieee80211_is_probe_resp(mgmt->frame_control) &&
++	    wdev->iftype == NL80211_IFTYPE_AP &&
++	    drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		cfg80211_mgmt_tx_status(wdev, *cookie, buf, len, true,
++					GFP_KERNEL);
++		goto exit;
++	}
++
+ 	if (ieee80211_is_probe_resp(mgmt->frame_control)) {
+ 		/* Right now the only reason to get a probe response */
+ 		/* is for p2p listen response or for p2p GO from     */
+@@ -8642,6 +8692,110 @@ brcmf_notify_disassoc(struct brcmf_if *i
+ 	return 0;
+ }
+ 
++/* A probe request the firmware reports (ap_probereq), passed up for
++ * hostapd's "probe" event. Three layouts are taken: the 16-byte rx header
++ * (version 1, chanspec, RSSI in dBm) and the frame; the header and the frame
++ * body only, as action frames come; the bare frame. Only what hostapd would
++ * use goes up - from a unicast address, to any BSSID or ours, for any SSID or
++ * ours - and one frame per client per ap_probereq_ms. The firmware has
++ * answered it already: NL80211_RXMGMT_FLAG_ANSWERED.
++ */
++static s32 brcmf_notify_ap_probereq(struct brcmf_if *ifp,
++				    const struct brcmf_event_msg *e,
++				    void *data)
++{
++	struct brcmf_cfg80211_info *cfg = ifp->drvr->config;
++	struct brcmf_cfg80211_vif *vif = ifp->vif;
++	const struct brcmf_rx_mgmt_data *rx = data;
++	const struct ieee80211_mgmt *mgmt;
++	struct ieee80211_mgmt *built = NULL;
++	const u8 *frm = data, *ssid;
++	size_t len = e->datalen;
++	unsigned long now = jiffies;
++	int rssi = 0, freq = 0, i, slot = -1;
++	u16 chanspec = 0;
++	bool hdr;
++
++	if (!vif || vif->wdev.iftype != NL80211_IFTYPE_AP ||
++	    !(vif->mgmt_rx_reg & BIT(IEEE80211_STYPE_PROBE_REQ >> 4)))
++		return 0;
++
++	hdr = len > sizeof(*rx) && be16_to_cpu(rx->version) == 1;
++	if (hdr) {
++		rssi = (s32)be32_to_cpu(rx->rssi);
++		chanspec = be16_to_cpu(rx->chanspec);
++		frm += sizeof(*rx);
++		len -= sizeof(*rx);
++	}
++	if (len >= DOT11_MGMT_HDR_LEN &&
++	    ieee80211_is_probe_req(((const struct ieee80211_hdr *)frm)->frame_control)) {
++		/* the whole frame */
++	} else if (hdr && len >= 2 && frm[0] == WLAN_EID_SSID) {
++		/* the body only: the sender from the event, any BSSID */
++		built = kzalloc(DOT11_MGMT_HDR_LEN + len, GFP_KERNEL);
++		if (!built)
++			return 0;
++		built->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
++						   IEEE80211_STYPE_PROBE_REQ);
++		eth_broadcast_addr(built->da);
++		ether_addr_copy(built->sa, e->addr);
++		eth_broadcast_addr(built->bssid);
++		memcpy((u8 *)built + DOT11_MGMT_HDR_LEN, frm, len);
++		frm = (const u8 *)built;
++		len += DOT11_MGMT_HDR_LEN;
++	} else {
++		brcmf_dbg(EVENT, "probe request event %u: unknown layout, %u bytes\n",
++			  e->event_code, e->datalen);
++		return 0;
++	}
++
++	mgmt = (const struct ieee80211_mgmt *)frm;
++	if (!is_valid_ether_addr(mgmt->sa) ||
++	    (!is_broadcast_ether_addr(mgmt->bssid) &&
++	     !ether_addr_equal(mgmt->bssid, ifp->mac_addr)))
++		goto out;
++	ssid = cfg80211_find_ie(WLAN_EID_SSID, mgmt->u.probe_req.variable,
++				len - DOT11_MGMT_HDR_LEN);
++	if (!ssid || (ssid[1] && (ssid[1] != vif->wdev.u.ap.ssid_len ||
++				  memcmp(ssid + 2, vif->wdev.u.ap.ssid, ssid[1]))))
++		goto out;
++
++	for (i = 0; i < BRCMF_PROBEREQ_SEEN; i++)
++		if (ether_addr_equal(vif->probereq_seen[i].addr, mgmt->sa)) {
++			slot = i;
++			break;
++		}
++	if (slot >= 0 &&
++	    time_before(now, vif->probereq_seen[slot].at +
++			     msecs_to_jiffies(brcmf_ap_probereq_ms)))
++		goto out;
++	if (slot < 0) {
++		slot = vif->probereq_next;
++		vif->probereq_next = (slot + 1) % BRCMF_PROBEREQ_SEEN;
++		ether_addr_copy(vif->probereq_seen[slot].addr, mgmt->sa);
++	}
++	vif->probereq_seen[slot].at = now;
++
++	if (chanspec) {
++		struct brcmu_chan ch = { .chspec = chanspec };
++
++		cfg->d11inf.decchspec(&ch);
++		freq = ieee80211_channel_to_frequency(ch.control_ch_num,
++					ch.band == BRCMU_CHAN_BAND_2G ?
++					NL80211_BAND_2GHZ : NL80211_BAND_5GHZ);
++	}
++	if (!freq && vif->wdev.links[0].ap.chandef.chan)
++		freq = vif->wdev.links[0].ap.chandef.chan->center_freq;
++	if (rssi > 0 || rssi < -127)
++		rssi = 0;
++
++	cfg80211_rx_mgmt(&vif->wdev, freq, rssi, frm, len,
++			 NL80211_RXMGMT_FLAG_ANSWERED);
++out:
++	kfree(built);
++	return 0;
++}
++
+ static void brcmf_register_event_handlers(struct brcmf_cfg80211_info *cfg)
+ {
+ 	brcmf_fweh_register(cfg->pub, BRCMF_E_LINK,
+@@ -8695,6 +8849,13 @@ static void brcmf_register_event_handler
+ 				    brcmf_notify_sae_assoc);
+ 		brcmf_fweh_register(cfg->pub, BRCMF_E_REASSOC,
+ 				    brcmf_notify_sae_assoc);
++		/* enabled only through ap_probereq, see
++		 * brcmf_fweh_activate_events()
++		 */
++		brcmf_fweh_register(cfg->pub, BRCMF_E_PROBREQ_MSG,
++				    brcmf_notify_ap_probereq);
++		brcmf_fweh_register(cfg->pub, BRCMF_E_PROBREQ_MSG_RX,
++				    brcmf_notify_ap_probereq);
+ 	}
+ 
+ 	brcmf_fwvid_register_event_handlers(cfg->pub);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -221,6 +221,8 @@ struct vif_saved_ie {
+ 	u32 assoc_res_ie_len;
+ };
+ 
++#define BRCMF_PROBEREQ_SEEN	32
++
+ /**
+  * struct brcmf_cfg80211_vif - virtual interface specific information.
+  *
+@@ -263,6 +265,12 @@ struct brcmf_cfg80211_vif {
+ 	unsigned long wnm_resp_until;
+ 	/* RM capabilities last asked of the firmware, see brcmf_config_ap_rrm() */
+ 	u8 rrm_caps[BRCMF_RRM_CAP_LEN];
++	/* probe requests passed up lately, see brcmf_notify_ap_probereq() */
++	struct {
++		u8 addr[ETH_ALEN];
++		unsigned long at;
++	} probereq_seen[BRCMF_PROBEREQ_SEEN];
++	u8 probereq_next;
+ };
+ 
+ /* association inform */
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
+@@ -498,6 +498,15 @@ int brcmf_fweh_activate_events(struct br
+ 		if (brcmf_fweh_dfs_codes[i] < fweh->num_event_codes)
+ 			setbit(fweh->event_mask, brcmf_fweh_dfs_codes[i]);
+ 
++	/* Probe requests (BCA access point) come one event per frame: only
++	 * the one event asked for, see brcmf_notify_ap_probereq().
++	 */
++	clrbit(fweh->event_mask, BRCMF_E_PROBREQ_MSG);
++	if (BRCMF_E_PROBREQ_MSG_RX < fweh->num_event_codes)
++		clrbit(fweh->event_mask, BRCMF_E_PROBREQ_MSG_RX);
++	if (fweh->probereq_code && fweh->probereq_code < fweh->num_event_codes)
++		setbit(fweh->event_mask, fweh->probereq_code);
++
+ 	err = brcmf_fil_iovar_data_set(ifp, "event_msgs", fweh->event_mask,
+ 				       fweh->event_mask_len);
+ 	if (err)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.h
+@@ -95,6 +95,7 @@ struct brcmf_cfg80211_info;
+ 	BRCMF_ENUM_DEF(ACTION_FRAME_RX, 75) \
+ 	BRCMF_ENUM_DEF(TDLS_PEER_EVENT, 92) \
+ 	BRCMF_ENUM_DEF(BCMC_CREDIT_SUPPORT, 127) \
++	BRCMF_ENUM_DEF(PROBREQ_MSG_RX, 137) \
+ 	BRCMF_ENUM_DEF(RRM, 141) \
+ 	BRCMF_ENUM_DEF(BSSTRANS_RESP, 156) \
+ 	BRCMF_ABSTRACT_ENUM_DEF(EXT_AUTH_REQ, 0) \
+@@ -344,6 +345,7 @@ struct brcmf_fweh_info {
+ 	uint event_mask_len;
+ 	u8 *event_mask;
+ 	const struct brcmf_fweh_event_map *event_map;
++	u16 probereq_code;	/* the probe request event to enable, 0 = none */
+ 	uint num_event_codes;
+ 	brcmf_fweh_handler_t evt_handler[] __counted_by(num_event_codes);
+ };

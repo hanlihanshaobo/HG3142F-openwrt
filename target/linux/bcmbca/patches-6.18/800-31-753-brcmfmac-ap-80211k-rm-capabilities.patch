@@ -1,0 +1,182 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Tue, 29 Sep 2026 19:30:00 +0200
+Subject: [PATCH] wifi: brcmfmac: AP: give the firmware the RM Enabled
+ Capabilities hostapd asks for (802.11k)
+
+hostapd with rrm_neighbor_report / rrm_beacon_report (OpenWrt: option
+ieee80211k) puts an RM Enabled Capabilities element into the beacon tail,
+but the firmware of a FullMAC AP builds the beacon itself and
+brcmf_vif_set_mgmt_ie() passes only vendor elements to it. The AP never
+advertised 802.11k, so clients never asked it for a neighbor report.
+
+The Broadcom firmware keeps these capabilities per BSS in the "rrm" iovar,
+the 5-byte body of the element (the stock firmware keeps it in nvram
+wlX_rrm; the TP-Link Archer AX6000 uses 0x33), and
+answers Neighbor Report requests itself, from a neighbor list managed
+with the rrm_nbr_add_nbr / rrm_nbr_del_nbr iovars. Take the element body
+from the beacon tail and set it before the BSS comes up, and again when
+a beacon update changes it (hostapd's bss_mgmt_enable, used by usteer).
+A BSS that starts without the element after one with it goes back to 0.
+
+The firmware also hands each Neighbor Report Request up as a received
+action frame (event 75), so hostapd answered it a second time, with only
+the AP itself in its report; the station took the firmware's answer and
+dropped hostapd's as unexpected. While the BSS offers neighbor reports,
+keep these requests from hostapd.
+
+The neighbor list is left to user space.
+
+Tested on the Archer AX6000 (BCM43684, firmware 17.10.188.75): "rrm" reads
+back 72 00 00 00 00 on both radios, both beacons carry the element, and an
+AX200 client asking for a neighbor report gets the firmware's list (our
+BSS on the other band) within a millisecond. Without the filter hostapd's
+second answer followed 7 ms later; with it the station gets the one
+answer and hostapd's neighbor_report_tx counter stays at 0.
+
+Sources: the rrm, rrm_nbr_add_nbr and rrm_nbr_del_nbr iovars as the wl
+utility of the stock firmware names them, and the RM Enabled Capabilities
+element of IEEE 802.11.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5799,6 +5799,54 @@ static void brcmf_bca_ap_config(struct b
+ 			   brcmf_bca_he_features);
+ }
+ 
++/*
++ * 802.11k. The firmware builds the beacon of a FullMAC AP and answers
++ * Neighbor Report requests itself, from a neighbor list of its own; the
++ * measurements a BSS offers are its "rrm" iovar, the 5-byte body of the RM
++ * Enabled Capabilities element (the stock firmware keeps it in nvram
++ * wlX_rrm). The element hostapd wants is in the beacon tail, of which only
++ * vendor elements reach the firmware (brcmf_vif_set_mgmt_ie()), so hand its
++ * body over before the BSS comes up; a BSS started without the element
++ * goes back to none. A change in a running BSS (hostapd's bss_mgmt_enable)
++ * is passed on too; should the firmware refuse it while the BSS is up, the
++ * next start sets it.
++ */
++static void brcmf_config_ap_rrm(struct brcmf_if *ifp,
++				const struct cfg80211_beacon_data *beacon,
++				bool start)
++{
++	struct brcmf_cfg80211_vif *vif = ifp->vif;
++	u8 caps[BRCMF_RRM_CAP_LEN] = {};
++	const struct brcmf_tlv *ie;
++	int err;
++
++	if (!start && !beacon->tail_len)
++		return;
++	ie = brcmf_parse_tlvs(beacon->tail, beacon->tail_len,
++			      WLAN_EID_RRM_ENABLED_CAPABILITIES);
++	if (ie)
++		memcpy(caps, ie->data, min_t(u32, ie->len, sizeof(caps)));
++
++	if (start) {
++		/* nothing asked for, nothing set before */
++		if (!memchr_inv(caps, 0, sizeof(caps)) &&
++		    !memchr_inv(vif->rrm_caps, 0, sizeof(caps)))
++			return;
++	} else if (!memcmp(caps, vif->rrm_caps, sizeof(caps))) {
++		return;
++	}
++
++	err = brcmf_fil_bsscfg_data_set(ifp, "rrm", caps, sizeof(caps));
++	if (err)
++		bphy_err(ifp->drvr, "802.11k: RM capabilities %*ph refused (%d)\n",
++			 (int)sizeof(caps), caps, err);
++	else if (memcmp(caps, vif->rrm_caps, sizeof(caps)))
++		wiphy_info(ifp->drvr->wiphy,
++			   "802.11k: bsscfg %d RM capabilities %*ph\n",
++			   ifp->bsscfgidx, (int)sizeof(caps), caps);
++	memcpy(vif->rrm_caps, caps, sizeof(caps));
++}
++
+ /* The widest chandef around the primary channel of target that needs no DFS
+  * (36/160 -> 36/80). None when the primary channel itself needs DFS.
+  */
+@@ -6472,6 +6520,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 				goto exit;
+ 			brcmf_bca_ap_config(ifp);
+ 		}
++		brcmf_config_ap_rrm(ifp, &settings->beacon, true);
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+ 		if (err < 0) {
+ 			bphy_err(drvr, "BRCMF_C_UP error (%d)\n", err);
+@@ -6722,6 +6771,9 @@ brcmf_cfg80211_change_beacon(struct wiph
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
++	if (ifp->vif->wdev.iftype == NL80211_IFTYPE_AP)
++		brcmf_config_ap_rrm(ifp, &info->beacon, false);
++
+ 	return brcmf_config_ap_mgmt_ie(ifp->vif, &info->beacon);
+ }
+ 
+@@ -6975,6 +7027,25 @@ bool brcmf_ap_wnm_resp_seen(struct brcmf
+ 	return false;
+ }
+ 
++#define BRCMF_RM_NEIGHBOR_REPORT_REQ	4
++#define BRCMF_RRM_CAP_NEIGHBOR_REPORT	BIT(1)	/* in rrm_caps[0] */
++
++/* With neighbor reports on (brcmf_config_ap_rrm()) the firmware answers a
++ * station's Neighbor Report Request itself, from its own list, and still
++ * hands the request up as a received action frame (event 75). hostapd then
++ * sent a second response, with only the AP itself in it, which the station
++ * dropped as unexpected. Returns true for such a request: it stays with the
++ * firmware.
++ */
++bool brcmf_ap_nr_req_answered(struct brcmf_cfg80211_vif *vif, const u8 *body,
++			      u32 len)
++{
++	return vif && brcmf_is_apmode(vif) && len >= 2 &&
++	       body[0] == WLAN_CATEGORY_RADIO_MEASUREMENT &&
++	       body[1] == BRCMF_RM_NEIGHBOR_REPORT_REQ &&
++	       (vif->rrm_caps[0] & BRCMF_RRM_CAP_NEIGHBOR_REPORT);
++}
++
+ /* The firmware takes a BSS Transition Management Response (802.11v) from a
+  * station itself and reports it as event 156 (WLC_E_BSSTRANS_RESP): the frame
+  * body from the category byte on, the station's address in the event header.
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -54,6 +54,7 @@
+ 
+ #define WL_AUTH_SHARED_KEY		1	/* d11 shared authentication */
+ #define IE_MAX_LEN			512
++#define BRCMF_RRM_CAP_LEN		5	/* RM Enabled Capabilities body */
+ 
+ /* IE TLV processing */
+ #define TLV_LEN_OFF			1	/* length offset */
+@@ -260,6 +261,8 @@ struct brcmf_cfg80211_vif {
+ 	u8 wnm_resp_sa[ETH_ALEN];
+ 	u8 wnm_resp_token;
+ 	unsigned long wnm_resp_until;
++	/* RM capabilities last asked of the firmware, see brcmf_config_ap_rrm() */
++	u8 rrm_caps[BRCMF_RRM_CAP_LEN];
+ };
+ 
+ /* association inform */
+@@ -526,6 +529,8 @@ s32 brcmf_notify_escan_complete(struct b
+ 				struct brcmf_if *ifp, bool aborted,
+ 				bool fw_abort);
+ void brcmf_set_mpc(struct brcmf_if *ndev, int mpc);
++bool brcmf_ap_nr_req_answered(struct brcmf_cfg80211_vif *vif, const u8 *body,
++			      u32 len);
+ bool brcmf_ap_wnm_resp_seen(struct brcmf_cfg80211_vif *vif, const u8 *sa,
+ 			    const u8 *body, u32 len);
+ bool brcmf_is_apmode_operating(struct wiphy *wiphy);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/p2p.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/p2p.c
+@@ -1423,6 +1423,9 @@ int brcmf_p2p_notify_action_frame_rx(str
+ 	/* an AP also gets BSS transition responses as event 156 */
+ 	if (brcmf_ap_wnm_resp_seen(ifp->vif, e->addr, frame, mgmt_frame_len))
+ 		return 0;
++	/* and its firmware answers neighbor report requests itself */
++	if (brcmf_ap_nr_req_answered(ifp->vif, frame, mgmt_frame_len))
++		return 0;
+ 
+ 	action = P2P_PAF_SUBTYPE_INVALID;
+ 	if (brcmf_p2p_is_pub_action(frame, mgmt_frame_len)) {

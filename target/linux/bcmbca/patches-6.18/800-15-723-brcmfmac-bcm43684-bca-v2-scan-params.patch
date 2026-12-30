@@ -1,0 +1,193 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: speak Broadcom BCA v2 scan parameters to BCM43684
+
+brcmfmac enables its v2 escan format whenever the firmware answers the
+"scan_ver" iovar. That v2 is the Cypress/Infineon structure: version and
+length first, then the classic fields. Broadcom's BCA firmware, which is all
+a BCM43684 ever runs, has its own wl_scan_params_v2 with the same version
+number and a different layout: the v1 fields, then version/length,
+scan_type_2, ssid_type and n_short_ssid, with the channel list at byte 80
+(impl87 wlioctl.h). Broadcom's own cfg80211 (impl87 wl_cfg80211.c) builds
+that layout when scan_ver reports major version 2, and v1 otherwise.
+
+Measured 2026-09-25 with the impl87 blob 17.10.188.6401, which answers
+scan_ver (the 2020 mfgtest blob shipped then does not):
+
+  ieee80211 phy0: brcmf_run_escan: error (-52)
+  hostapd: hostapd.add_iface failed for phy phy0 ifname=phy0-ap0
+
+The 5 GHz AP never starts, because hostapd scans before bringing it up, and a
+manual "iw scan" on the 2.4 GHz radio fails the same way. Forcing v1 was
+tried first and is rejected too, so this firmware takes the BCA layout only.
+
+Build it for BCM43684 when SCAN_V2 is advertised: convert the prepared
+Cypress v2 parameters field by field, fill version 2 and length 84 the way
+Broadcom's driver does (sizeof(wl_scan_params_v2_t)), leave the three
+extension words zero, and move the channel/SSID tail - both layouts start it
+on a 4-byte boundary, so it copies verbatim. The WLC_SCAN abort path gets the
+same treatment; Broadcom aborts with this struct as well. Blobs without
+scan_ver keep v1, other chips keep the Cypress v2.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -1092,6 +1092,66 @@ static void brcmf_scan_params_v2_to_v1(s
+ 	       &params_v2_le->channel_list[0], params_size);
+ }
+ 
++/* A BCM43684 runs Broadcom BCA firmware: when it advertises v2 scan
++ * parameters it means struct brcmf_scan_params_bca_v2_le, not the Cypress
++ * v2 that brcmf_escan_prep() builds. The 2020 mfgtest blob has no "scan_ver"
++ * iovar and stays on v1.
++ */
++static bool brcmf_scan_v2_is_bca(struct brcmf_if *ifp)
++{
++	return brcmf_feat_is_enabled(ifp, BRCMF_FEAT_SCAN_V2) &&
++	       ifp->drvr->bus_if->chip == BRCM_CC_43684_CHIP_ID;
++}
++
++static void
++brcmf_scan_params_v2_to_bca(struct brcmf_scan_params_v2_le *params_v2_le,
++			    struct brcmf_scan_params_bca_v2_le *params_bca)
++{
++	size_t params_size;
++	u32 ch;
++	int n_channels, n_ssids;
++
++	BUILD_BUG_ON(offsetof(struct brcmf_scan_params_bca_v2_le,
++			      channel_list) !=
++		     BRCMF_SCAN_PARAMS_BCA_V2_FIXED_SIZE);
++	BUILD_BUG_ON(sizeof(struct brcmf_scan_params_bca_v2_le) !=
++		     BRCMF_SCAN_PARAMS_BCA_V2_LEN);
++
++	memcpy(&params_bca->ssid_le, &params_v2_le->ssid_le,
++	       sizeof(params_bca->ssid_le));
++	memcpy(&params_bca->bssid, &params_v2_le->bssid,
++	       sizeof(params_bca->bssid));
++
++	params_bca->bss_type = params_v2_le->bss_type;
++	params_bca->scan_type = le32_to_cpu(params_v2_le->scan_type);
++	params_bca->nprobes = params_v2_le->nprobes;
++	params_bca->active_time = params_v2_le->active_time;
++	params_bca->passive_time = params_v2_le->passive_time;
++	params_bca->home_time = params_v2_le->home_time;
++	params_bca->channel_num = params_v2_le->channel_num;
++	params_bca->version = cpu_to_le16(BRCMF_SCAN_PARAMS_VERSION_V2);
++	params_bca->length = cpu_to_le16(BRCMF_SCAN_PARAMS_BCA_V2_LEN);
++	params_bca->scan_type_2 = 0;
++	params_bca->ssid_type = 0;
++	params_bca->n_short_ssid = 0;
++
++	ch = le32_to_cpu(params_v2_le->channel_num);
++	n_channels = ch & BRCMF_SCAN_PARAMS_COUNT_MASK;
++	n_ssids = ch >> BRCMF_SCAN_PARAMS_NSSID_SHIFT;
++
++	/* Both layouts start the variable part on a 4-byte boundary (72 and
++	 * 80), so channels and SSIDs keep their relative offsets.
++	 */
++	params_size = sizeof(u16) * n_channels;
++	if (n_ssids > 0) {
++		params_size = roundup(params_size, sizeof(u32));
++		params_size += sizeof(struct brcmf_ssid_le) * n_ssids;
++	}
++
++	memcpy(&params_bca->channel_list[0],
++	       &params_v2_le->channel_list[0], params_size);
++}
++
+ static void brcmf_escan_prep(struct brcmf_cfg80211_info *cfg,
+ 			     struct brcmf_scan_params_v2_le *params_le,
+ 			     struct cfg80211_scan_request *request)
+@@ -1207,7 +1267,15 @@ s32 brcmf_notify_escan_complete(struct b
+ 		brcmf_escan_prep(cfg, &params_v2_le, NULL);
+ 
+ 		/* E-Scan (or anyother type) can be aborted by SCAN */
+-		if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_SCAN_V2)) {
++		if (brcmf_scan_v2_is_bca(ifp)) {
++			struct brcmf_scan_params_bca_v2_le params_bca;
++
++			memset(&params_bca, 0, sizeof(params_bca));
++			brcmf_scan_params_v2_to_bca(&params_v2_le, &params_bca);
++			err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCAN,
++						     &params_bca,
++						     sizeof(params_bca));
++		} else if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_SCAN_V2)) {
+ 			err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCAN,
+ 						     &params_v2_le,
+ 						     sizeof(params_v2_le));
+@@ -1468,7 +1536,23 @@ brcmf_run_escan(struct brcmf_cfg80211_in
+ 
+ 	params->version = cpu_to_le32(BRCMF_ESCAN_REQ_VERSION_V2);
+ 
+-	if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_SCAN_V2)) {
++	if (brcmf_scan_v2_is_bca(ifp)) {
++		struct brcmf_escan_params_bca_le *params_bca;
++
++		params_size -= BRCMF_SCAN_PARAMS_V2_FIXED_SIZE;
++		params_size += BRCMF_SCAN_PARAMS_BCA_V2_FIXED_SIZE;
++		params_bca = kzalloc(params_size, GFP_KERNEL);
++		if (!params_bca) {
++			err = -ENOMEM;
++			goto exit_params;
++		}
++		params_bca->version = cpu_to_le32(BRCMF_ESCAN_REQ_VERSION_V2);
++		brcmf_scan_params_v2_to_bca(&params->params_v2_le,
++					    &params_bca->params);
++		kfree(params);
++		/* version/action/sync_id sit at the same offsets in both */
++		params = (struct brcmf_escan_params_le *)params_bca;
++	} else if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_SCAN_V2)) {
+ 		struct brcmf_escan_params_le *params_v1;
+ 
+ 		params_size -= BRCMF_SCAN_PARAMS_V2_FIXED_SIZE;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil_types.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil_types.h
+@@ -450,6 +450,47 @@ struct brcmf_scan_params_v2_le {
+ 	};
+ };
+ 
++/* Broadcom BCA ("router") firmware has its own v2 scan parameters, and a
++ * BCM43684 that answers "scan_ver" with major version 2 accepts nothing else:
++ * v1 and the Cypress/Infineon v2 above both fail with a firmware error. Same
++ * version number as brcmf_scan_params_v2_le, different layout - the v1 fields
++ * come first, version/length and three extension words follow channel_num,
++ * and the channel list starts at byte 80 (impl87 wlioctl.h,
++ * wl_scan_params_v2). Broadcom's driver sets version 2 and length
++ * sizeof(wl_scan_params_v2_t) = 84 (wl_cfg80211.c,
++ * wl_init_scan_listen_params).
++ */
++#define BRCMF_SCAN_PARAMS_BCA_V2_FIXED_SIZE	80
++#define BRCMF_SCAN_PARAMS_BCA_V2_LEN		84
++
++struct brcmf_scan_params_bca_v2_le {
++	struct brcmf_ssid_le ssid_le;	/* default: {0, ""} */
++	u8 bssid[ETH_ALEN];	/* default: bcast */
++	s8 bss_type;		/* default: any */
++	u8 scan_type;		/* flags, 0 use default */
++	__le32 nprobes;
++	__le32 active_time;
++	__le32 passive_time;
++	__le32 home_time;
++	__le32 channel_num;	/* as in brcmf_scan_params_le */
++	__le16 version;
++	__le16 length;
++	__le32 scan_type_2;	/* 0x01 RNR scan, 0x02 PSC scan (6 GHz) */
++	__le32 ssid_type;
++	__le32 n_short_ssid;
++	union {
++		__le16 padding;	/* room for the one abort entry */
++		DECLARE_FLEX_ARRAY(__le16, channel_list);	/* chanspecs */
++	};
++};
++
++struct brcmf_escan_params_bca_le {
++	__le32 version;		/* BRCMF_ESCAN_REQ_VERSION_V2 */
++	__le16 action;
++	__le16 sync_id;
++	struct brcmf_scan_params_bca_v2_le params;
++};
++
+ struct brcmf_scan_results {
+ 	u32 buflen;
+ 	u32 version;

@@ -1,0 +1,82 @@
+From: Antigravity <antigravity@local>
+Date: Wed, 30 Dec 2026 18:58:00 +0800
+Subject: [PATCH] Bluetooth: btbcm: add BCM20703A2 (0x220b), board fallback, and USB re-enumeration handling
+
+The Sony NSD-G3000T carries an internal Broadcom BCM20703A2 USB
+Bluetooth controller (LMP subversion 0x220b = 001.002.011).
+
+Add 0x220b ("BCM20703A2") to bcm_usb_subver_table[], add a board-specific
+fallback filename ("brcm/<hw_name>.<board_name>.hcd") after the VID/PID
+names, and handle BCM20703A2 USB Launch RAM (0xfc4e) soft-reboot:
+  - Abort setup on the disappearing ROM device (-ENODEV) immediately after
+    patchram succeeds instead of stalling 10 s on HCI_OP_RESET.
+  - Skip patchram re-download once the device re-enumerates with a non-zero
+    RAM build number (e.g. build 0143).
+
+Signed-off-by: Antigravity <antigravity@local>
+---
+--- a/drivers/bluetooth/btbcm.c
++++ b/drivers/bluetooth/btbcm.c
+@@ -33,7 +33,7 @@
+ #define BDADDR_BCM43341B (&(bdaddr_t) {{0xac, 0x1f, 0x00, 0x1b, 0x34, 0x43}})
+ 
+ #define BCM_FW_NAME_LEN			64
+-#define BCM_FW_NAME_COUNT_MAX		4
++#define BCM_FW_NAME_COUNT_MAX		5
+ /* For kmalloc-ing the fw-name array instead of putting it on the stack */
+ typedef char bcm_fw_name[BCM_FW_NAME_LEN];
+ 
+@@ -524,6 +524,7 @@
+ 	{ 0x2112, "BCM4314A0"	},	/* 001.001.018 */
+ 	{ 0x2118, "BCM20702A0"	},	/* 001.001.024 */
+ 	{ 0x2126, "BCM4335A0"	},	/* 001.001.038 */
++	{ 0x220b, "BCM20703A2"	},	/* 001.002.011 */
+ 	{ 0x220e, "BCM20702A1"	},	/* 001.002.014 */
+ 	{ 0x230f, "BCM4356A2"	},	/* 001.003.015 */
+ 	{ 0x4106, "BCM4335B0"	},	/* 002.001.006 */
+@@ -629,6 +630,14 @@
+ 	if (*fw_load_done)
+ 		return 0;
+ 
++	/*
++	 * BCM20703A2 USB disconnects and re-enumerates after Launch RAM with
++	 * a non-zero build number; skip re-downloading patchram when already
++	 * running patched RAM firmware.
++	 */
++	if (hdev->bus == HCI_USB && subver == 0x220b && (rev & 0x0fff))
++		return 0;
++
+ 	if (hdev->bus == HCI_USB) {
+ 		/* Read USB Product Info */
+ 		skb = btbcm_read_usb_product(hdev);
+@@ -655,6 +664,11 @@
+ 		snprintf(fw_name[fw_name_count], BCM_FW_NAME_LEN,
+ 			 "brcm/%s%s.hcd", hw_name, postfix);
+ 		fw_name_count++;
++		if (board_name) {
++			snprintf(fw_name[fw_name_count], BCM_FW_NAME_LEN,
++				 "brcm/%s.%s.hcd", hw_name, board_name);
++			fw_name_count++;
++		}
+ 	}
+ 
+ 	if (board_name) {
+@@ -689,6 +703,18 @@
+ 	}
+ 
+ 	kfree(fw_name);
++
++	/*
++	 * BCM20703A2 USB Launch RAM (0xfc4e) soft-reboots and disconnects from
++	 * USB to re-enumerate with the patched RAM build. Abort setup on the
++	 * disappearing ROM device immediately instead of stalling 10 s on
++	 * HCI_OP_RESET in btbcm_finalize().
++	 */
++	if (hdev->bus == HCI_USB && subver == 0x220b && *fw_load_done && !err) {
++		bt_dev_info(hdev, "BCM20703A2: patchram launched, waiting for USB re-enumeration");
++		return -ENODEV;
++	}
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(btbcm_initialize);

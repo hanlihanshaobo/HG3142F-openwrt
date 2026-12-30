@@ -1,0 +1,178 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: pick the classic or HWA datapath per firmware
+
+The host-driven HWA datapath for the BCM43684 (DB1_2 RxPost doorbell,
+TxCpl/RxCpl read indices via DB1_2, WLC_E_HWA_EVENT handling, "hwa_rx_en")
+has been in pcie.c since July, compiled out by BRCMF_WIFI_RX_CLASSIC=1
+because the blob we shipped then advertised no HWA.
+
+Blobs that do advertise HWA (all four bits in pcie_ipc dcap1: TP-Link's
+release_airiq, impl51, impl69) take RxPost only through the HWA. Driven
+classically, their RX data path is dead - measured again 2026-09-25 with
+impl69: auth and association succeed, then the 4-way handshake times out
+(EAPOL M2 never reaches the host) and RxPost is never consumed.
+
+Decide per firmware boot instead: when dcap1 offers all four HWA bits, ack
+them in hcap1 and drive the rings through the HWA (devinfo->hwa_rx);
+otherwise stay classic. The mfgtest and impl87 blobs advertise no HWA, so
+their path does not change. The WLC_E_HWA_EVENT handler now also ignores
+events unless the HWA path is in use.
+
+The one earlier host-driven HWA attempt (July) failed on RX completions with
+a Runner build of the firmware (a "CEDQ" completion queue compiled in); the
+blobs above contain the HWA2b RxCplE engine but no CEDQ, so this is the
+first test of the path against firmware meant to complete RX to the host.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -174,12 +174,15 @@ static const struct brcmf_firmware_mappi
+  * MAILBOX_2 (0x160) only wakes the ARM (TXPOST/control). RxPost MUST use this one. */
+ #define BRCMF_PCIE_PCIE2REG_H2D_DB1_2		0x164
+ 
+-/* Test #2 (task #53): drive RxPost as a CLASSIC iDMA ring
+- * (MAILBOX_2 doorbell + WR written to the DMA index array, exactly like the
+- * control-submit ring which the fw DOES drain) with RX HWA dropped from hcap1
+- * (0x0a860281). Tests whether the 43684 fdap fw has ANY host-driven RxPost path
+- * or is hard Runner-gated. Set to 0 to restore the HWA(DB1_2) RxPost path. */
+-#define BRCMF_WIFI_RX_CLASSIC			1
++/* Classic vs HWA datapath (task #88) used to be the compile-time switch
++ * BRCMF_WIFI_RX_CLASSIC, set to classic since 2026-07-27. It is now chosen
++ * per firmware from dcap1, see devinfo->hwa_rx: the mfgtest and impl87 blobs
++ * advertise no HWA and stay classic; release_airiq, impl51 and impl69
++ * advertise all four HWA bits and take RxPost ONLY through the HWA, so in
++ * classic mode their RX is dead (measured: "rxpost r=0", 4-way handshake
++ * timeout). The July attempt at host-driven HWA failed with a Runner build
++ * (17.10.25.1503, "CEDQ" completion queue compiled in); those three blobs
++ * carry the HWA2b RxCplE engine but no CEDQ. */
+ /* HWA-RX advertised by the dongle in pcie_ipc_t.dcap1 (bits 24-27 = HWA
+  * RXPOST/TXCPL/RXCPL IDMA nibble, PCIE_IPC_DCAP1_HWA_*_IDMA). The stock DHD only
+  * ever sends "hwa_rx_en"=1 / configures the HWA soft-doorbell REACTIVELY, under
+@@ -474,6 +477,11 @@ struct brcmf_pciedev_info {
+ 	 * lets the HWA start consuming RxPost) has been accepted by the fw. Per-devinfo
+ 	 * because both 43684 radios have their own devinfo/poll_work. */
+ 	bool hwa_rx_enabled;
++	/* task #88: this firmware drives RxPost/TxCpl/RxCpl through the HWA
++	 * (dcap1 advertises all four HWA bits and hcap1 acks them). Set per
++	 * firmware boot in init_share_ram_info; replaces the old compile-time
++	 * BRCMF_WIFI_RX_CLASSIC switch. */
++	bool hwa_rx;
+ 	/* task #53 (2026-07-26): deferred sender of "hwa_rx_en"=1. Broadcom's DHD
+ 	 * sends it from a work item when the firmware raises WLC_E_HWA_EVENT, to
+ 	 * "Enable hwa Rx blocks to resume receiving packets" (dhd_hwa_event_handler()
+@@ -1310,7 +1318,7 @@ static void brcmf_pcie_poll_work(struct
+ 	 * on WLC_E_LINK; re-ringing with the same value is idempotent and stateless.)
+ 	 * Only kicks while RD == 0, i.e. until the HWA takes the first buffer, so it
+ 	 * costs nothing once RX runs. ~every 100 polls * 2ms = 200ms. */
+-	if (devinfo->bca_ipc && !BRCMF_WIFI_RX_CLASSIC) {
++	if (devinfo->hwa_rx) {
+ 		struct brcmf_pcie_ringbuf *rxp =
+ 			devinfo->shared.commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
+ 		static u32 rxp_kick;
+@@ -1454,13 +1462,13 @@ static int brcmf_pcie_ring_mb_write_rptr
+ 	 * (GPL dhd_msgbuf.c: TxCpl -> (rd<<16)|(6<<4), RxCpl -> (rd<<16)|
+ 	 * ((id-TXCPL)<<8)|(7<<4)). Without this the fw never learns we consumed
+ 	 * completions, so both rings stall after one wrap. */
+-	if (devinfo->bca_ipc && !BRCMF_WIFI_RX_CLASSIC &&
++	if (devinfo->hwa_rx &&
+ 	    ring->id == BRCMF_D2H_MSGRING_TX_COMPLETE) {
+ 		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
+ 				       ((u32)commonring->r_ptr << 16) | (6 << 4));
+ 		return 0;
+ 	}
+-	if (devinfo->bca_ipc && !BRCMF_WIFI_RX_CLASSIC &&
++	if (devinfo->hwa_rx &&
+ 	    ring->id == BRCMF_D2H_MSGRING_RX_COMPLETE) {
+ 		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
+ 				       ((u32)commonring->r_ptr << 16) |
+@@ -1504,7 +1512,7 @@ static int brcmf_pcie_ring_mb_write_wptr
+ 	 * need update to host memory nor TCM."). The WR reaches the HWA solely via the
+ 	 * DB1_2 doorbell value (brcmf_pcie_ring_mb_ring_bell). Our earlier "write BOTH
+ 	 * idxbuf + DB1_2" left a stale/misleading WR in the array; drop it. */
+-	if (devinfo->bca_ipc && !BRCMF_WIFI_RX_CLASSIC &&
++	if (devinfo->hwa_rx &&
+ 	    ring->id == BRCMF_H2D_MSGRING_RXPOST_SUBMIT)
+ 		return 0;
+ 
+@@ -1555,7 +1563,7 @@ static int brcmf_pcie_ring_mb_ring_bell(
+ 	 * db_index (GPL dhd_prot_ring_write_complete). Mainline brcmfmac only ever
+ 	 * rang MAILBOX_0=1, so after pciedev_link the 43684 never saw our ioctl /
+ 	 * ring-config submissions -> control path dead (task #56). */
+-	if (!BRCMF_WIFI_RX_CLASSIC &&
++	if (devinfo->hwa_rx &&
+ 	    ring->id == BRCMF_H2D_MSGRING_RXPOST_SUBMIT) {
+ 		/* HWA RxPost: ring ONLY DB1_2 (0x164). The WR is carried IN the doorbell
+ 		 * value itself (INDEX_VAL[31:16]); the HWA block reads its WR straight from
+@@ -2418,7 +2426,7 @@ static int brcmf_pcie_preinit(struct dev
+ 		 * already-posted buffers. Value = (wr << INDEX_VAL_SHIFT=16) |
+ 		 * (DMA_TYPE_HWA_RXPOST=5 << DMA_TYPE_SHIFT=4), per GPL dhd_msgbuf.c:7623-7628.
+ 		 * This mirrors stock ordering: post buffers first, ring the dongle once ready. */
+-		if (!BRCMF_WIFI_RX_CLASSIC) {
++		if (buspub->devinfo->hwa_rx) {
+ 			struct brcmf_pcie_ringbuf *rxp =
+ 				buspub->devinfo->shared.commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
+ 
+@@ -2449,7 +2457,7 @@ static int brcmf_pcie_preinit(struct dev
+ 		 * sent this alone (no event handling) and it did nothing; the missing
+ 		 * halves - subscription (c32) + handler (c31) - are now in place. */
+ 		if (buspub->devinfo->idma_active &&
+-		    (buspub->devinfo->bca_dcap1 & BRCMF_PCIE_DCAP1_HWA_RX))
++		    buspub->devinfo->hwa_rx)
+ 			brcmf_msgbuf_config_soft_doorbell(bus_if->drvr);
+ 
+ 		/* Turn the HWA RX blocks on, as Broadcom's DHD does on WLC_E_HWA_EVENT
+@@ -2459,7 +2467,7 @@ static int brcmf_pcie_preinit(struct dev
+ 		 * lands after "wl up" (which may otherwise turn the blocks off again).
+ 		 * Deferred - the iovar sleeps. */
+ 		buspub->devinfo->hwa_rxen_tries = 0;
+-		if (buspub->devinfo->bca_dcap1 & BRCMF_PCIE_DCAP1_HWA_RX)
++		if (buspub->devinfo->hwa_rx)
+ 			schedule_delayed_work(&buspub->devinfo->hwa_rxen_work,
+ 					      msecs_to_jiffies(1500));
+ 		else
+@@ -2627,7 +2635,7 @@ static void brcmf_pcie_hwa_rxen_work(str
+ 	 * it breaks association on the non-Runner host-D2H fw (see
+ 	 * BRCMF_PCIE_DCAP1_HWA_RX). Belt-and-braces; the scheduler is already
+ 	 * gated in preinit. */
+-	if (!(devinfo->bca_dcap1 & BRCMF_PCIE_DCAP1_HWA_RX))
++	if (!devinfo->hwa_rx)
+ 		return;
+ 
+ 	ifp = brcmf_get_ifp(bus_if->drvr, 0);
+@@ -2664,7 +2672,8 @@ static void brcmf_pcie_hwa_rxpost_event(
+ 	struct brcmf_pcie_ringbuf *rxp;
+ 	u16 wr;
+ 
+-	if (!devinfo->idma_active)
++	/* WLC_E_HWA_EVENT only means something when we drive the HWA */
++	if (!devinfo->hwa_rx || !devinfo->idma_active)
+ 		return;
+ 	rxp = devinfo->shared.commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
+ 	if (!rxp)
+@@ -2867,9 +2876,13 @@ brcmf_pcie_init_share_ram_info(struct br
+ 		 * Keep rev 0x81 | HW_COHERENCY | ACWI | FLOWRING_TID | IDMA. */
+ #define BRCMF_PCIE_HCAP1_BASE		0x00860281u	/* no HWA nibble */
+ #define BRCMF_PCIE_HCAP1_HWA		0x0f000000u	/* RXPOST|TXCPL|RXCPL|TXPOST */
+-		devinfo->bca_hcap1 = BRCMF_WIFI_RX_CLASSIC ?
+-				     BRCMF_PCIE_HCAP1_BASE :
+-				     (BRCMF_PCIE_HCAP1_BASE | BRCMF_PCIE_HCAP1_HWA);
++		/* task #88: ack HWA only for a firmware that offers all four HWA
++		 * bits, and then drive RxPost/TxCpl/RxCpl through it (hwa_rx). */
++		devinfo->hwa_rx = (devinfo->bca_dcap1 & BRCMF_PCIE_DCAP1_HWA_RX) ==
++				  BRCMF_PCIE_DCAP1_HWA_RX;
++		devinfo->bca_hcap1 = devinfo->hwa_rx ?
++				     (BRCMF_PCIE_HCAP1_BASE | BRCMF_PCIE_HCAP1_HWA) :
++				     BRCMF_PCIE_HCAP1_BASE;
+ 		if (devinfo->hme_bytes)
+ 			devinfo->bca_hcap1 |= BRCMF_PCIE_HCAP1_HOST_MEM_EXTN;
+ 		brcmf_pcie_write_tcm32(devinfo, sharedram_addr + 0x58,
+@@ -2900,7 +2913,7 @@ brcmf_pcie_init_share_ram_info(struct br
+ 			  shared->version, shared->flags, devinfo->bca_dcap1,
+ 			  rings_daddr, devinfo->bca_wifmt, !!(shared->flags & BIT(21)),
+ 			  devinfo->bca_hcap1,
+-			  BRCMF_WIFI_RX_CLASSIC ? "CLASSIC(no-HWA)" : "COHERENT-HWA");
++			  devinfo->hwa_rx ? "HWA" : "CLASSIC(no-HWA)");
+ 		/* DMA ring indices (BCA mandates DMA_INDEX + 2-byte indices). */
+ 		if (shared->flags & BRCMF_PCIE_SHARED_DMA_INDEX) {
+ 			if (shared->flags & BRCMF_PCIE_SHARED_DMA_2B_IDX)

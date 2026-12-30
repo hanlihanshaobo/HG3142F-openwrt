@@ -1,0 +1,141 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: flowring: check and claim a ring to delete in one step
+
+797 looked for an open ring under the table lock, and
+brcmf_msgbuf_delete_flowring() marked it RING_CLOSING later, under the
+lock again. Since 784 the stop of an AP (brcmf_cfg80211_stop_ap(), once
+the BSS is down) and its link-down event both delete all of its rings,
+and in the tests the two ran at the same time: both could find a ring
+open before either marked it, and both send a delete for it. The answer
+to the second, an error or a second success, then takes away whatever
+ring has the flowid by then; for a radio without BCA, as in mainline, a
+second success also frees the DMA buffer of the ring again. Arend van
+Spriel pointed this out on the list, on the v2 of 784 (11 Dec 2026).
+
+brcmf_flowring_claim_entry() (797's brcmf_flowring_open_entry()) now
+claims the open ring it finds in the same step, with a new flag, and the
+ring restart worker of 783 and 806 does the same, so only the caller that
+claimed a ring deletes it; brcmf_flowring_detach() still deletes every
+ring at teardown without a claim, with the bus down. A ring is still
+marked RING_CLOSING only in brcmf_msgbuf_delete_flowring(), under the
+commonring lock that txflow holds while it reads the status. The first
+version of this patch changed it in
+the claim, under the table lock only, so txflow could see a ring close
+between counting its frames and taking one and log "No SKB, but qlen 0"
+(found in review; not seen in 6 stops). The same change for mainline,
+which has no 797, is patch 1/2 of v3 of 784.
+
+Tested on #1 on 11 Dec 2026: a hidden 2.4 GHz AP stopped and started with
+hostapd_cli while the router sent 2000 broadcasts a second, with a test
+patch that can put the check and the claim apart again and sleep 200 ms
+between finding a ring and deleting it. Apart, the link-down event and the
+stop both called the delete for the broadcast ring at 4 of 4 stops; in
+one step, at 0 of 8 stops with the sleep and 0 of 4 without it: the stop
+began 30-47 ms after the event had claimed the ring, while the delete of
+the event went on, and found nothing to delete (without the sleep the
+ring was RING_CLOSING by then, which the old check also skips). No
+"No SKB" in the log. After every stop no ring of the AP was left, and the
+new broadcast ring was read after every start.
+The port-618 image (without Runner, no test patch): 3 stops; after each
+no ring of the AP was left, the new broadcast ring was read after each
+start, and no "No SKB" in the log.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
+@@ -700,27 +700,35 @@ void brcmf_flowring_detach(struct brcmf_
+ }
+ 
+ 
+-/* Whether hash entry i is a ring of ifidx (and of peer, unless that is NULL)
+- * that is open, and its flowid. One look under the table lock: the callers go
+- * on to brcmf_msgbuf_delete_flowring(), which sleeps.
++/* If hash entry i is an open ring of ifidx, and of peer unless that is NULL,
++ * that no caller deletes yet, claim it and return true with its flowid. The
++ * look and the claim are one step under the table lock, so only one caller
++ * claims a ring and goes on to brcmf_msgbuf_delete_flowring(), which sleeps.
++ * As two steps, the stop of an AP and its link-down event could both find the
++ * ring open and both send a delete for it. The status is left to
++ * brcmf_msgbuf_delete_flowring(), which changes it under the lock of the
++ * commonring that txflow holds.
+  */
+-static bool brcmf_flowring_open_entry(struct brcmf_flowring *flow, u32 i,
+-				      int ifidx, const u8 *peer, u16 *flowid)
++static bool brcmf_flowring_claim_entry(struct brcmf_flowring *flow, u32 i,
++				       int ifidx, const u8 *peer, u16 *flowid)
+ {
+ 	struct brcmf_flowring_ring *ring;
+ 	unsigned long flags;
+-	bool open = false;
++	bool claimed = false;
+ 
+ 	spin_lock_irqsave(&flow->table_lock, flags);
+ 	if (flow->hash[i].ifidx == ifidx &&
+ 	    (!peer || memcmp(flow->hash[i].mac, peer, ETH_ALEN) == 0)) {
+ 		*flowid = flow->hash[i].flowid;
+ 		ring = flow->rings[*flowid];
+-		open = ring && ring->status == RING_OPEN;
++		if (ring && ring->status == RING_OPEN && !ring->deleting) {
++			ring->deleting = true;
++			claimed = true;
++		}
+ 	}
+ 	spin_unlock_irqrestore(&flow->table_lock, flags);
+ 
+-	return open;
++	return claimed;
+ }
+ 
+ 
+@@ -735,8 +743,8 @@ void brcmf_flowring_configure_addr_mode(
+ 	if (flow->addr_mode[ifidx] != addr_mode) {
+ 		brcmf_flowring_forget_peer(flow, ifidx, NULL);
+ 		for (i = 0; i < ARRAY_SIZE(flow->hash); i++) {
+-			if (brcmf_flowring_open_entry(flow, i, ifidx, NULL,
+-						      &flowid))
++			if (brcmf_flowring_claim_entry(flow, i, ifidx, NULL,
++						       &flowid))
+ 				brcmf_msgbuf_delete_flowring(drvr, flowid);
+ 		}
+ 		flow->addr_mode[ifidx] = addr_mode;
+@@ -772,8 +780,8 @@ void brcmf_flowring_delete_peer(struct b
+ 	}
+ 
+ 	for (i = 0; i < BRCMF_FLOWRING_HASHSIZE; i++) {
+-		if (brcmf_flowring_open_entry(flow, i, ifidx, sta ? NULL : peer,
+-					      &flowid))
++		if (brcmf_flowring_claim_entry(flow, i, ifidx,
++					       sta ? NULL : peer, &flowid))
+ 			brcmf_msgbuf_delete_flowring(drvr, flowid);
+ 	}
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -1698,9 +1698,15 @@ static void brcmf_msgbuf_bcmc_restart_wo
+ 	u16 i;
+ 
+ 	for (i = 0; i < flow->nrofrings; i++) {
++		/* claimed in the same step, as in
++		 * brcmf_flowring_claim_entry(): one delete per ring
++		 */
+ 		spin_lock_irqsave(&flow->table_lock, flags);
+ 		ring = flow->rings[i];
+-		restart = ring && ring->restart && ring->status == RING_OPEN;
++		restart = ring && ring->restart && ring->status == RING_OPEN &&
++			  !ring->deleting;
++		if (restart)
++			ring->deleting = true;
+ 		spin_unlock_irqrestore(&flow->table_lock, flags);
+ 		if (restart)
+ 			brcmf_msgbuf_delete_flowring(msgbuf->drvr, i);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
+@@ -31,6 +31,7 @@ struct brcmf_flowring_ring {
+ 	unsigned long last_dequeue;
+ 	unsigned long tx_progress;
+ 	bool restart;
++	bool deleting;	/* claimed for deletion, under table_lock (810) */
+ 	enum ring_status status;
+ 	struct sk_buff_head skblist;
+ 	/* Host-side TX accounting, per ring and therefore per station.

@@ -1,0 +1,469 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: no flowring for a station that has left
+
+A station that the access point has just disassociated can get a new TX
+flowring, and that ring then breaks its next association: the firmware
+accepts the ring but sends nothing from it, not even once the station has
+associated again. The EAPOL frames go into the ring as well, so the key
+handshake fails, and the ring is only deleted when that association ends after
+four seconds.
+
+There are two ways to such a ring:
+ - Since patch 798 a data frame puts a station back into the table of the
+   access point. One that comes in after the station has left does so, too, and
+   the next frame to the station asks for a ring.
+ - The station leaves, or the interface stops, before the firmware has answered
+   the request for a ring. Only open rings were deleted, so this one stayed.
+
+Remember that a station has left, and do not let its data put it back for 3
+seconds. After that it does, as before, should the events ever come in the
+wrong order. Mark a ring that is not open yet, and delete it when the answer of
+the firmware opens it. When a station associates, delete a ring that was made
+while it was not associated and that has not completed a frame. Any other ring
+stays: the firmware sometimes reports an association twice, and the ring of the
+first one keeps working.
+
+Tested on an Archer AX6000 v1 at 2.4 GHz, with the access point disassociating
+the client:
+ - While the client kept sending, it got a new ring after it had left in 5 of 26
+   cases, with up to 17 frames that never completed.
+ - With drop_unassoc=0, so that any frame to it asks for a ring, it was
+   without data for 40 seconds: five associations in a row failed in the key
+   handshake.
+ - With this patch there was no new ring in 32 cases. With drop_unassoc=0 the
+   client had its key 10 to 20 ms after it had associated again, in 6 of 6
+   cases, with WPA2 and WPA3.
+The second way was only tested by running flowring.c on a PC.
+
+Reported-by: Peter Bjursten <89664207+bjursten@users.noreply.github.com>
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
+@@ -5,6 +5,7 @@
+ 
+ 
+ #include <linux/types.h>
++#include <linux/delay.h>
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
+ #include <brcmu_utils.h>
+@@ -22,6 +23,8 @@
+ #define BRCMF_FLOWRING_LOW		(BRCMF_FLOWRING_HIGH - 256)
+ #define BRCMF_FLOWRING_STALL_MS		1000
+ #define BRCMF_FLOWRING_INVALID_IFIDX	0xff
++/* data of a station that has left may still come in for this long */
++#define BRCMF_FLOWRING_LATE_DATA	(3 * HZ)
+ 
+ #define BRCMF_FLOWRING_HASH_AP(da, fifo, ifidx) (da[5] * 2 + fifo + ifidx * 16)
+ #define BRCMF_FLOWRING_HASH_STA(fifo, ifidx) (fifo + ifidx * 16)
+@@ -101,9 +104,24 @@
+ }
+ 
+ 
++/* With table_lock held: the entry of a station, also of one that has left */
++static struct brcmf_flowring_peer *
++brcmf_flowring_find_peer(struct brcmf_flowring *flow, int ifidx, const u8 *peer)
++{
++	u32 i;
++
++	for (i = 0; i < ARRAY_SIZE(flow->peers); i++)
++		if (flow->peers[i].ifidx == ifidx &&
++		    memcmp(flow->peers[i].mac, peer, ETH_ALEN) == 0)
++			return &flow->peers[i];
++	return NULL;
++}
++
++
+ u32 brcmf_flowring_create(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
+ 			  u8 prio, u8 ifidx)
+ {
++	struct brcmf_flowring_peer *peer;
+ 	struct brcmf_flowring_ring *ring;
+ 	struct brcmf_flowring_hash *hash;
+ 	u16 hash_idx;
+@@ -158,6 +176,11 @@
+ 		ring->hash_id = hash_idx;
+ 		ring->status = RING_CLOSED;
+ 		ring->last_dequeue = jiffies;
++		if (flow->addr_mode[ifidx] == ADDR_DIRECT &&
++		    !is_multicast_ether_addr(da)) {
++			peer = brcmf_flowring_find_peer(flow, ifidx, da);
++			ring->stray = !peer || peer->state != PEER_ASSOC;
++		}
+ 		skb_queue_head_init(&ring->skblist);
+ 		flow->rings[i] = ring;
+ 
+@@ -414,15 +437,21 @@
+ static void brcmf_flowring_forget_peer(struct brcmf_flowring *flow, int ifidx,
+ 				       const u8 *peer)
+ {
++	struct brcmf_flowring_peer *entry;
+ 	unsigned long flags;
+ 	u32 i;
+ 
+ 	spin_lock_irqsave(&flow->table_lock, flags);
+-	for (i = 0; i < ARRAY_SIZE(flow->peers); i++)
+-		if (flow->peers[i].ifidx == ifidx &&
+-		    (!peer || memcmp(flow->peers[i].mac, peer, ETH_ALEN) == 0))
+-			flow->peers[i].ifidx = BRCMF_FLOWRING_INVALID_IFIDX;
+-	if (!peer) {
++	if (peer) {
++		entry = brcmf_flowring_find_peer(flow, ifidx, peer);
++		if (entry) {
++			entry->state = PEER_LEFT;
++			entry->left_at = jiffies;
++		}
++	} else {
++		for (i = 0; i < ARRAY_SIZE(flow->peers); i++)
++			if (flow->peers[i].ifidx == ifidx)
++				flow->peers[i].ifidx = BRCMF_FLOWRING_INVALID_IFIDX;
+ 		flow->peers_on &= ~BIT(ifidx);
+ 		flow->peers_full &= ~BIT(ifidx);
+ 	}
+@@ -430,24 +459,34 @@
+ }
+ 
+ 
+-/* With table_lock held; true when the table had no room for the station. */
++/* With table_lock held; true when the table had no room for the station. One
++ * that has left keeps its entry until the place is needed, the longest gone
++ * first.
++ */
+ static bool __brcmf_flowring_add_peer(struct brcmf_flowring *flow, int ifidx,
+-				      const u8 *peer)
++				      const u8 *peer,
++				      enum brcmf_flowring_peer_state state)
+ {
+-	struct brcmf_flowring_peer *free = NULL;
++	struct brcmf_flowring_peer *entry, *p;
+ 	u32 i;
+ 
+ 	flow->peers_on |= BIT(ifidx);
+-	for (i = 0; i < ARRAY_SIZE(flow->peers); i++) {
+-		if (flow->peers[i].ifidx == ifidx &&
+-		    memcmp(flow->peers[i].mac, peer, ETH_ALEN) == 0)
+-			return false;
+-		if (!free && flow->peers[i].ifidx == BRCMF_FLOWRING_INVALID_IFIDX)
+-			free = &flow->peers[i];
+-	}
+-	if (free) {
+-		memcpy(free->mac, peer, ETH_ALEN);
+-		free->ifidx = ifidx;
++	entry = brcmf_flowring_find_peer(flow, ifidx, peer);
++	for (i = 0; !entry && i < ARRAY_SIZE(flow->peers); i++)
++		if (flow->peers[i].ifidx == BRCMF_FLOWRING_INVALID_IFIDX)
++			entry = &flow->peers[i];
++	if (!entry) {
++		for (i = 0; i < ARRAY_SIZE(flow->peers); i++) {
++			p = &flow->peers[i];
++			if (p->state == PEER_LEFT &&
++			    (!entry || time_before(p->left_at, entry->left_at)))
++				entry = p;
++		}
++	}
++	if (entry) {
++		memcpy(entry->mac, peer, ETH_ALEN);
++		entry->ifidx = ifidx;
++		entry->state = state;
+ 		return false;
+ 	}
+ 	if (flow->peers_full & BIT(ifidx))
+@@ -471,18 +510,82 @@
+ }
+ 
+ 
++/* If hash entry i is an open ring of ifidx, and of peer unless that is NULL,
++ * that no caller deletes yet, claim it and return true with its flowid. The
++ * look and the claim are one step under the table lock, so only one caller
++ * claims a ring and goes on to brcmf_msgbuf_delete_flowring(), which sleeps.
++ * As two steps, the stop of an AP and its link-down event could both find the
++ * ring open and both send a delete for it. The status is left to
++ * brcmf_msgbuf_delete_flowring(), which changes it under the lock of the
++ * commonring that txflow holds.
++ *
++ * A ring whose creation the firmware has not answered yet is marked, and
++ * deleted when the answer comes (brcmf_flowring_open()). With stray set, only
++ * open rings made for a station that was not associated are looked at.
++ */
++static bool brcmf_flowring_claim_entry(struct brcmf_flowring *flow, u32 i,
++				       int ifidx, const u8 *peer, bool stray,
++				       u16 *flowid)
++{
++	struct brcmf_flowring_ring *ring;
++	unsigned long flags;
++	bool claimed = false;
++
++	spin_lock_irqsave(&flow->table_lock, flags);
++	if (flow->hash[i].ifidx == ifidx &&
++	    (!peer || memcmp(flow->hash[i].mac, peer, ETH_ALEN) == 0)) {
++		*flowid = flow->hash[i].flowid;
++		ring = flow->rings[*flowid];
++		if (ring && ring->status == RING_OPEN && !ring->deleting &&
++		    (!stray || ring->stray)) {
++			ring->deleting = true;
++			claimed = true;
++		} else if (ring && ring->status == RING_CLOSED && !stray) {
++			ring->restart = true;
++		}
++	}
++	spin_unlock_irqrestore(&flow->table_lock, flags);
++
++	return claimed;
++}
++
++
+ /* A station associated with the access point ifidx. Called before cfg80211
+  * hears of it, so that hostapd's first EAPOL frame to it finds it here.
++ *
++ * The firmware accepts a ring for a station that the access point has just
++ * disassociated, but sends nothing from it, not even once the station has
++ * associated again. So a ring that was made while the station was not
++ * associated, and that has completed no frame, is deleted here. One of an
++ * earlier association that never ended for the driver keeps working and stays.
+  */
+ void brcmf_flowring_add_peer(struct brcmf_flowring *flow, int ifidx,
+ 			     u8 peer[ETH_ALEN])
+ {
++	struct brcmf_bus *bus_if = dev_get_drvdata(flow->dev);
++	struct brcmf_flowring_ring *ring;
+ 	unsigned long flags;
+ 	bool full;
++	u16 flowid;
++	u32 i, n;
+ 
++	/* first, so that a ring made from here on counts as the station's */
+ 	spin_lock_irqsave(&flow->table_lock, flags);
+-	full = __brcmf_flowring_add_peer(flow, ifidx, peer);
++	full = __brcmf_flowring_add_peer(flow, ifidx, peer, PEER_ASSOC);
+ 	spin_unlock_irqrestore(&flow->table_lock, flags);
++
++	for (i = 0; i < BRCMF_FLOWRING_HASHSIZE; i++) {
++		if (!brcmf_flowring_claim_entry(flow, i, ifidx, peer, true,
++						&flowid))
++			continue;
++		ring = flow->rings[flowid];
++		brcmf_msgbuf_delete_flowring(bus_if->drvr, flowid);
++		/* A frame for the station goes into the old ring, and is lost
++		 * with it, until the firmware has answered: a few ms.
++		 */
++		for (n = 0; n < 20 && READ_ONCE(flow->rings[flowid]) == ring; n++)
++			usleep_range(1000, 2000);
++	}
+ 	if (full)
+ 		dev_warn(flow->dev,
+ 			 "interface %d has more than %u stations: rings for any address from now on\n",
+@@ -502,16 +605,13 @@
+ bool brcmf_flowring_peer_known(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
+ 			       u8 ifidx)
+ {
+-	u32 i;
++	struct brcmf_flowring_peer *peer;
+ 
+ 	if (!(flow->peers_on & BIT(ifidx)) || (flow->peers_full & BIT(ifidx)) ||
+ 	    is_multicast_ether_addr(da))
+ 		return true;
+-	for (i = 0; i < ARRAY_SIZE(flow->peers); i++)
+-		if (flow->peers[i].ifidx == ifidx &&
+-		    memcmp(flow->peers[i].mac, da, ETH_ALEN) == 0)
+-			return true;
+-	return false;
++	peer = brcmf_flowring_find_peer(flow, ifidx, da);
++	return peer && peer->state != PEER_LEFT;
+ }
+ 
+ 
+@@ -532,6 +632,7 @@
+ 			       u8 ifidx, u32 len)
+ {
+ 	struct brcmf_flowring_ring *ring;
++	struct brcmf_flowring_peer *peer;
+ 	unsigned long flags;
+ 	bool full = false;
+ 	u32 flowid;
+@@ -544,9 +645,14 @@
+ 		ring->rx_bytes += len;
+ 	} else if (!brcmf_flowring_peer_known(flow, sa, ifidx)) {
+ 		/* a station that sends data is associated: should the events
+-		 * ever leave one out, its first frame puts it back
++		 * ever leave one out, its data puts it back. Not the data that
++		 * still comes in from one that has just left.
+ 		 */
+-		full = __brcmf_flowring_add_peer(flow, ifidx, sa);
++		peer = brcmf_flowring_find_peer(flow, ifidx, sa);
++		if (!peer || time_after(jiffies, peer->left_at +
++					BRCMF_FLOWRING_LATE_DATA))
++			full = __brcmf_flowring_add_peer(flow, ifidx, sa,
++							 PEER_SEEN);
+ 	}
+ 	spin_unlock_irqrestore(&flow->table_lock, flags);
+ 	if (full)
+@@ -620,17 +726,26 @@
+ }
+ 
+ 
+-void brcmf_flowring_open(struct brcmf_flowring *flow, u16 flowid)
++/* The firmware has accepted the ring. True when the ring is to be deleted at
++ * once: its station left, or the interface stopped, before this answer.
++ */
++bool brcmf_flowring_open(struct brcmf_flowring *flow, u16 flowid)
+ {
+ 	struct brcmf_flowring_ring *ring;
++	unsigned long flags;
++	bool gone = false;
+ 
++	spin_lock_irqsave(&flow->table_lock, flags);
+ 	ring = flow->rings[flowid];
+-	if (!ring) {
+-		brcmf_err("Ring NULL, for flowid %d\n", flowid);
+-		return;
++	if (ring) {
++		ring->status = RING_OPEN;
++		gone = ring->restart;
+ 	}
++	spin_unlock_irqrestore(&flow->table_lock, flags);
++	if (!ring)
++		brcmf_err("Ring NULL, for flowid %d\n", flowid);
+ 
+-	ring->status = RING_OPEN;
++	return gone;
+ }
+ 
+ 
+@@ -700,38 +815,6 @@
+ }
+ 
+ 
+-/* If hash entry i is an open ring of ifidx, and of peer unless that is NULL,
+- * that no caller deletes yet, claim it and return true with its flowid. The
+- * look and the claim are one step under the table lock, so only one caller
+- * claims a ring and goes on to brcmf_msgbuf_delete_flowring(), which sleeps.
+- * As two steps, the stop of an AP and its link-down event could both find the
+- * ring open and both send a delete for it. The status is left to
+- * brcmf_msgbuf_delete_flowring(), which changes it under the lock of the
+- * commonring that txflow holds.
+- */
+-static bool brcmf_flowring_claim_entry(struct brcmf_flowring *flow, u32 i,
+-				       int ifidx, const u8 *peer, u16 *flowid)
+-{
+-	struct brcmf_flowring_ring *ring;
+-	unsigned long flags;
+-	bool claimed = false;
+-
+-	spin_lock_irqsave(&flow->table_lock, flags);
+-	if (flow->hash[i].ifidx == ifidx &&
+-	    (!peer || memcmp(flow->hash[i].mac, peer, ETH_ALEN) == 0)) {
+-		*flowid = flow->hash[i].flowid;
+-		ring = flow->rings[*flowid];
+-		if (ring && ring->status == RING_OPEN && !ring->deleting) {
+-			ring->deleting = true;
+-			claimed = true;
+-		}
+-	}
+-	spin_unlock_irqrestore(&flow->table_lock, flags);
+-
+-	return claimed;
+-}
+-
+-
+ void brcmf_flowring_configure_addr_mode(struct brcmf_flowring *flow, int ifidx,
+ 					enum proto_addr_mode addr_mode)
+ {
+@@ -744,7 +827,7 @@
+ 		brcmf_flowring_forget_peer(flow, ifidx, NULL);
+ 		for (i = 0; i < ARRAY_SIZE(flow->hash); i++) {
+ 			if (brcmf_flowring_claim_entry(flow, i, ifidx, NULL,
+-						       &flowid))
++						       false, &flowid))
+ 				brcmf_msgbuf_delete_flowring(drvr, flowid);
+ 		}
+ 		flow->addr_mode[ifidx] = addr_mode;
+@@ -781,7 +864,8 @@
+ 
+ 	for (i = 0; i < BRCMF_FLOWRING_HASHSIZE; i++) {
+ 		if (brcmf_flowring_claim_entry(flow, i, ifidx,
+-					       sta ? NULL : peer, &flowid))
++					       sta ? NULL : peer, false,
++					       &flowid))
+ 			brcmf_msgbuf_delete_flowring(drvr, flowid);
+ 	}
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
+@@ -32,6 +32,9 @@
+ 	unsigned long tx_progress;
+ 	bool restart;
+ 	bool deleting;	/* claimed for deletion, under table_lock (810) */
++	bool stray;	/* made for a station that was not associated, and no
++			 * frame has completed yet
++			 */
+ 	enum ring_status status;
+ 	struct sk_buff_head skblist;
+ 	/* Host-side TX accounting, per ring and therefore per station.
+@@ -62,10 +65,20 @@
+ 
+ #define BRCMF_FLOWRING_MAX_PEERS	256
+ 
+-/* a station associated with an access point; ifidx 0xff marks a free entry */
++enum brcmf_flowring_peer_state {
++	PEER_LEFT,	/* no ring until it associates again, or sends data
++			 * after BRCMF_FLOWRING_LATE_DATA
++			 */
++	PEER_SEEN,	/* sends data, its association was not reported */
++	PEER_ASSOC
++};
++
++/* a station of an access point; ifidx 0xff marks a free entry */
+ struct brcmf_flowring_peer {
+ 	u8 mac[ETH_ALEN];
+ 	u8 ifidx;
++	enum brcmf_flowring_peer_state state;
++	unsigned long left_at;
+ };
+ 
+ struct brcmf_flowring_tdls_entry {
+@@ -86,7 +99,8 @@
+ 	u16 nrofrings;
+ 	bool tdls_active;
+ 	struct brcmf_flowring_tdls_entry *tdls_entry;
+-	/* The stations of each access point, under table_lock. Once an
++	/* The stations of each access point, also those that have left as
++	 * long as there is room, under table_lock. Once an
+ 	 * access point has started or an interface has had a station
+ 	 * (peers_on), a ring is created only for one of them; one whose
+ 	 * stations did not all fit goes without the check (peers_full). A bit
+@@ -103,7 +117,7 @@
+ u32 brcmf_flowring_create(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
+ 			  u8 prio, u8 ifidx);
+ void brcmf_flowring_delete(struct brcmf_flowring *flow, u16 flowid);
+-void brcmf_flowring_open(struct brcmf_flowring *flow, u16 flowid);
++bool brcmf_flowring_open(struct brcmf_flowring *flow, u16 flowid);
+ u8 brcmf_flowring_tid(struct brcmf_flowring *flow, u16 flowid);
+ void brcmf_flowring_unblock_stalled(struct brcmf_flowring *flow);
+ bool brcmf_flowring_tail_drop(struct brcmf_flowring *flow, u16 flowid);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -1617,8 +1617,10 @@
+ 	commonring = msgbuf->flowrings[flowid];
+ 	if (!late) {
+ 		atomic_dec(&commonring->outstanding_tx);
+-		if (msgbuf->flow->rings[flowid])
++		if (msgbuf->flow->rings[flowid]) {
+ 			msgbuf->flow->rings[flowid]->tx_progress = jiffies;
++			msgbuf->flow->rings[flowid]->stray = false;
++		}
+ 	}
+ 
+ 	brcmf_txfinalize(brcmf_get_ifp(msgbuf->drvr, ifidx),
+@@ -2271,7 +2273,10 @@
+ 	brcmf_dbg(MSGBUF, "Flowring %d Create response status %d\n", flowid,
+ 		  status);
+ 
+-	brcmf_flowring_open(msgbuf->flow, flowid);
++	if (brcmf_flowring_open(msgbuf->flow, flowid)) {
++		schedule_work(&msgbuf->bcmc_restart_work);
++		return;
++	}
+ 
+ 	brcmf_msgbuf_schedule_txdata(msgbuf, flowid, true);
+ }

@@ -1,0 +1,134 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: bcm43684: keep each flowid's TX ring for the driver's lifetime
+
+On the BCA/HWA firmware (release_airiq) a client that disconnected and came
+back failed its 4-way handshake. Tracing TxPost and TX completions showed
+why: the EAPOL M1s posted to slots 0, 1 and 2 of the re-created flowring
+(pktids 59, 60, 61) were completed as pktids 25 and 26 - the M1 and M3 of
+the previous association in the very same slots - and then as the bytes
+"wsec". The firmware keeps fetching a flowring from the address it was
+first created with; brcmfmac had freed that ring on delete and allocated a
+new one on create, so the HWA read freed memory: stale frames went out and
+the client rejected them. An attempt worked only when the kernel happened
+to hand back the old address, which made it look like every other
+reconnect failed.
+
+DHD never frees a flowring: every flowid owns a fixed slice of one pool.
+Do the same on the BCA path: allocate a flowid's ring on first use, keep
+it when the flowring is deleted, clear and reuse it when the flowid is
+created again, and free all of them on detach. The classic path is
+unchanged.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -251,6 +251,7 @@ struct brcmf_msgbuf {
+ 	struct brcmf_commonring **commonrings;
+ 	struct brcmf_commonring **flowrings;
+ 	dma_addr_t *flowring_dma_handle;
++	void **flowring_buf;	/* BCA: ring per flowid, kept for life */
+ 
+ 	u16 max_flowrings;
+ 	u16 max_submissionrings;
+@@ -751,10 +752,15 @@ brcmf_msgbuf_remove_flowring(struct brcm
+ 
+ 	brcmf_dbg(MSGBUF, "Removing flowring %d\n", flowid);
+ 
+-	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * brcmf_msgbuf_txflow_itemsize(msgbuf);
+-	dma_buf = msgbuf->flowrings[flowid]->buf_addr;
+-	dma_free_coherent(msgbuf->drvr->bus_if->dev, dma_sz, dma_buf,
+-			  msgbuf->flowring_dma_handle[flowid]);
++	/* On the BCA path the ring stays allocated for its flowid, see
++	 * brcmf_msgbuf_flowring_create_worker(). */
++	if (!msgbuf->bca_ipc) {
++		dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM *
++			 brcmf_msgbuf_txflow_itemsize(msgbuf);
++		dma_buf = msgbuf->flowrings[flowid]->buf_addr;
++		dma_free_coherent(msgbuf->drvr->bus_if->dev, dma_sz, dma_buf,
++				  msgbuf->flowring_dma_handle[flowid]);
++	}
+ 
+ 	brcmf_flowring_delete(msgbuf->flow, flowid);
+ }
+@@ -816,13 +822,33 @@ brcmf_msgbuf_flowring_create_worker(stru
+ 
+ 	flowid = work->flowid;
+ 	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * brcmf_msgbuf_txflow_itemsize(msgbuf);
+-	dma_buf = dma_alloc_coherent(msgbuf->drvr->bus_if->dev, dma_sz,
+-				     &msgbuf->flowring_dma_handle[flowid],
+-				     GFP_KERNEL);
+-	if (!dma_buf) {
+-		bphy_err(drvr, "dma_alloc_coherent failed\n");
+-		brcmf_flowring_delete(msgbuf->flow, flowid);
+-		return BRCMF_FLOWRING_INVALID_ID;
++
++	/* BCA/HWA firmware keeps reading a flowring from the address it was
++	 * first created with: after a flowring was deleted and created again
++	 * under the same id at a new address, the HWA fetched its TxPost items
++	 * from the old, freed ring. Measured 2026-09-26 on release_airiq with a
++	 * client that re-associated: the EAPOL M1s posted to slots 0, 1, 2 of
++	 * the new ring (pktids 59, 60, 61) came back completed as pktids 25 and
++	 * 26 - the M1/M3 of the previous association in the same slots - and
++	 * then as the bytes "wsec" from whatever the kernel had put in the freed
++	 * memory; the client got stale frames, the 4-way handshake failed, and
++	 * only an attempt that happened to get the old address back worked.
++	 * DHD never frees a flowring either: every flowid owns a fixed slice of
++	 * one pool. Do the same - allocate a flowid's ring once and reuse it. */
++	dma_buf = msgbuf->bca_ipc ? msgbuf->flowring_buf[flowid] : NULL;
++	if (dma_buf) {
++		memset(dma_buf, 0, dma_sz);
++	} else {
++		dma_buf = dma_alloc_coherent(msgbuf->drvr->bus_if->dev, dma_sz,
++					     &msgbuf->flowring_dma_handle[flowid],
++					     GFP_KERNEL);
++		if (!dma_buf) {
++			bphy_err(drvr, "dma_alloc_coherent failed\n");
++			brcmf_flowring_delete(msgbuf->flow, flowid);
++			return BRCMF_FLOWRING_INVALID_ID;
++		}
++		if (msgbuf->bca_ipc)
++			msgbuf->flowring_buf[flowid] = dma_buf;
+ 	}
+ 
+ 	brcmf_commonring_config(msgbuf->flowrings[flowid],
+@@ -2246,6 +2272,11 @@ int brcmf_proto_msgbuf_attach(struct brc
+ 			sizeof(*msgbuf->flowring_dma_handle), GFP_KERNEL);
+ 	if (!msgbuf->flowring_dma_handle)
+ 		goto fail;
++	msgbuf->flowring_buf = kcalloc(msgbuf->max_flowrings,
++				       sizeof(*msgbuf->flowring_buf),
++				       GFP_KERNEL);
++	if (!msgbuf->flowring_buf)
++		goto fail;
+ 
+ 	msgbuf->rx_dataoffset = if_msgbuf->rx_dataoffset;
+ 	msgbuf->max_rxbufpost = if_msgbuf->max_rxbufpost;
+@@ -2294,6 +2325,7 @@ fail:
+ 		kfree(msgbuf->flow_map);
+ 		kfree(msgbuf->txstatus_done_map);
+ 		brcmf_msgbuf_release_pktids(msgbuf);
++		kfree(msgbuf->flowring_buf);
+ 		kfree(msgbuf->flowring_dma_handle);
+ 		if (msgbuf->ioctbuf)
+ 			dma_free_coherent(drvr->bus_if->dev,
+@@ -2337,6 +2369,19 @@ void brcmf_proto_msgbuf_detach(struct br
+ 				  BRCMF_TX_IOCTL_MAX_MSG_SIZE,
+ 				  msgbuf->ioctbuf, msgbuf->ioctbuf_handle);
+ 		brcmf_msgbuf_release_pktids(msgbuf);
++		if (msgbuf->flowring_buf) {
++			u32 dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM *
++				     brcmf_msgbuf_txflow_itemsize(msgbuf);
++			u32 i;
++
++			for (i = 0; i < msgbuf->max_flowrings; i++)
++				if (msgbuf->flowring_buf[i])
++					dma_free_coherent(drvr->bus_if->dev,
++							  dma_sz,
++							  msgbuf->flowring_buf[i],
++							  msgbuf->flowring_dma_handle[i]);
++			kfree(msgbuf->flowring_buf);
++		}
+ 		kfree(msgbuf->flowring_dma_handle);
+ 		kfree(msgbuf);
+ 		drvr->proto->pd = NULL;

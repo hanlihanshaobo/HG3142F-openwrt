@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[ -e /etc/config/ubootenv ] && exit 0
+
+touch /etc/config/ubootenv
+
+. /lib/uboot-envtools.sh
+. /lib/functions.sh
+. /lib/upgrade/nand.sh
+
+board=$(board_name)
+
+find_first_vol() {
+	local ubi="$1"
+	shift
+	local name vol
+	for name in "$@"; do
+		vol="$(nand_find_volume "$ubi" "$name")"
+		if [ -n "$vol" ]; then
+			echo "$vol"
+			return 0
+		fi
+	done
+	return 1
+}
+
+case "$board" in
+tianyi,tewa-1108v|\
+ty,tewa-1108v|\
+fiberhome,hg5382a3|\
+fh,hg5382a3|\
+sony,nsd-g3000t)
+	envubi="$(nand_find_ubi image)"
+	[ -n "$envubi" ] || envubi="$(nand_find_ubi kfs_1)"
+	if [ -n "$envubi" ]; then
+		envdev="$(find_first_vol "$envubi" uboot_env tewa_env hg5382a3_env g3000t_env)"
+		envdev2="$(find_first_vol "$envubi" uboot_env_r tewa_env_r hg5382a3_env_r g3000t_env_r)"
+		[ -n "$envdev" ] && ubootenv_add_uci_config "/dev/$envdev" "0x0" "0x4000" "0x1f000" "1"
+		[ -n "$envdev2" ] && ubootenv_add_uci_config "/dev/$envdev2" "0x0" "0x4000" "0x1f000" "1"
+	fi
+	;;
+esac
+
+config_load ubootenv
+config_foreach ubootenv_add_app_config ubootenv
+
+exit 0

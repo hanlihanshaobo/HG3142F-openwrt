@@ -1,0 +1,2958 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 09 Aug 2026 00:00:00 +0000
+Subject: [PATCH] brcmfmac: BCM43684 BCA PCIE-IPC data path (CWI rings, LLC/SNAP)
+
+The BCM43684 firmware shipped by Broadcom for the BCA (Broadcom Access)
+line does not speak the msgbuf protocol mainline brcmfmac implements. It
+negotiates "BCA PCIE-IPC" instead: a different shared-memory layout, a
+different capability handshake (hcap 0x81) and CWI-format ring items.
+Patch 703 gets the chip enumerated and the firmware downloaded; this
+patch is what makes it actually pass frames.
+
+What is in here:
+
+ * brcmf_cwi.[ch] (new): encode/decode for the CWI32/CWI64 work items used
+   by the RxPost and completion rings.
+
+ * pcie.c: BCA PCIE-IPC shared-memory parsing and capability negotiation,
+   ring setup for the IPC layout, and a polling worker driving "mailboxint",
+   because the dongle's MSI never reaches the handler here (patches 720/721
+   saw it arrive on an unidentified GIC line).
+   The shared-memory handshake is revision 0x81; 722 adds the Host Memory
+   Extension that revisions 0x82-0x85 (all newer firmware) require.
+
+ * msgbuf.c: the TX/RX data path on top of those rings, including the two
+   fixes without which nothing works end to end:
+
+   - DHDHDR / LLC-SNAP. This firmware build reads the 8 bytes immediately
+     BEFORE the TxPost DMA buffer and emits them as the 802.11 frame body's
+     LLC/SNAP header (the GPL driver does the same thing explicitly in
+     dhd_prot_insert_llcsnap(pkthdr, pkthdr - 8)). Mainline leaves the
+     Ethernet source address and ethertype there, so the peer saw DSAP=0xDA
+     and dropped every EAPOL frame. brcmf_msgbuf_txflow() now writes
+     AA AA 03 00 00 00 into skb->data[6..11].
+
+   - The DMA mapping must cover those 6 bytes. dma_map_single() only cleans
+     the range it is given, so on ARM64 the bytes ahead of the mapping stay
+     dirty in the CPU cache and the dongle DMAs stale DRAM. We map from
+     skb->data + 6 and hand the dongle physaddr + 8.
+
+ * Robustness fixes found while debugging, all of which were live failures:
+   rxbufpost underflow (permanent RX death), a pktid leak on malformed
+   txstatus, silent TX of malformed frames, and an unbounded flowring-error
+   printk loop that took the router off the network.
+
+Note the firmware console gate in pcie.c: brcmf_pcie_bus_console_read()
+must stay behind BRCMF_FWCON_ON(). With a serial console at 115200 each
+printk is a synchronous ~17 ms write from the only data-path thread, which
+by itself caused 60% packet loss.
+
+The AP start in cfg80211.c keeps, on BCA firmware only, what the bring-up
+needed: multicast and broadcast to the host (allmulti), no packet chaining,
+no host A-MPDU reordering (the IPC data path does none) and the bridging
+features off (ap_isolate, wmf_bss_enable, wet, dwds; client isolation comes
+from change_bss). The bring-up also forced promiscuous mode and turned the
+firmware's cut-through path (cfp) off, chasing EAPOL frames that never
+reached the host; the real cause was the LLC/SNAP header above. Re-tested
+without both on 2026-09-29 (17.10.188 firmware): an AX200 client associates,
+gets its DHCP lease and runs 1.1 Gb/s both ways, IPv6 neighbour discovery
+included. The firmware's promiscuous mode follows the netdev flag through
+brcmf_set_multicast_list(), and 17.10.188 refuses cfp 0 anyway.
+
+HW-tested on TP-Link Archer AX6000 v1 (2026-08-09): client associates,
+completes the 4-way handshake, gets a DHCP lease and passes traffic both
+ways on both radios.
+
+Licensing note: the msgbuf/CWI item layouts follow Broadcom's bcmmsgbuf.h, bcmpcie.h and
+dhd_msgbuf.c from the vendor GPL release (impl51/impl87). Those files carry Broadcom's
+permissive ISC-style licence (Broadcom-WL-IPTag/Open), compatible with brcmfmac's ISC licence;
+"GPL" in the comments below names the release they come from, not their licence. The host
+side of the HWA hand-shake follows the same DHD: WLC_E_HWA_EVENT in the event mask
+(dhd_linux.c), "hwa_rx_en" sent from a work item (dhd_hwa_event_handler(), dhd_linux.c),
+the event itself (dhd_common.c) and the RxPost doorbell on DB1_2 with the write index in
+its value (dhd_prot_ring_write_complete(), dhd_msgbuf.c). Apart from the item layouts in
+brcmf_cwi.c and brcmf_cwi.h, which are those of impl51 bcmmsgbuf.h and carry its copyright line,
+no code was copied.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile
+@@ -30,6 +30,7 @@ brcmfmac-$(CONFIG_BRCMFMAC_PROTO_BCDC) +
+ 		bcdc.o \
+ 		fwsignal.o
+ brcmfmac-$(CONFIG_BRCMFMAC_PROTO_MSGBUF) += \
++		brcmf_cwi.o \
+ 		commonring.o \
+ 		flowring.o \
+ 		msgbuf.o
+--- /dev/null
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/brcmf_cwi.c
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: ISC
++/*
++ * Item layouts: Copyright (C) 2018, Broadcom (bcmmsgbuf.h of its GPL release).
++ *
++ * BCM43684 BCA-IPC CWI64 codec + DHDHDR (WORK IN PROGRESS).
++ *
++ * Encoders/decoders for the four msgbuf rings in the 64-bit Compact Work Item
++ * format the 43684 fdap firmware mandates, plus the host-assisted 802.3+LLC/SNAP
++ * builder (DHDHDR). Item layouts are verbatim from the stock GPL bcmmsgbuf.h
++ * (hwa_{txpost,rxpost}_cwi64_t, hwa_{txcple,rxcple}_cwi_t), cross-checked
++ * by reverse engineering.
++ *
++ * Pure packing — no ring/DMA/doorbell logic (that half of msgbuf is Rev5-
++ * identical and brcmfmac already has it). INTEGRATION into brcmfmac's msgbuf.c
++ * is the next step; this file compiles against the driver headers as-is.
++ */
++
++#include <linux/kernel.h>
++#include <linux/if_ether.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#include "brcmf_cwi.h"
++
++/* ---- TxPost CWI64 (hwa_txpost_cwi64_t, 32 B / 8 words) ---- */
++size_t brcmf_cwi_txpost_write(void *slot, const struct brcmf_cwi_txpost *p)
++{
++	__le32 *w = slot;
++	u32 word1;
++
++	memset(slot, 0, BRCMF_TXPOST_CWI64_BYTES);
++
++	word1 = ((u32)(p->ifid  & BRCMF_TXPOST_W1_IFID_MASK)  << BRCMF_TXPOST_W1_IFID_SHIFT)  |
++		((u32)(p->prio  & BRCMF_TXPOST_W1_PRIO_MASK)  << BRCMF_TXPOST_W1_PRIO_SHIFT)  |
++		((u32)(p->copy ? 1 : 0)                       << BRCMF_TXPOST_W1_COPY_SHIFT)  |
++		((u32)(p->flags & BRCMF_TXPOST_W1_FLAGS_MASK) << BRCMF_TXPOST_W1_FLAGS_SHIFT) |
++		((u32)p->data_buf_hlen                        << BRCMF_TXPOST_W1_HLEN_SHIFT);
++
++	w[0] = cpu_to_le32(p->pktid);
++	w[1] = cpu_to_le32(word1);
++	w[2] = cpu_to_le32(lower_32_bits(p->dma));
++	w[3] = cpu_to_le32(upper_32_bits(p->dma));
++	/* Raw 14B L2 header (DA+SA+ethertype) into words 4..6 + low half of word7,
++	 * verbatim like stock's ehcopy32(pkthdr, txp_wi_pkthdr) (GPL dhd_msgbuf.c
++	 * :5750) — keeps the ethertype in network byte order.
++	 *
++	 * PROVEN ON AIR (2026-08-08): the dongle maps this field as
++	 *   [0..5]  -> addr1 (DA)
++	 *   [6..11] -> addr3 (SA)      <- verified: putting AA AA 03 00 00 00 here
++	 *                                 moved those bytes into addr3, NOT the body
++	 *   [12,13] -> ethertype
++	 * The 802.11 frame BODY does NOT come from here — see the LLC/SNAP note in
++	 * brcmf_msgbuf_txflow(): the dongle reads the 8 bytes immediately BEFORE the
++	 * TxPost data buffer and emits them as the body's LLC/SNAP header.
++	 * word7 info/flowid_override stay 0. */
++	if (p->eth_hdr)
++		memcpy(&w[4], p->eth_hdr, BRCMF_ETH_HLEN);
++
++	return BRCMF_TXPOST_CWI64_BYTES;
++}
++
++/* ---- RxPost CWI32 (hwa_rxpost_cwi32_t, 8 B / 2 words) ----
++ * word0=host_pktid, word1=data_buf_haddr32.
++ *
++ * The 43684 fw here is NO-ADDR64 (hcap1 bit ADDR64 clear) and takes the hi32 of
++ * every host DMA address from the single fixed host_physaddrhi register (pcie_ipc
++ * +0x60, which we set to 0). So RxPost items are the 8-byte CWI32 form, matching
++ * the stock boot log ("H2D RxPost 1: format 1 = type 1 size 8"). Writing the 16B
++ * CWI64 form was the RX bug: the fw reads 8 bytes per item -> {host_pktid, word1}
++ * and word1 was our PAD (0), so EVERY posted RX buffer had address 0 -> the dongle
++ * could not DMA received frames -> zero RX completions (RX_COMPLETE ring stuck). */
++size_t brcmf_cwi_rxpost_write(void *slot, u32 pktid, u64 dma)
++{
++	__le32 *w = slot;
++
++	w[0] = cpu_to_le32(pktid);
++	w[1] = cpu_to_le32(lower_32_bits(dma));
++
++	return BRCMF_RXPOST_CWI32_BYTES;
++}
++
++/* ---- TxCompletion CWI (hwa_txcple_cwi_t, 8 B / 2 words) ----
++ * word0=host_pktid, word1=flow_ring_id[0:15] | if_id[16:23].
++ */
++void brcmf_cwi_txcpl_read(const void *slot, struct brcmf_cwi_txcpl *out)
++{
++	const __le32 *w = slot;
++	u32 word1 = le32_to_cpu(w[1]);
++
++	out->pktid        = le32_to_cpu(w[0]);
++	out->flow_ring_id = word1 & BRCMF_TXCPL_W1_FLOWRING_MASK;
++	out->if_id        = (word1 >> BRCMF_TXCPL_W1_IFID_SHIFT) & BRCMF_TXCPL_W1_IFID_MASK;
++}
++
++/* ---- RxCompletion CWI (hwa_rxcple_cwi_t, 8 B / 2 words) ----
++ * word0=ifid[0:4]|flags[5:7]|data_offset[8:15]|data_len[16:31], word1=host_pktid.
++ */
++void brcmf_cwi_rxcpl_read(const void *slot, struct brcmf_cwi_rxcpl *out)
++{
++	const __le32 *w = slot;
++	u32 word0 = le32_to_cpu(w[0]);
++
++	out->ifid        = (word0 >> BRCMF_RXCPL_W0_IFID_SHIFT)   & BRCMF_RXCPL_W0_IFID_MASK;
++	out->flags       = (word0 >> BRCMF_RXCPL_W0_FLAGS_SHIFT)  & BRCMF_RXCPL_W0_FLAGS_MASK;
++	out->data_offset = (word0 >> BRCMF_RXCPL_W0_OFFSET_SHIFT) & BRCMF_RXCPL_W0_OFFSET_MASK;
++	out->data_len    = (word0 >> BRCMF_RXCPL_W0_LEN_SHIFT)    & BRCMF_RXCPL_W0_LEN_MASK;
++	out->pktid       = le32_to_cpu(w[1]);
++}
++
++/* ---- DHDHDR: Ethernet II -> 802.3 + LLC/SNAP, in place (§1f) ----
++ *
++ * in  (14 B): [dst6][src6][etype2][payload]
++ * out (22 B): [dst6][src6][len2][AA AA 03][OUI3][etype2][payload]
++ *
++ * Payload does not move; the header is rebuilt 8 bytes earlier using headroom.
++ * 802.3 length = LLC(3)+SNAP(5)+payload. RFC1042 OUI 00 00 00, except IPX
++ * (0x8137)/0x82f3 use the bridge-tunnel OUI 00 00 f8.
++ *
++ * NOTE: the TxPost CWI64 also carries eth_sada+eth_type, so on the HWA path the
++ * dongle can build the header from the WI instead. Which path the 43684 fdap fw
++ * actually takes (in-buffer DHDHDR vs WI-driven) is a live-test item.
++ */
++size_t brcmf_dhdhdr_build(u8 *data, size_t len, u8 **new_data)
++{
++	u8 *out;
++	u16 etype;
++	size_t payload_len;
++
++	if (len < BRCMF_ETH_HLEN)
++		return 0;
++
++	etype = get_unaligned_be16(data + 12);
++	payload_len = len - BRCMF_ETH_HLEN;
++	out = data - BRCMF_DHDHDR_EXTRA;
++
++	memmove(out, data, 12);				/* dst+src MAC back 8 B */
++	put_unaligned_be16((u16)(payload_len + 8), out + 12);
++
++	out[14] = BRCMF_DHDHDR_LLC_DSAP;
++	out[15] = BRCMF_DHDHDR_LLC_SSAP;
++	out[16] = BRCMF_DHDHDR_LLC_CTRL;
++	out[17] = 0x00;
++	out[18] = 0x00;
++	out[19] = (etype == BRCMF_DHDHDR_ETH_IPX || etype == BRCMF_DHDHDR_ETH_82F3)
++		  ? BRCMF_DHDHDR_OUI_BTUNNEL_B2 : 0x00;
++	put_unaligned_be16(etype, out + 20);
++
++	*new_data = out;
++	return len + BRCMF_DHDHDR_EXTRA;
++}
+--- /dev/null
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/brcmf_cwi.h
+@@ -0,0 +1,137 @@
++/* SPDX-License-Identifier: ISC */
++/*
++ * Item layouts: Copyright (C) 2018, Broadcom (bcmmsgbuf.h of its GPL release).
++ *
++ * BCM43684 BCA-IPC Compact Work Item (CWI64) codec + DHDHDR  —  WORK IN PROGRESS.
++ *
++ * The 43684 firmware MANDATES (measured live 2026-07-05: flags=0x10b10081) two
++ * things mainline brcmfmac's msgbuf layer does not implement:
++ *   - CWI / ACWI work items (NO_CWI32 => 64-bit Compact Work Items) for all four
++ *     rings, instead of the legacy 48/32/16/32-byte msgbuf items.
++ *   - DHDHDR: host-built 802.3 + LLC/SNAP header offload.
++ *
++ * Item byte layouts follow Broadcom's ISC-licensed headers (Broadcom-WL-IPTag/
++ * Open, shipped in the vendor GPL release):
++ *   .../wl/impl51/sys/components/proto/include/bcmmsgbuf.h
++ *     hwa_txpost_cwi64_t / hwa_rxpost_cwi64_t / hwa_txcple_cwi_t / hwa_rxcple_cwi_t
++ * Format selector codes: dhd_prot_preinit 0=legacy 1=CWI32 2=CWI64 3=ACWI32
++ * 4=ACWI64 (see MSGBUF_WI_*); the 43684 uses CWI64 (NO_CWI32 mandatory).
++ * Cross-checked by reverse engineering.
++ *
++ * Endian-safe: items are little-endian u32 words packed with explicit shifts
++ * (no C bitfields), same style as brcmfmac's msgbuf.h.
++ *
++ * NOT wired into the build yet — foundation for the msgbuf.c integration.
++ */
++
++#ifndef BRCMFMAC_CWI_H
++#define BRCMFMAC_CWI_H
++
++#include <linux/types.h>
++
++/* Work-item format codes (MSGBUF_WI_* from bcmmsgbuf.h). */
++enum brcmf_wi_fmt {
++	BRCMF_WI_LEGACY	= 0,
++	BRCMF_WI_CWI32	= 1,
++	BRCMF_WI_CWI64	= 2,	/* the 43684 mandates this (NO_CWI32) */
++	BRCMF_WI_ACWI32	= 3,
++	BRCMF_WI_ACWI64	= 4,
++};
++
++/* Item sizes (bytes) for the CWI64 variants the 43684 uses. */
++#define BRCMF_TXPOST_CWI64_BYTES	32	/* 8 words */
++#define BRCMF_RXPOST_CWI64_BYTES	16	/* 4 words (ADDR64: pktid,PAD,haddr64) */
++#define BRCMF_RXPOST_CWI32_BYTES	8	/* 2 words (NO-ADDR64: pktid,haddr32) */
++#define BRCMF_TXCPL_CWI_BYTES		8	/* 2 words */
++#define BRCMF_RXCPL_CWI_BYTES		8	/* 2 words */
++
++/* ---- TxPost CWI64 (hwa_txpost_cwi64_t) ----
++ * word0 = host_pktid
++ * word1 = ifid[0:4] | prio[5:7] | copy[8] | flags[9:15] | data_buf_hlen[16:31]
++ * word2:3 = data_buf_haddr64 (lo, hi)
++ * word4:6 = eth_sada (dst[6]+src[6] MAC, 12 bytes)
++ * word7 = eth_type[0:15] | info[16:19] | flowid_override[20:31]
++ */
++#define BRCMF_TXPOST_W1_IFID_SHIFT	0
++#define BRCMF_TXPOST_W1_IFID_MASK	0x1f
++#define BRCMF_TXPOST_W1_PRIO_SHIFT	5
++#define BRCMF_TXPOST_W1_PRIO_MASK	0x7
++#define BRCMF_TXPOST_W1_COPY_SHIFT	8
++#define BRCMF_TXPOST_W1_FLAGS_SHIFT	9
++#define BRCMF_TXPOST_W1_FLAGS_MASK	0x7f
++#define BRCMF_TXPOST_W1_HLEN_SHIFT	16
++#define BRCMF_TXPOST_W7_INFO_SHIFT	16
++#define BRCMF_TXPOST_W7_INFO_MASK	0xf
++#define BRCMF_TXPOST_W7_FLOWOVRD_SHIFT	20
++#define BRCMF_TXPOST_W7_FLOWOVRD_MASK	0xfff
++
++/* ---- RxCompletion CWI (hwa_rxcple_cwi_t) ----
++ * word0 = ifid[0:4] | flags[5:7] | data_offset[8:15] | data_len[16:31]
++ * word1 = host_pktid
++ */
++#define BRCMF_RXCPL_W0_IFID_SHIFT	0
++#define BRCMF_RXCPL_W0_IFID_MASK	0x1f
++#define BRCMF_RXCPL_W0_FLAGS_SHIFT	5
++#define BRCMF_RXCPL_W0_FLAGS_MASK	0x7
++#define BRCMF_RXCPL_W0_OFFSET_SHIFT	8
++#define BRCMF_RXCPL_W0_OFFSET_MASK	0xff
++#define BRCMF_RXCPL_W0_LEN_SHIFT	16
++#define BRCMF_RXCPL_W0_LEN_MASK		0xffff
++
++/* ---- TxCompletion CWI (hwa_txcple_cwi_t) ----
++ * word0 = host_pktid
++ * word1 = flow_ring_id[0:15] | if_id[16:23]
++ */
++#define BRCMF_TXCPL_W1_FLOWRING_MASK	0xffff
++#define BRCMF_TXCPL_W1_IFID_SHIFT	16
++#define BRCMF_TXCPL_W1_IFID_MASK	0xff
++
++/* Parameters for one TxPost item (fields pulled from the skb + flowring). */
++struct brcmf_cwi_txpost {
++	u32		pktid;
++	u8		ifid;
++	u8		prio;		/* 0-7 */
++	u8		copy;		/* COPY-as-is bit */
++	u8		flags;		/* 7-bit msgbuf tx flags */
++	u16		data_buf_hlen;	/* buffer length */
++	u64		dma;		/* data_buf_haddr64 */
++	const u8	*eth_hdr;	/* raw 14B L2 header (DA+SA+ethertype) -> eth_sada+eth_type;
++					 * copied verbatim like stock bcopy() to keep ethertype in
++					 * network byte order. info/flowid_override are left 0. */
++};
++
++/* Decoded completion results. */
++struct brcmf_cwi_txcpl {
++	u32	pktid;
++	u16	flow_ring_id;
++	u8	if_id;
++};
++
++struct brcmf_cwi_rxcpl {
++	u32	pktid;
++	u16	data_len;
++	u8	data_offset;
++	u8	ifid;
++	u8	flags;
++};
++
++/* --- TX ring producers --- */
++size_t brcmf_cwi_txpost_write(void *slot, const struct brcmf_cwi_txpost *p);
++size_t brcmf_cwi_rxpost_write(void *slot, u32 pktid, u64 dma);
++
++/* --- completion ring consumers --- */
++void brcmf_cwi_txcpl_read(const void *slot, struct brcmf_cwi_txcpl *out);
++void brcmf_cwi_rxcpl_read(const void *slot, struct brcmf_cwi_rxcpl *out);
++
++/* --- DHDHDR: Ethernet II -> 802.3 + LLC/SNAP, in place (needs 8B headroom) --- */
++#define BRCMF_ETH_HLEN			14
++#define BRCMF_DHDHDR_EXTRA		8
++#define BRCMF_DHDHDR_LLC_DSAP		0xAA
++#define BRCMF_DHDHDR_LLC_SSAP		0xAA
++#define BRCMF_DHDHDR_LLC_CTRL		0x03
++#define BRCMF_DHDHDR_ETH_IPX		0x8137
++#define BRCMF_DHDHDR_ETH_82F3		0x82f3
++#define BRCMF_DHDHDR_OUI_BTUNNEL_B2	0xf8
++size_t brcmf_dhdhdr_build(u8 *data, size_t len, u8 **new_data);
++
++#endif /* BRCMFMAC_CWI_H */
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/btcoex.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/btcoex.c
+@@ -454,6 +454,15 @@ int brcmf_btcoex_set_mode(struct brcmf_c
+ 	struct brcmf_btcoex_info *btci = cfg->btcoex;
+ 	struct brcmf_if *ifp = brcmf_get_ifp(cfg->pub, 0);
+ 
++	/* BT coex may be absent: on the BCA/43684 AX6000 path brcmf_link_down()
++	 * (from brcmf_netdev_stop during a failed/racing AP bring-up) can reach
++	 * here before brcmf_btcoex_attach() has set cfg->btcoex, or after detach.
++	 * Dereferencing a NULL btci (btci->bt_state) is a kernel Oops that panics
++	 * and reboots the router (task #53, seen live: PID hostapd, DABT @0x34).
++	 * No btcoex context -> there is nothing to (un)boost, so no-op. */
++	if (!btci || !ifp)
++		return 0;
++
+ 	switch (mode) {
+ 	case BRCMF_BTCOEX_DISABLED:
+ 		brcmf_dbg(INFO, "DHCP session starts\n");
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+@@ -108,6 +108,11 @@ struct brcmf_bus_ops {
+ 	void (*debugfs_create)(struct device *dev);
+ 	int (*reset)(struct device *dev);
+ 	void (*remove)(struct device *dev);
++	/* AX6000/BCA HWA data-path: the 43684 fw drives RxPost through
++	 * WLC_E_HWA_EVENT (181) - it asks the host WHEN to (re)post RX buffers to
++	 * its HWA block. The bus layer (pcie) replays the RxPost DB1_2 doorbell in
++	 * response. reason = WLC_E_HWA_RX_{STOP,POST,REINIT,STOP_REFILL}. */
++	void (*hwa_rxpost_event)(struct device *dev, u32 reason);
+ };
+ 
+ 
+@@ -130,6 +135,7 @@ struct brcmf_bus_msgbuf {
+ 	u16 max_flowrings;
+ 	u16 max_submissionrings;
+ 	u16 max_completionrings;
++	bool bca_ipc;			/* BCM43684 BCA PCIE-IPC: CWI64 items + DHDHDR */
+ };
+ 
+ 
+@@ -240,6 +246,13 @@ void brcmf_bus_wowl_config(struct brcmf_
+ 		bus->ops->wowl_config(bus->dev, enabled);
+ }
+ 
++static inline
++void brcmf_bus_hwa_rxpost_event(struct brcmf_bus *bus, u32 reason)
++{
++	if (bus->ops->hwa_rxpost_event)
++		bus->ops->hwa_rxpost_event(bus->dev, reason);
++}
++
+ static inline size_t brcmf_bus_get_ramsize(struct brcmf_bus *bus)
+ {
+ 	if (!bus->ops->get_ramsize)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -3175,6 +3175,20 @@ brcmf_cfg80211_get_station(struct wiphy
+ 	sinfo->filled = BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
+ 	sinfo->inactive_time = le32_to_cpu(sta_info_le.idle) * 1000;
+ 	sta_flags = le32_to_cpu(sta_info_le.flags);
++
++	/* What this firmware actually returns - printed ONCE per association.
++	 * Without it there is no telling whether missing MCS/RSSI means a flag that
++	 * does not match, or a struct layout that drifted; both look identical
++	 * (iw shows only inactive_time). */
++	if (!ifp->vif->sta_info_logged) {
++		ifp->vif->sta_info_logged = true;
++		brcmf_err("sta_info: ver=%u len=%u flags=0x%08x (SCBSTATS=%s) tx_rate=%u rx_rate=%u\n",
++			  le16_to_cpu(sta_info_le.ver),
++			  le16_to_cpu(sta_info_le.len), sta_flags,
++			  (sta_flags & BRCMF_STA_SCBSTATS) ? "tak" : "NIE",
++			  le32_to_cpu(sta_info_le.tx_rate),
++			  le32_to_cpu(sta_info_le.rx_rate));
++	}
+ 	brcmf_convert_sta_flags(sta_flags, sinfo);
+ 	sinfo->sta_flags.mask |= BIT(NL80211_STA_FLAG_TDLS_PEER);
+ 	if (is_tdls_peer)
+@@ -3186,7 +3200,16 @@ brcmf_cfg80211_get_station(struct wiphy
+ 		sinfo->connected_time = le32_to_cpu(sta_info_le.in);
+ 		brcmf_fill_bss_param(ifp, sinfo);
+ 	}
+-	if (sta_flags & BRCMF_STA_SCBSTATS) {
++	/* Gate relaxed (2026-08-10). This firmware does NOT set SCBSTATS
++	 * ("per STA debug stats"), which dropped the whole block: TX/RX rate,
++	 * per-antenna RSSI, retry counters. The side effect was severe -
++	 * `iw station dump` returned only inactive_time, so there was no way to
++	 * tell "the firmware sends at a low MCS and retries" from "frames never
++	 * reach the air at all", and those need completely different fixes. tx_rate/
++	 * rx_rate/rssi exist from ver >= 3 regardless of that flag, so
++	 * so we read them whenever the struct declares a high enough version. */
++	if ((sta_flags & BRCMF_STA_SCBSTATS) ||
++	    le16_to_cpu(sta_info_le.ver) >= 3) {
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
+ 		sinfo->tx_failed = le32_to_cpu(sta_info_le.tx_failures);
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
+@@ -3211,6 +3234,16 @@ brcmf_cfg80211_get_station(struct wiphy
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES);
+ 			sinfo->rx_bytes = le64_to_cpu(sta_info_le.rx_tot_bytes);
+ 		}
++		/* MPDU retry counter. Mainline never fills it in, even though nl80211
++		 * has a field for it and the firmware knows the count. This is EXACTLY the
++		 * datum that separates "we transmit at a low MCS and every frame goes out
++		 * several times" from "frames never reach the air" - without it both
++		 * hypotheses look identical from the host side. */
++		if (le16_to_cpu(sta_info_le.ver) >= 5) {
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
++			sinfo->tx_retries =
++				le32_to_cpu(sta_info_le.tx_pkts_retry_cnt);
++		}
+ 		for (i = 0; i < BRCMF_ANT_MAX; i++) {
+ 			if (sta_info_le.rssi[i] == 0 ||
+ 			    sta_info_le.rx_lastpkt_rssi[i] == 0)
+@@ -5318,6 +5351,29 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			goto exit;
+ 		}
+ 
++		/* BCA firmware, as its bring-up left it: multicast and broadcast
++		 * go to the host, the firmware reorders A-MPDUs itself (the IPC
++		 * data path does no host reordering), no packet chaining, and the
++		 * bridging features off (client isolation comes from change_bss).
++		 * The bring-up also forced promiscuous mode and turned the
++		 * firmware's cut-through path (cfp) off, chasing EAPOL frames that
++		 * never reached the host; the real cause was the LLC/SNAP header of
++		 * brcmf_msgbuf_txflow(). A client works without promiscuous mode,
++		 * and the 17.10.188 firmware refuses cfp 0 anyway.
++		 */
++		if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++			if (brcmf_fil_bsscfg_int_set(ifp, "allmulti", 1))
++				bphy_err(drvr, "AP bsscfg allmulti failed (non-fatal)\n");
++			if (brcmf_fil_iovar_int_set(ifp, "allmulti", 1))
++				bphy_err(drvr, "AP allmulti failed (non-fatal)\n");
++			(void)brcmf_fil_iovar_int_set(ifp, "pktc", 0);
++			(void)brcmf_fil_iovar_int_set(ifp, "ampdu_hostreorder", 0);
++			(void)brcmf_fil_iovar_int_set(ifp, "ap_isolate", 0);
++			(void)brcmf_fil_bsscfg_int_set(ifp, "wmf_bss_enable", 0);
++			(void)brcmf_fil_iovar_int_set(ifp, "wet", 0);
++			(void)brcmf_fil_iovar_int_set(ifp, "dwds", 0);
++		}
++
+ 		brcmf_dbg(TRACE, "AP mode configuration complete\n");
+ 	} else if (dev_role == NL80211_IFTYPE_P2P_GO) {
+ 		err = brcmf_fil_iovar_int_set(ifp, "chanspec", chanspec);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -253,6 +253,9 @@ struct brcmf_cfg80211_vif {
+ 	s32 cqm_rssi_low;
+ 	s32 cqm_rssi_high;
+ 	s32 cqm_rssi_last;
++	/* one-shot dump of what the firmware really returns in sta_info -
++	 * zob. brcmf_cfg80211_get_station() */
++	bool sta_info_logged;
+ };
+ 
+ /* association inform */
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
+@@ -195,7 +195,12 @@ static int brcmf_c_process_clm_blob(stru
+ 				    "clmload", "clmload_status");
+ 
+ 	release_firmware(fw);
+-	return err;
++	/* CLM blob is optional (BCM43684 fw has built-in CLM). A spurious blob from
++	 * the fw-loader sysfs fallback can be rejected by the fw; don't abort attach. */
++	if (err)
++		brcmf_info("clm_blob download failed (%d); continuing (fw has built-in CLM)\n",
++			   err);
++	return 0;
+ }
+ 
+ static int brcmf_c_process_txcap_blob(struct brcmf_if *ifp)
+@@ -218,7 +223,13 @@ static int brcmf_c_process_txcap_blob(st
+ 				    "txcapload", "txcapload_status");
+ 
+ 	release_firmware(fw);
+-	return err;
++	/* TxCap blob is optional (BCM43684 fw has built-in txcap). A spurious blob
++	 * from the fw-loader sysfs fallback is rejected by the fw (BCME -23); this
++	 * must not abort attach (was the cause of the nondeterministic no-wiphy). */
++	if (err)
++		brcmf_info("txcap_blob download failed (%d); continuing (fw has built-in txcap)\n",
++			   err);
++	return 0;
+ }
+ 
+ int brcmf_c_set_cur_etheraddr(struct brcmf_if *ifp, const u8 *addr)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -717,10 +717,24 @@ static int brcmf_net_mon_open(struct net
+ 		return -EEXIST;
+ 	}
+ 
++	/* 3 = promisc+ctrl+radiotap (mainline default). If the fdap fw rejects it
++	 * (dmesg "BRCMF_C_SET_MONITOR error"), fall back to 1 (bcmdhd stock uses
++	 * WLC_SET_MONITOR=1). task #53. */
+ 	monitor = 3;
+ 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
+-	if (err)
+-		bphy_err(drvr, "BRCMF_C_SET_MONITOR error (%d)\n", err);
++	if (err) {
++		bphy_err(drvr, "BRCMF_C_SET_MONITOR=3 error (%d), retrying =1\n",
++			 err);
++		monitor = 1;
++		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
++		if (err)
++			bphy_err(drvr, "BRCMF_C_SET_MONITOR=1 error (%d)\n", err);
++	}
++	/* Stop the fw hopping channels while sniffing (bcmdhd dhd_linux.c does this
++	 * on monitor enter). Non-fatal if the iovar is unknown - we also set the
++	 * channel from userspace. */
++	if (!err)
++		(void)brcmf_fil_iovar_int_set(ifp, "scansuppress", 1);
+ 
+ 	return err;
+ }
+@@ -734,6 +748,7 @@ static int brcmf_net_mon_stop(struct net
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
++	(void)brcmf_fil_iovar_int_set(ifp, "scansuppress", 0);
+ 	monitor = 0;
+ 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR, monitor);
+ 	if (err)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+@@ -295,6 +295,24 @@ void brcmf_feat_attach(struct brcmf_pub
+ 	s32 err;
+ 
+ 	brcmf_feat_firmware_capabilities(ifp);
++
++	/* AX6000/BCM43684 (task #53): the fdap WLTEST fw does NOT list "monitor"/
++	 * "rtap" in its "cap" iovar string, so brcmf_feat_firmware_capabilities()
++	 * leaves MONITOR* clear and cfg80211 rejects a monitor vif with -95. But
++	 * the whole host-side monitor path IS present (brcmf_mon_add_vif,
++	 * BRCMF_C_SET_MONITOR, msgbuf FRAME_802_11 -> mon_if -> brcmf_netif_mon_rx)
++	 * and the fw supports WLC_SET_MONITOR. Force-enable so we can capture raw
++	 * 802.11 RX - the DECISIVE test of whether the a0 silicon delivers radio-RX
++	 * data to the host ring at all (RXCPL fw_w / DIAG rxcpl flags=0x2 len>20).
++	 * FMT_HW_RX_HDR: fdap prepends a wlc_d11rxhdr that brcmf_netif_mon_rx strips
++	 * (core.c:433); if frames look shifted in tcpdump, drop this bit for a plain
++	 * radiotap header instead. */
++	if (drvr->bus_if->chip == BRCM_CC_43684_CHIP_ID) {
++		ifp->drvr->feat_flags |= BIT(BRCMF_FEAT_MONITOR);
++		ifp->drvr->feat_flags |= BIT(BRCMF_FEAT_MONITOR_FLAG);
++		ifp->drvr->feat_flags |= BIT(BRCMF_FEAT_MONITOR_FMT_HW_RX_HDR);
++	}
++
+ 	memset(&gscan_cfg, 0, sizeof(gscan_cfg));
+ 	if (drvr->bus_if->chip != BRCM_CC_43430_CHIP_ID &&
+ 	    drvr->bus_if->chip != BRCM_CC_4345_CHIP_ID &&
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
+@@ -455,6 +455,13 @@ int brcmf_fweh_activate_events(struct br
+ 	brcmf_dbg(EVENT, "enable event IF\n");
+ 	setbit(fweh->event_mask, BRCMF_E_IF);
+ 
++	/* AX6000/BCA: mark WLC_E_HWA_EVENT (181) in our mask. It has no brcmfmac
++	 * handler (we service it directly in brcmf_fweh_process_event) so the loop
++	 * above skips it, and the fw only emits events the host subscribed to.
++	 * BCA num_event_codes=212 so bit 181 fits the mask; guard for other vids. */
++	if (181 < fweh->num_event_codes)
++		setbit(fweh->event_mask, 181);
++
+ 	/* allow per-vendor method to activate firmware events */
+ 	if (!brcmf_fwvid_activate_events(ifp))
+ 		return 0;
+@@ -463,6 +470,68 @@ int brcmf_fweh_activate_events(struct br
+ 				       fweh->event_mask_len);
+ 	if (err)
+ 		bphy_err(fweh->drvr, "Set event_msgs error (%d)\n", err);
++
++	/* The base "event_msgs" iovar only covers events 0..127 (the fw reads a
++	 * fixed WL_EVENTING_MASK_LEN=16 byte mask from it), so the setbit(181)
++	 * above never reaches the fw - which is why the 43684 stayed silent and
++	 * never asked us to post RxPost (task #53). Events > 127 must be enabled
++	 * through the "event_msgs_ext" iovar. Mainline brcmfmac never needed it
++	 * (all its events are < 128); WLC_E_HWA_EVENT=181 is the first. Format is
++	 * GPL eventmsgs_ext_t { u8 ver, command, len, maxgetsize; u8 mask[]; }
++	 * (dhd_linux.c ~l.12358): ver=EVENTMSGS_VER=1, command=EVENTMSGS_SET_MASK=3,
++	 * len=mask bytes, then the same mask (already carrying bit 181). Failure is
++	 * non-fatal - it only disables the HWA RX path, not normal wifi. */
++	pr_err("brcmf HWA-DIAG: activate_events num_event_codes=%u mask_len=%u (181<n? %d)\n",
++	       fweh->num_event_codes, fweh->event_mask_len,
++	       181 < fweh->num_event_codes);
++
++	if (181 < fweh->num_event_codes) {
++		u32 extlen = 4 + fweh->event_mask_len;
++		u8 *ext = kzalloc(extlen, GFP_KERNEL);
++		u8 *rb;
++
++		if (ext) {
++			int ext_err;
++
++			ext[0] = 1;			/* ver = EVENTMSGS_VER    */
++			ext[1] = 3;			/* command = SET_MASK      */
++			ext[2] = fweh->event_mask_len;	/* len = mask byte count   */
++			ext[3] = 0;			/* maxgetsize (set: unused) */
++			memcpy(ext + 4, fweh->event_mask, fweh->event_mask_len);
++
++			ext_err = brcmf_fil_iovar_data_set(ifp, "event_msgs_ext",
++							   ext, extlen);
++			pr_err("brcmf HWA-DIAG: event_msgs_ext SET len=%u ret=%d\n",
++			       fweh->event_mask_len, ext_err);
++			kfree(ext);
++		}
++
++		/* c35 DIAG (task #53): read the ext mask back to settle whether the
++		 * fw actually enabled event 181. GET event_msgs_ext then test bit 181
++		 * (byte 22, bit 5) in the returned mask. bit181=1 but fw still silent
++		 * => emission is gated deeper (Runner/DoR), not a subscription bug;
++		 * bit181=0 => the SET format/len is wrong and must be fixed. */
++		rb = kzalloc(4 + fweh->event_mask_len, GFP_KERNEL);
++		if (rb) {
++			int rberr;
++
++			rb[0] = 1;			/* ver               */
++			rb[1] = 0;			/* command = NONE (get) */
++			rb[2] = fweh->event_mask_len;	/* len               */
++			rb[3] = fweh->event_mask_len;	/* maxgetsize        */
++			rberr = brcmf_fil_iovar_data_get(ifp, "event_msgs_ext",
++							 rb, 4 + fweh->event_mask_len);
++			if (rberr)
++				pr_err("brcmf HWA-DIAG: event_msgs_ext GET err=%d (fw has no ext?)\n",
++				       rberr);
++			else
++				pr_err("brcmf HWA-DIAG: event_msgs_ext readback ver=%u len=%u bit181=%u (byte22=0x%02x)\n",
++				       rb[0], rb[2], (rb[4 + 22] >> 5) & 1,
++				       rb[4 + 22]);
++			kfree(rb);
++		}
++	}
++
+ 	return err;
+ }
+ 
+@@ -492,6 +561,29 @@ void brcmf_fweh_process_event(struct brc
+ 	datalen = get_unaligned_be32(&event_packet->msg.datalen);
+ 	data = &event_packet[1];
+ 
++	/* AX6000/BCA HWA data-path (task #53): the 43684 fw drives its HWA RxPost
++	 * via WLC_E_HWA_EVENT (181). That code is outside brcmfmac's event enum and
++	 * has no registered handler, so the generic checks below would drop it
++	 * (fwevt_idx >= num_event_codes, or no evt_handler). Service it right here,
++	 * before those drops: hand the STOP/POST reason to the bus (pcie) layer,
++	 * which replays the RxPost DB1_2 doorbell the HWA is waiting for. */
++	if (fwevt_idx == 181 /* WLC_E_HWA_EVENT */) {
++		brcmf_bus_hwa_rxpost_event(drvr->bus_if,
++			get_unaligned_be32(&event_packet->msg.reason));
++		return;
++	}
++
++	/* There was a pr_err here on EVERY firmware event ("FWEH-DIAG evt=..."), added
++	 * during task #53 to settle whether ASSOC_IND was being dropped by the
++	 * length check. It did its job and was REMOVED 2026-08-09: this function is
++	 * called from the RX path, and on a 115200 serial console one printk is
++	 * a synchronous ~17 ms write blocking the only data thread. Exactly that
++	 * mechanism (in msgbuf/pcie instead) cost 60% packet loss - see
++	 * docs/WIFI-BCA-IPC-KONKLUZJE.md, section 2026-08-09. For debugging use
++	 * brcmf_dbg(EVENT, ...), which compiles to nothing without BRCMF_DEBUG. */
++	brcmf_dbg(EVENT, "evt=%u datalen=%u pkt=%u\n",
++		  fwevt_idx, datalen, packet_len);
++
+ 	if (fwevt_idx >= fweh->num_event_codes)
+ 		return;
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -19,6 +19,7 @@
+ #include "debug.h"
+ #include "proto.h"
+ #include "msgbuf.h"
++#include "brcmf_cwi.h"
+ #include "commonring.h"
+ #include "flowring.h"
+ #include "bus.h"
+@@ -47,6 +48,18 @@
+ #define MSGBUF_TYPE_RX_CMPLT			0x12
+ #define MSGBUF_TYPE_LPBK_DMAXFER		0x13
+ #define MSGBUF_TYPE_LPBK_DMAXFER_CMPLT		0x14
++/* BCA/HWA (BCM43684, task #53): configure a D2H completion ring's soft doorbell
++ * so the fw's HWA delivers client RX/TX completions. Values from GPL bcmmsgbuf.h
++ * (MSG_TYPE_D2H_RING_CONFIG=0x20, D2H_RING_CONFIG_SUBTYPE_SOFT_DOORBELL=1). */
++#define MSGBUF_TYPE_D2H_RING_CONFIG		0x20
++#define MSGBUF_D2H_RING_CFG_SOFT_DOORBELL	1
++/* TXPOST work-item type (tx_flowring_create_request_t.item_type == brcmfmac's
++ * msgbuf_tx_flowring_create_req.if_flags byte). The BCA/HWA 43684 fw uses CWI64
++ * (32-byte) TXPOST items and rejects a flowring create advertising the legacy
++ * WI64 type (0) with BCMPCIE_BADOPTION (code 3). GPL bcmmsgbuf.h + dhd_msgbuf.c
++ * l.2567 (type = MSGBUF_WI_CWI64 for HWA TxPost). */
++#define BRCMF_MSGBUF_WI_CWI64			2
++#define BRCMF_HWA_DB_BUFSZ			64
+ 
+ #define NR_TX_PKTIDS				2048
+ #define NR_RX_PKTIDS				1024
+@@ -228,6 +241,7 @@ struct brcmf_msgbuf_work_item {
+ 
+ struct brcmf_msgbuf {
+ 	struct brcmf_pub *drvr;
++	bool bca_ipc;			/* BCM43684 BCA PCIE-IPC: CWI64 items + DHDHDR */
+ 
+ 	struct brcmf_commonring **commonrings;
+ 	struct brcmf_commonring **flowrings;
+@@ -251,6 +265,9 @@ struct brcmf_msgbuf {
+ 	dma_addr_t ioctbuf_handle;
+ 	u32 ioctbuf_phys_hi;
+ 	u32 ioctbuf_phys_lo;
++	/* BCA/HWA: throwaway coherent target for the D2H soft doorbell (task #53). */
++	void *hwa_db_buf;
++	dma_addr_t hwa_db_handle;
+ 	int ioctl_resp_status;
+ 	u32 ioctl_resp_ret_len;
+ 	u32 ioctl_resp_pktid;
+@@ -273,6 +290,21 @@ struct brcmf_msgbuf {
+ 	struct work_struct flowring_work;
+ 	spinlock_t flowring_work_lock;
+ 	struct list_head work_queue;
++
++	/* Data-path counters (2026-08-10). Why: downloading a file FROM THE ROUTER
++	 * over WiFi gives ~0.4 Mbit/s at 17.5% TCP retransmissions, while ping
++	 * over the same link loses 0%, and a UDP blast pushes 15-20k pps
++	 * without dropping one. That cannot be settled by arithmetic - we have to
++	 * know whether the dongle RECEIVES everything we hand it, and returns
++	 * a completion for every frame. The tx_submitted - tx_completed gap is
++	 * exactly that answer. Exposed in debugfs: msgbuf_stats. */
++	u64 tx_submitted;	/* work items written to a flowring */
++	u64 tx_completed;	/* TxCompletions received from the dongle */
++	u64 tx_cloned;		/* cloned skbs (the TCP retransmit queue) */
++	u64 tx_nonlinear;	/* skb with frags - must be 0, SG is disabled */
++	u64 tx_cow_fail;	/* skb_cow_head() failed -> frame dropped */
++	u64 tx_no_pktid;	/* pktid pool exhausted */
++	u64 rx_completed;	/* RxCompletions received */
+ };
+ 
+ struct brcmf_msgbuf_pktid {
+@@ -490,6 +522,89 @@ static void brcmf_msgbuf_ioctl_resp_wake
+ }
+ 
+ 
++/* D2H ring config (soft doorbell). 40 bytes = control-submit ring item size.
++ * Layout matches GPL ring_config_req_t + bcmpcie_soft_doorbell_t (bcmmsgbuf.h). */
++struct msgbuf_ring_config_req {
++	struct msgbuf_common_hdr	msg;
++	__le16				subtype;
++	__le16				ring_id;
++	__le32				rsvd0;
++	__le32				db_value;
++	__le32				rsvd1;
++	struct msgbuf_buf_addr		db_haddr;
++	__le16				db_items;
++	__le16				db_msecs;
++	__le32				rsvd2;
++};
++
++/* BCA/HWA (BCM43684, task #53): point each D2H completion ring's "soft doorbell"
++ * at a host address we own. The 43684 fw delivers client RX/TX frames via HWA
++ * completion rings and, unconfigured, signals them to a no-op default value
++ * (0x12345679) -> the host never sees them (AP beacons but clients cannot
++ * associate). We give the fw a throwaway coherent host buffer (we do NOT read
++ * it - the poll worker picks completions off the rings) so the fw stops using
++ * its default and starts delivering. Mirrors stock
++ * dhd_msgbuf_ring_config_d2h_soft_doorbell (impl51 dhd_msgbuf.c l.8335); ring_id
++ * 2/3/4 = D2H CONTROL/TX/RX_COMPLETE (fw global ring numbering, bcmpcie.h). */
++void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr)
++{
++	static const u16 d2h_rings[] = {
++		BRCMF_D2H_MSGRING_CONTROL_COMPLETE,
++		BRCMF_D2H_MSGRING_TX_COMPLETE,
++		BRCMF_D2H_MSGRING_RX_COMPLETE,
++	};
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	struct brcmf_commonring *commonring;
++	struct msgbuf_ring_config_req *req;
++	void *ret_ptr;
++	u32 hi, lo;
++	unsigned int i;
++
++	if (!msgbuf->bca_ipc)
++		return;
++
++	if (!msgbuf->hwa_db_buf) {
++		msgbuf->hwa_db_buf = dma_alloc_coherent(drvr->bus_if->dev,
++			BRCMF_HWA_DB_BUFSZ, &msgbuf->hwa_db_handle, GFP_KERNEL);
++		if (!msgbuf->hwa_db_buf)
++			return;
++		/* zero so the rx_trigger "hwa_db WRITTEN" DIAG only fires if the fw
++		 * actually writes our doorbell value (proves the config took effect). */
++		memset(msgbuf->hwa_db_buf, 0, BRCMF_HWA_DB_BUFSZ);
++	}
++	hi = upper_32_bits(msgbuf->hwa_db_handle);
++	lo = lower_32_bits(msgbuf->hwa_db_handle);
++
++	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
++	for (i = 0; i < ARRAY_SIZE(d2h_rings); i++) {
++		brcmf_commonring_lock(commonring);
++		ret_ptr = brcmf_commonring_reserve_for_write(commonring);
++		if (!ret_ptr) {
++			brcmf_commonring_unlock(commonring);
++			bphy_err(drvr, "no ring space for soft-doorbell config\n");
++			return;
++		}
++		req = (struct msgbuf_ring_config_req *)ret_ptr;
++		memset(req, 0, sizeof(*req));
++		req->msg.msgtype = MSGBUF_TYPE_D2H_RING_CONFIG;
++		req->msg.ifidx = 0;
++		req->msg.request_id = cpu_to_le32(BRCMF_IOCTL_REQ_PKTID);
++		req->subtype = cpu_to_le16(MSGBUF_D2H_RING_CFG_SOFT_DOORBELL);
++		req->ring_id = cpu_to_le16(d2h_rings[i]);
++		req->db_value = cpu_to_le32(0x1 + i);
++		req->db_haddr.low_addr = cpu_to_le32(lo);
++		req->db_haddr.high_addr = cpu_to_le32(hi);
++		req->db_items = cpu_to_le16(1);
++		req->db_msecs = cpu_to_le16(0);
++		brcmf_commonring_write_complete(commonring);
++		brcmf_commonring_unlock(commonring);
++	}
++	bphy_err(drvr,
++		 "HWA: soft-doorbell config sent for %u D2H rings (db 0x%08x_%08x)\n",
++		 (u32)ARRAY_SIZE(d2h_rings), hi, lo);
++}
++
++
+ static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
+ 				   uint cmd, void *buf, uint len, int *fwerr)
+ {
+@@ -545,6 +660,12 @@ static void brcmf_msgbuf_rxreorder(struc
+ {
+ }
+ 
++/* TxFlowring work-item size: 32B CWI64 TxPost on the BCA path, else legacy 48B. */
++static inline u16 brcmf_msgbuf_txflow_itemsize(struct brcmf_msgbuf *msgbuf)
++{
++	return msgbuf->bca_ipc ? BRCMF_TXPOST_CWI64_BYTES : BRCMF_H2D_TXFLOWRING_ITEMSIZE;
++}
++
+ static void
+ brcmf_msgbuf_remove_flowring(struct brcmf_msgbuf *msgbuf, u16 flowid)
+ {
+@@ -553,7 +674,7 @@ brcmf_msgbuf_remove_flowring(struct brcm
+ 
+ 	brcmf_dbg(MSGBUF, "Removing flowring %d\n", flowid);
+ 
+-	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
++	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * brcmf_msgbuf_txflow_itemsize(msgbuf);
+ 	dma_buf = msgbuf->flowrings[flowid]->buf_addr;
+ 	dma_free_coherent(msgbuf->drvr->bus_if->dev, dma_sz, dma_buf,
+ 			  msgbuf->flowring_dma_handle[flowid]);
+@@ -617,7 +738,7 @@ brcmf_msgbuf_flowring_create_worker(stru
+ 	int err;
+ 
+ 	flowid = work->flowid;
+-	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * BRCMF_H2D_TXFLOWRING_ITEMSIZE;
++	dma_sz = BRCMF_H2D_TXFLOWRING_MAX_ITEM * brcmf_msgbuf_txflow_itemsize(msgbuf);
+ 	dma_buf = dma_alloc_coherent(msgbuf->drvr->bus_if->dev, dma_sz,
+ 				     &msgbuf->flowring_dma_handle[flowid],
+ 				     GFP_KERNEL);
+@@ -629,7 +750,7 @@ brcmf_msgbuf_flowring_create_worker(stru
+ 
+ 	brcmf_commonring_config(msgbuf->flowrings[flowid],
+ 				BRCMF_H2D_TXFLOWRING_MAX_ITEM,
+-				BRCMF_H2D_TXFLOWRING_ITEMSIZE, dma_buf);
++				brcmf_msgbuf_txflow_itemsize(msgbuf), dma_buf);
+ 
+ 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+ 	brcmf_commonring_lock(commonring);
+@@ -654,7 +775,19 @@ brcmf_msgbuf_flowring_create_worker(stru
+ 	create->flow_ring_addr.high_addr = cpu_to_le32(address >> 32);
+ 	create->flow_ring_addr.low_addr = cpu_to_le32(address & 0xffffffff);
+ 	create->max_items = cpu_to_le16(BRCMF_H2D_TXFLOWRING_MAX_ITEM);
+-	create->len_item = cpu_to_le16(BRCMF_H2D_TXFLOWRING_ITEMSIZE);
++	create->len_item = cpu_to_le16(brcmf_msgbuf_txflow_itemsize(msgbuf));
++
++	if (msgbuf->bca_ipc) {
++		/* if_flags overlaps tx_flowring_create_request_t.item_type: the BCA/HWA
++		 * fw needs CWI64 (2) TXPOST work items, not the legacy WI64 (0), else it
++		 * rejects the create with BCMPCIE_BADOPTION (code 3). The reserved ring
++		 * slot is not zeroed, so also clear tc/priority/int_vector (stale data
++		 * would otherwise be parsed as bogus flowring options). */
++		create->if_flags = BRCMF_MSGBUF_WI_CWI64;
++		create->tc = 0;
++		create->priority = 0;
++		create->int_vector = cpu_to_le16(0);
++	}
+ 
+ 	brcmf_dbg(MSGBUF, "Send Flow Create Req flow ID %d for peer %pM prio %d ifindex %d\n",
+ 		  flowid, work->da, create->tid, work->ifidx);
+@@ -685,6 +818,31 @@ static void brcmf_msgbuf_flowring_worker
+ }
+ 
+ 
++/* Which priority to pick a flowring by.
++ *
++ * brcmfmac keeps one flowring per (destination, WMM access category), and
++ * core.c classifies every frame by DSCP, so a station normally ends up with up
++ * to four rings. On the BCA/43684 firmware only the BE ring is ever created:
++ * FLOW_RING_CREATE for any other FIFO comes back "code 1" and the ring is torn
++ * down again - but the frames that were already queued into it are gone, and
++ * the next frame with that priority starts the whole create-fail-remove cycle
++ * over. HW-observed 2026-08-09 during a plain HTTP download: rings for FIFO
++ * 1/2/3 sat at rp=0 while wp climbed past 200 and 390. Every one of those
++ * frames is a hole in the TCP stream, which is why the router's own stack
++ * reported 4948 retransmissions out of 46586 segments (10.6%) and the transfer
++ * crawled at ~700 kbit/s while the link itself pinged clean.
++ *
++ * Until the create request is understood (it is almost certainly a field we
++ * encode wrong for non-BE rings, the same way item_type was wrong before),
++ * put everything on BE. That costs WMM prioritisation - which was not working
++ * anyway, it was silently dropping the prioritised traffic.
++ */
++static inline u8 brcmf_msgbuf_txprio(struct brcmf_msgbuf *msgbuf,
++				     struct sk_buff *skb)
++{
++	return msgbuf->bca_ipc ? 0 : skb->priority;
++}
++
+ static u32 brcmf_msgbuf_flowring_create(struct brcmf_msgbuf *msgbuf, int ifidx,
+ 					struct sk_buff *skb)
+ {
+@@ -698,7 +856,7 @@ static u32 brcmf_msgbuf_flowring_create(
+ 		return BRCMF_FLOWRING_INVALID_ID;
+ 
+ 	flowid = brcmf_flowring_create(msgbuf->flow, eh->h_dest,
+-				       skb->priority, ifidx);
++				       brcmf_msgbuf_txprio(msgbuf, skb), ifidx);
+ 	if (flowid == BRCMF_FLOWRING_INVALID_ID) {
+ 		kfree(create);
+ 		return flowid;
+@@ -730,6 +888,8 @@ static void brcmf_msgbuf_txflow(struct b
+ 	u32 pktid;
+ 	struct msgbuf_tx_msghdr *tx_msghdr;
+ 	u64 address;
++	u8 eth_hdr_save[ETH_HLEN];
++	u16 dma_offset;
+ 
+ 	commonring = msgbuf->flowrings[flowid];
+ 	if (!brcmf_commonring_write_available(commonring))
+@@ -746,9 +906,86 @@ static void brcmf_msgbuf_txflow(struct b
+ 			break;
+ 		}
+ 		skb_orphan(skb);
++
++		/* *** DHDHDR: put LLC/SNAP right in front of the TxPost data buffer ***
++		 *
++		 * ROOT CAUSE FIX (2026-08-08), derived from an over-the-air capture of
++		 * our own EAPOL M1 plus stock GPL (dhd_msgbuf.c:5755
++		 * "Dongle requests DHD to insert LLCSNAP" ->
++		 *  dhd_prot_insert_llcsnap(pkthdr, pkthdr - DOT11_LLC_SNAP_HDR_LEN,...)).
++		 *
++		 * The TxPost data buffer is DMA-mapped at skb->data + ETH_HLEN (the
++		 * payload). The dongle emits the 8 bytes IMMEDIATELY BEFORE that buffer
++		 * as the 802.11 body's LLC/SNAP header - it does not synthesise one.
++		 * Those 8 bytes are skb->data[6..13], i.e. the Ethernet SA followed by
++		 * the ethertype, which is why every frame we sent looked like
++		 *   da:47:32:xx:xx:af 88 8e <EAPOL>      (DSAP = 0xda -> STA drops it)
++		 * instead of
++		 *   aa aa 03 00 00 00 88 8e <EAPOL>
++		 * The client therefore never answered M1 and the 4-way handshake always
++		 * timed out (deauth reason 15).
++		 *
++		 * Fix: overwrite the 6 SA bytes with the LLC + RFC1042 SNAP prefix. The
++		 * ethertype already sits at [12..13] exactly where it must stay, so this
++		 * yields the 8-byte LLC/SNAP header stock builds at pkthdr+6..+13.
++		 * The untouched original header is saved first: the CWI work item still
++		 * needs the raw DA/SA/ethertype (they become addr1/addr3 + ethertype).
++		 * Done before dma_map_single() so the payload mapping stays valid. */
++		dma_offset = ETH_HLEN;
++		if (msgbuf->bca_ipc && skb->len >= ETH_HLEN) {
++			/* The skb shape BEFORE we touch it - counted because these are the only
++			 * differences between traffic that gets through (ping, UDP blast),
++			 * and the traffic that breaks (a TCP download). */
++			if (skb_cloned(skb))
++				msgbuf->tx_cloned++;
++			if (skb_is_nonlinear(skb))
++				msgbuf->tx_nonlinear++;
++
++			memcpy(eth_hdr_save, skb->data, ETH_HLEN);
++
++			/* skb->data must be writable: frames coming off the bridge
++			 * are routinely cloned, and scribbling on shared head data
++			 * would corrupt the other users' copy.
++			 *
++			 * If we cannot get a writable head we must DROP the frame.
++			 * Sending it anyway would put [SA][ethertype] where the
++			 * LLC/SNAP header belongs, and every client silently
++			 * discards that (DSAP != 0xAA) - a far more confusing
++			 * failure than a counted drop. */
++			if (skb_cow_head(skb, 0)) {
++				msgbuf->tx_cow_fail++;
++				bphy_err(drvr, "skb_cow_head failed - dropping frame\n");
++				brcmu_pkt_buf_free_skb(skb);
++				continue;
++			}
++			skb->data[6]  = BRCMF_DHDHDR_LLC_DSAP;	/* 0xAA */
++			skb->data[7]  = BRCMF_DHDHDR_LLC_SSAP;	/* 0xAA */
++			skb->data[8]  = BRCMF_DHDHDR_LLC_CTRL;	/* 0x03 */
++			skb->data[9]  = 0x00;		/* SNAP OUI (RFC1042) */
++			skb->data[10] = 0x00;
++			skb->data[11] = 0x00;
++
++			/* The dongle DMA-reads the 8 bytes *before* the data
++			 * buffer, so those bytes must be inside the streaming
++			 * mapping - otherwise dma_map_single() never cleans
++			 * them out of the CPU cache and the dongle reads stale
++			 * DRAM. PROVEN ON AIR (2026-08-08): with the mapping
++			 * starting at +ETH_HLEN the client received
++			 *   00 00 00 00 00 00 00 00 <ARP payload>
++			 * i.e. an all-zero LLC/SNAP, and dropped every frame
++			 * ("802.3, length 36, dsap Null"). EAPOL survived only
++			 * because its header happened to share a cache line
++			 * with the mapped payload.
++			 *
++			 * Map from data[6] instead and hand the dongle
++			 * physaddr + 8, which still points at the payload. */
++			dma_offset = ETH_HLEN - BRCMF_DHDHDR_EXTRA;	/* 6 */
++		}
++
+ 		if (brcmf_msgbuf_alloc_pktid(msgbuf->drvr->bus_if->dev,
+-					     msgbuf->tx_pktids, skb, ETH_HLEN,
++					     msgbuf->tx_pktids, skb, dma_offset,
+ 					     &physaddr, &pktid)) {
++			msgbuf->tx_no_pktid++;
+ 			brcmf_flowring_reinsert(flow, flowid, skb);
+ 			bphy_err(drvr, "No PKTID available !!\n");
+ 			break;
+@@ -761,25 +998,52 @@ static void brcmf_msgbuf_txflow(struct b
+ 			break;
+ 		}
+ 		count++;
++		msgbuf->tx_submitted++;
+ 
+-		tx_msghdr = (struct msgbuf_tx_msghdr *)ret_ptr;
++		if (msgbuf->bca_ipc) {
++			/* CWI64 TxPost. brcmfmac already keeps the 14B Ethernet header
++			 * (-> eth_sada+eth_type in the WI) separate from the payload, which
++			 * alloc_pktid DMA-mapped at skb->data+ETH_HLEN. flags=FRAME_802_3;
++			 * prio+ifid are separate CWI fields; copy=0. DHDHDR: the dongle
++			 * rebuilds 802.3/LLC-SNAP from eth_sada+eth_type, so no in-buffer
++			 * SNAP is added here (stock builds it but the WI points at the
++			 * payload only). */
++			struct brcmf_cwi_txpost p = {
++				.pktid		= pktid + 1,
++				.ifid		= brcmf_flowring_ifidx_get(flow, flowid),
++				.prio		= skb->priority & 0x07,
++				.flags		= BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3,
++				.data_buf_hlen	= skb->len - ETH_HLEN,
++				/* physaddr maps from skb->data + dma_offset; the
++				 * dongle wants the payload, i.e. skb->data + ETH_HLEN. */
++				.dma		= (u64)physaddr +
++						  (ETH_HLEN - dma_offset),
++				/* original DA/SA/ethertype — skb->data[6..11] now holds
++				 * the LLC/SNAP prefix (see the DHDHDR note above). */
++				.eth_hdr	= eth_hdr_save,
++			};
+ 
+-		tx_msghdr->msg.msgtype = MSGBUF_TYPE_TX_POST;
+-		tx_msghdr->msg.request_id = cpu_to_le32(pktid + 1);
+-		tx_msghdr->msg.ifidx = brcmf_flowring_ifidx_get(flow, flowid);
+-		tx_msghdr->flags = BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3;
+-		tx_msghdr->flags |= (skb->priority & 0x07) <<
+-				    BRCMF_MSGBUF_PKT_FLAGS_PRIO_SHIFT;
+-		tx_msghdr->seg_cnt = 1;
+-		memcpy(tx_msghdr->txhdr, skb->data, ETH_HLEN);
+-		tx_msghdr->data_len = cpu_to_le16(skb->len - ETH_HLEN);
+-		address = (u64)physaddr;
+-		tx_msghdr->data_buf_addr.high_addr = cpu_to_le32(address >> 32);
+-		tx_msghdr->data_buf_addr.low_addr =
+-			cpu_to_le32(address & 0xffffffff);
+-		tx_msghdr->metadata_buf_len = 0;
+-		tx_msghdr->metadata_buf_addr.high_addr = 0;
+-		tx_msghdr->metadata_buf_addr.low_addr = 0;
++			brcmf_cwi_txpost_write(ret_ptr, &p);
++		} else {
++			tx_msghdr = (struct msgbuf_tx_msghdr *)ret_ptr;
++
++			tx_msghdr->msg.msgtype = MSGBUF_TYPE_TX_POST;
++			tx_msghdr->msg.request_id = cpu_to_le32(pktid + 1);
++			tx_msghdr->msg.ifidx = brcmf_flowring_ifidx_get(flow, flowid);
++			tx_msghdr->flags = BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3;
++			tx_msghdr->flags |= (skb->priority & 0x07) <<
++					    BRCMF_MSGBUF_PKT_FLAGS_PRIO_SHIFT;
++			tx_msghdr->seg_cnt = 1;
++			memcpy(tx_msghdr->txhdr, skb->data, ETH_HLEN);
++			tx_msghdr->data_len = cpu_to_le16(skb->len - ETH_HLEN);
++			address = (u64)physaddr;
++			tx_msghdr->data_buf_addr.high_addr = cpu_to_le32(address >> 32);
++			tx_msghdr->data_buf_addr.low_addr =
++				cpu_to_le32(address & 0xffffffff);
++			tx_msghdr->metadata_buf_len = 0;
++			tx_msghdr->metadata_buf_addr.high_addr = 0;
++			tx_msghdr->metadata_buf_addr.low_addr = 0;
++		}
+ 		atomic_inc(&commonring->outstanding_tx);
+ 		if (count >= BRCMF_MSGBUF_TX_FLUSH_CNT2) {
+ 			brcmf_commonring_write_complete(commonring);
+@@ -830,7 +1094,8 @@ static int brcmf_msgbuf_tx_queue_data(st
+ 	u32 queue_count;
+ 	bool force;
+ 
+-	flowid = brcmf_flowring_lookup(flow, eh->h_dest, skb->priority, ifidx);
++	flowid = brcmf_flowring_lookup(flow, eh->h_dest,
++				       brcmf_msgbuf_txprio(msgbuf, skb), ifidx);
+ 	if (flowid == BRCMF_FLOWRING_INVALID_ID) {
+ 		flowid = brcmf_msgbuf_flowring_create(msgbuf, ifidx, skb);
+ 		if (flowid == BRCMF_FLOWRING_INVALID_ID) {
+@@ -903,28 +1168,50 @@ brcmf_msgbuf_process_txstatus(struct brc
+ 	struct msgbuf_tx_status *tx_status;
+ 	u32 idx;
+ 	struct sk_buff *skb;
+-	u16 flow_ring_id;
+ 	u16 flowid;
++	u8 ifidx;
+ 
+-	tx_status = (struct msgbuf_tx_status *)buf;
+-	idx = le32_to_cpu(tx_status->msg.request_id) - 1;
+-	flow_ring_id = le16_to_cpu(tx_status->compl_hdr.flow_ring_id);
++	msgbuf->tx_completed++;
++
++	if (msgbuf->bca_ipc) {
++		/* CWI TxComplete (8B): pktid(word0), flow_ring_id|if_id(word1).
++		 * Stock DHD reads only pktid; brcmfmac also needs flowid+ifidx,
++		 * which the CWI word1 carries. */
++		struct brcmf_cwi_txcpl cpl;
++
++		brcmf_cwi_txcpl_read(buf, &cpl);
++		idx = cpl.pktid - 1;
++		flowid = cpl.flow_ring_id;
++		ifidx = cpl.if_id;
++	} else {
++		tx_status = (struct msgbuf_tx_status *)buf;
++		idx = le32_to_cpu(tx_status->msg.request_id) - 1;
++		flowid = le16_to_cpu(tx_status->compl_hdr.flow_ring_id);
++		ifidx = tx_status->msg.ifidx;
++	}
++	flowid -= BRCMF_H2D_MSGRING_FLOWRING_IDSTART;
++
++	/* Reclaim the pktid FIRST, whatever the flowid says. Returning early here
++	 * used to leak the pktid, its skb and its DMA mapping on every malformed
++	 * completion - and the pktid pool is finite, so a burst of them wedges TX
++	 * for good ("No PKTID available"). */
+ 	skb = brcmf_msgbuf_get_pktid(msgbuf->drvr->bus_if->dev,
+ 				     msgbuf->tx_pktids, idx);
+-	if (!skb)
+-		return;
+ 
+-	if (!brcmf_msgbuf_get_flowid(msgbuf, flow_ring_id, &flowid)) {
+-		brcmf_txfinalize(brcmf_get_ifp(msgbuf->drvr, tx_status->msg.ifidx),
+-				 skb, false);
++	if (flowid >= msgbuf->max_flowrings) {
++		bphy_err(msgbuf->drvr, "txstatus: bad flowid %u - drop\n", flowid);
++		if (skb)
++			brcmu_pkt_buf_free_skb(skb);
+ 		return;
+ 	}
++	if (!skb)
++		return;
+ 
+ 	set_bit(flowid, msgbuf->txstatus_done_map);
+ 	commonring = msgbuf->flowrings[flowid];
+ 	atomic_dec(&commonring->outstanding_tx);
+ 
+-	brcmf_txfinalize(brcmf_get_ifp(msgbuf->drvr, tx_status->msg.ifidx),
++	brcmf_txfinalize(brcmf_get_ifp(msgbuf->drvr, ifidx),
+ 			 skb, true);
+ }
+ 
+@@ -954,7 +1241,10 @@ static u32 brcmf_msgbuf_rxbuf_data_post(
+ 
+ 	for (i = 0; i < alloced; i++) {
+ 		rx_bufpost = (struct msgbuf_rx_bufpost *)ret_ptr;
+-		memset(rx_bufpost, 0, sizeof(*rx_bufpost));
++		/* BCA CWI64 RxPost is 16B; memset of the 48B legacy struct would
++		 * clobber the next ring slot. cwi_rxpost_write fills all 16B itself. */
++		if (!msgbuf->bca_ipc)
++			memset(rx_bufpost, 0, sizeof(*rx_bufpost));
+ 
+ 		skb = brcmu_pkt_buf_get_skb(BRCMF_MSGBUF_MAX_PKT_SIZE);
+ 
+@@ -974,7 +1264,7 @@ static u32 brcmf_msgbuf_rxbuf_data_post(
+ 			break;
+ 		}
+ 
+-		if (msgbuf->rx_metadata_offset) {
++		if (!msgbuf->bca_ipc && msgbuf->rx_metadata_offset) {
+ 			address = (u64)physaddr;
+ 			rx_bufpost->metadata_buf_len =
+ 				cpu_to_le16(msgbuf->rx_metadata_offset);
+@@ -987,15 +1277,22 @@ static u32 brcmf_msgbuf_rxbuf_data_post(
+ 			pktlen = skb->len;
+ 			physaddr += msgbuf->rx_metadata_offset;
+ 		}
+-		rx_bufpost->msg.msgtype = MSGBUF_TYPE_RXBUF_POST;
+-		rx_bufpost->msg.request_id = cpu_to_le32(pktid);
++		if (msgbuf->bca_ipc) {
++			/* CWI64 RxPost: {host_pktid, PAD, data_buf_haddr64}; the RX buffer
++			 * length is global (pcie_ipc_rings.rxpost_data_buf_len), not per
++			 * item, so no data_buf_len/metadata fields here. */
++			brcmf_cwi_rxpost_write(ret_ptr, pktid, (u64)physaddr);
++		} else {
++			rx_bufpost->msg.msgtype = MSGBUF_TYPE_RXBUF_POST;
++			rx_bufpost->msg.request_id = cpu_to_le32(pktid);
+ 
+-		address = (u64)physaddr;
+-		rx_bufpost->data_buf_len = cpu_to_le16((u16)pktlen);
+-		rx_bufpost->data_buf_addr.high_addr =
+-			cpu_to_le32(address >> 32);
+-		rx_bufpost->data_buf_addr.low_addr =
+-			cpu_to_le32(address & 0xffffffff);
++			address = (u64)physaddr;
++			rx_bufpost->data_buf_len = cpu_to_le16((u16)pktlen);
++			rx_bufpost->data_buf_addr.high_addr =
++				cpu_to_le32(address >> 32);
++			rx_bufpost->data_buf_addr.low_addr =
++				cpu_to_le32(address & 0xffffffff);
++		}
+ 
+ 		ret_ptr += brcmf_commonring_len_item(commonring);
+ 	}
+@@ -1013,12 +1310,25 @@ brcmf_msgbuf_rxbuf_data_fill(struct brcm
+ 	u32 fillbufs;
+ 	u32 retcount;
+ 
++	if (msgbuf->rxbufpost >= msgbuf->max_rxbufpost)
++		return;
++
+ 	fillbufs = msgbuf->max_rxbufpost - msgbuf->rxbufpost;
+ 
+ 	while (fillbufs) {
+ 		retcount = brcmf_msgbuf_rxbuf_data_post(msgbuf, fillbufs);
+-		if (!retcount)
++		if (!retcount) {
++			/* Refill failed: the dongle now has fewer RX buffers than
++			 * it should. If this keeps happening the AP silently stops
++			 * ACKing frames (nothing to DMA into) - which looks like
++			 * over-the-air loss, not a driver bug. Rate-limited so it
++			 * cannot itself stall the poll worker on the serial console. */
++			dev_warn_ratelimited(msgbuf->drvr->bus_if->dev,
++					     "RX refill failed: posted %u of %u (short by %u)\n",
++					     msgbuf->rxbufpost,
++					     msgbuf->max_rxbufpost, fillbufs);
+ 			break;
++		}
+ 		msgbuf->rxbufpost += retcount;
+ 		fillbufs -= retcount;
+ 	}
+@@ -1028,7 +1338,17 @@ brcmf_msgbuf_rxbuf_data_fill(struct brcm
+ static void
+ brcmf_msgbuf_update_rxbufpost_count(struct brcmf_msgbuf *msgbuf, u16 rxcnt)
+ {
+-	msgbuf->rxbufpost -= rxcnt;
++	/* rxbufpost is u32: an underflow here wraps to ~4G, the refill condition
++	 * below is then never true again and RX dies permanently. Clamp instead. */
++	if (unlikely(rxcnt > msgbuf->rxbufpost)) {
++		dev_warn_ratelimited(msgbuf->drvr->bus_if->dev,
++				     "RX accounting underflow: %u completions vs %u posted - clamping\n",
++				     rxcnt, msgbuf->rxbufpost);
++		msgbuf->rxbufpost = 0;
++	} else {
++		msgbuf->rxbufpost -= rxcnt;
++	}
++
+ 	if (msgbuf->rxbufpost <= (msgbuf->max_rxbufpost -
+ 				  BRCMF_MSGBUF_RXBUFPOST_THRESHOLD))
+ 		brcmf_msgbuf_rxbuf_data_fill(msgbuf);
+@@ -1182,21 +1502,49 @@ brcmf_msgbuf_process_rx_complete(struct
+ 	u16 buflen;
+ 	u16 flags;
+ 	u32 idx;
++	u8 ifidx;
++
++	msgbuf->rx_completed++;
+ 	struct brcmf_if *ifp;
+ 
+ 	brcmf_msgbuf_update_rxbufpost_count(msgbuf, 1);
+ 
+-	rx_complete = (struct msgbuf_rx_complete *)buf;
+-	data_offset = le16_to_cpu(rx_complete->data_offset);
+-	buflen = le16_to_cpu(rx_complete->data_len);
+-	idx = le32_to_cpu(rx_complete->msg.request_id);
+-	flags = le16_to_cpu(rx_complete->flags);
++	if (msgbuf->bca_ipc) {
++		/* CWI RxComplete (8B): ifid|flags in u8[0], data_offset(byte1),
++		 * data_len(bytes2-3), host_pktid(word1). */
++		struct brcmf_cwi_rxcpl cpl;
++
++		brcmf_cwi_rxcpl_read(buf, &cpl);
++		data_offset = cpl.data_offset;
++		buflen = cpl.data_len;
++		idx = cpl.pktid;
++		flags = cpl.flags;
++		ifidx = cpl.ifid;
++	} else {
++		rx_complete = (struct msgbuf_rx_complete *)buf;
++		data_offset = le16_to_cpu(rx_complete->data_offset);
++		buflen = le16_to_cpu(rx_complete->data_len);
++		idx = le32_to_cpu(rx_complete->msg.request_id);
++		flags = le16_to_cpu(rx_complete->flags);
++		ifidx = rx_complete->msg.ifidx;
++	}
+ 
+ 	skb = brcmf_msgbuf_get_pktid(msgbuf->drvr->bus_if->dev,
+ 				     msgbuf->rx_pktids, idx);
++
++	/* RX bring-up diagnostics (task #53) REMOVED 2026-08-09: it ran for
++	 * EVERY received frame, with two brcmf_get_ifp() calls in its arguments.
++	 * (The removed code is kept outside this tree.) */
++
+ 	if (!skb)
+ 		return;
+ 
++	if (msgbuf->bca_ipc && !buflen) {
++		/* CWI data_len==0 = pktid reclaim, no packet payload. */
++		brcmu_pkt_buf_free_skb(skb);
++		return;
++	}
++
+ 	if (data_offset)
+ 		skb_pull(skb, data_offset);
+ 	else if (msgbuf->rx_dataoffset)
+@@ -1218,10 +1566,10 @@ brcmf_msgbuf_process_rx_complete(struct
+ 		return;
+ 	}
+ 
+-	ifp = brcmf_get_ifp(msgbuf->drvr, rx_complete->msg.ifidx);
++	ifp = brcmf_get_ifp(msgbuf->drvr, ifidx);
+ 	if (!ifp || !ifp->ndev) {
+ 		bphy_err(drvr, "Received pkt for invalid ifidx %d\n",
+-			 rx_complete->msg.ifidx);
++			 ifidx);
+ 		brcmu_pkt_buf_free_skb(skb);
+ 		return;
+ 	}
+@@ -1276,8 +1624,34 @@ brcmf_msgbuf_process_flow_ring_create_re
+ 	if (!brcmf_msgbuf_get_flowid(msgbuf, flow_ring_id, &flowid))
+ 		return;
+ 
++	/* Guard against an out-of-range flowid. On the BCA/HWA 43684 a CWI (8-byte)
++	 * TX/RX completion can get misdispatched here (its byte-0 reads as msgtype
++	 * FLOW_RING_CREATE_CMPLT); the standard 24-byte struct then reads flow_ring_id
++	 * from beyond the item -> 0 -> 0xfffe after the IDSTART subtraction, and
++	 * brcmf_flowring_open() indexes flow->rings[flowid] unchecked -> kernel panic
++	 * (task #53). Drop it here + dump the raw item so we can decode the format. */
++	if (flowid >= msgbuf->max_flowrings) {
++		u16 *w = buf;
++
++		bphy_err(drvr,
++			 "DIAG flowring-create-resp bad flowid %u (raw %04x %04x %04x %04x %04x %04x %04x %04x) - drop\n",
++			 flowid, le16_to_cpu(w[0]), le16_to_cpu(w[1]),
++			 le16_to_cpu(w[2]), le16_to_cpu(w[3]), le16_to_cpu(w[4]),
++			 le16_to_cpu(w[5]), le16_to_cpu(w[6]), le16_to_cpu(w[7]));
++		return;
++	}
++
+ 	if (status) {
+-		bphy_err(drvr, "Flowring creation failed, code %d\n", status);
++		/* Rate-limited on purpose. When a netdev disappears while flows
++		 * still reference it, the fw answers every create request with
++		 * "BAD ifindex", the host retries, and the two spin forever.
++		 * An unlimited bphy_err() here turns that into a printk storm on
++		 * the 115200-baud console, which blocks brcmf_pcie_poll_work -
++		 * our only data-path context - hard enough to drop the router off
++		 * the network entirely (observed 2026-08-09: ssh could not even
++		 * complete its banner exchange; recovery needed the UART). */
++		dev_err_ratelimited(drvr->bus_if->dev,
++				    "Flowring creation failed, code %d\n", status);
+ 		brcmf_msgbuf_remove_flowring(msgbuf, flowid);
+ 		return;
+ 	}
+@@ -1308,6 +1682,11 @@ brcmf_msgbuf_process_flow_ring_delete_re
+ 	if (!brcmf_msgbuf_get_flowid(msgbuf, flow_ring_id, &flowid))
+ 		return;
+ 
++	if (flowid >= msgbuf->max_flowrings) {
++		bphy_err(drvr, "flowring delete resp: bad flowid %u - drop\n", flowid);
++		return;
++	}
++
+ 	if (status) {
+ 		bphy_err(drvr, "Flowring deletion failed, code %d\n", status);
+ 		brcmf_flowring_delete(msgbuf->flow, flowid);
+@@ -1369,22 +1748,41 @@ static void brcmf_msgbuf_process_msgtype
+ }
+ 
+ 
+-static void brcmf_msgbuf_process_rx(struct brcmf_msgbuf *msgbuf,
+-				    struct brcmf_commonring *commonring)
++/* Returns how many items were consumed. The caller (rx_trigger -> the pcie poll
++ * worker) uses that to pace itself: keep polling hard while completions are
++ * still coming, back off once the rings run dry. Without a working MSI that
++ * number is the only "is there work?" signal we have. */
++static u32 brcmf_msgbuf_process_rx(struct brcmf_msgbuf *msgbuf,
++				   struct brcmf_commonring *commonring,
++				   u16 ringid)
+ {
+ 	void *buf;
+ 	u16 count;
+ 	u16 processed;
++	u32 total = 0;
+ 
+ again:
+ 	buf = brcmf_commonring_get_read_ptr(commonring, &count);
+ 	if (buf == NULL)
+-		return;
++		return total;
+ 
++	total += count;
+ 	processed = 0;
+ 	while (count) {
+-		brcmf_msgbuf_process_msgtype(msgbuf,
+-					     buf + msgbuf->rx_dataoffset);
++		void *item = buf + msgbuf->rx_dataoffset;
++
++		/* On the BCA/HWA 43684 the TX/RX completion rings carry CWI work
++		 * items that have NO per-item msgtype at byte 0 (word0 is pktid/ifid,
++		 * see brcmf_cwi.h) - feeding them to process_msgtype() reads garbage
++		 * and can dispatch to the wrong handler (kernel panic, task #53).
++		 * Dispatch by ring type instead. The control-complete ring keeps the
++		 * classic per-item msgtype, so it still goes through process_msgtype. */
++		if (msgbuf->bca_ipc && ringid == BRCMF_D2H_MSGRING_RX_COMPLETE)
++			brcmf_msgbuf_process_rx_complete(msgbuf, item);
++		else if (msgbuf->bca_ipc && ringid == BRCMF_D2H_MSGRING_TX_COMPLETE)
++			brcmf_msgbuf_process_txstatus(msgbuf, item);
++		else
++			brcmf_msgbuf_process_msgtype(msgbuf, item);
+ 		buf += brcmf_commonring_len_item(commonring);
+ 		processed++;
+ 		if (processed == BRCMF_MSGBUF_UPDATE_RX_PTR_THRS) {
+@@ -1398,6 +1796,8 @@ again:
+ 
+ 	if (commonring->r_ptr == 0)
+ 		goto again;
++
++	return total;
+ }
+ 
+ 
+@@ -1409,14 +1809,21 @@ int brcmf_proto_msgbuf_rx_trigger(struct
+ 	struct brcmf_commonring *commonring;
+ 	void *buf;
+ 	u32 flowid;
++	u32 done = 0;
+ 	int qlen;
+ 
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_RX_COMPLETE];
+-	brcmf_msgbuf_process_rx(msgbuf, buf);
++	done += brcmf_msgbuf_process_rx(msgbuf, buf, BRCMF_D2H_MSGRING_RX_COMPLETE);
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE];
+-	brcmf_msgbuf_process_rx(msgbuf, buf);
++	done += brcmf_msgbuf_process_rx(msgbuf, buf, BRCMF_D2H_MSGRING_TX_COMPLETE);
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_CONTROL_COMPLETE];
+-	brcmf_msgbuf_process_rx(msgbuf, buf);
++	done += brcmf_msgbuf_process_rx(msgbuf, buf,
++					BRCMF_D2H_MSGRING_CONTROL_COMPLETE);
++
++	/* Soft-doorbell bring-up diagnostics (task #53) REMOVED 2026-08-09:
++	 * called from rx_trigger, i.e. on EVERY poll cycle, and with `ignore_loglevel`
++	 * and a 115200 UART console, every printk blocks the only data-path thread.
++	 * (The removed code is kept outside this tree.) */
+ 
+ 	for_each_set_bit(flowid, msgbuf->txstatus_done_map,
+ 			 msgbuf->max_flowrings) {
+@@ -1429,7 +1836,7 @@ int brcmf_proto_msgbuf_rx_trigger(struct
+ 			brcmf_msgbuf_schedule_txdata(msgbuf, flowid, true);
+ 	}
+ 
+-	return 0;
++	return done;
+ }
+ 
+ 
+@@ -1527,6 +1934,24 @@ static int brcmf_msgbuf_stats_read(struc
+ 	seq_printf(seq, "d2h_rx_cmplt:   rp %4u, wp %4u, depth %4u\n",
+ 		   commonring->r_ptr, commonring->w_ptr, commonring->depth);
+ 
++	/* Data-path counters. The row that matters is "in flight": how many frames
++	 * we handed to the dongle and got no completion back for. If that
++	 * number is small and steady, the dongle consumes everything and the loss
++	 * is in the air; if it grows, frames die on our side of PCIe. */
++	seq_printf(seq, "\ntx_submitted:  %llu\n", msgbuf->tx_submitted);
++	seq_printf(seq, "tx_completed:  %llu\n", msgbuf->tx_completed);
++	seq_printf(seq, "  in flight:   %lld\n",
++		   (long long)(msgbuf->tx_submitted - msgbuf->tx_completed));
++	seq_printf(seq, "rx_completed:  %llu\n", msgbuf->rx_completed);
++	seq_printf(seq, "tx_cloned:     %llu   (cloned skbs, e.g. TCP retransmissions)\n",
++		   msgbuf->tx_cloned);
++	seq_printf(seq, "tx_nonlinear:  %llu   (must be 0 - SG is off)\n",
++		   msgbuf->tx_nonlinear);
++	seq_printf(seq, "tx_cow_fail:   %llu   (skb_cow_head failed -> drop)\n",
++		   msgbuf->tx_cow_fail);
++	seq_printf(seq, "tx_no_pktid:   %llu   (pktid pool exhausted)\n",
++		   msgbuf->tx_no_pktid);
++
+ 	seq_printf(seq, "\nh2d_flowrings: depth %u\n",
+ 		   BRCMF_H2D_TXFLOWRING_MAX_ITEM);
+ 	seq_puts(seq, "Active flowrings:\n");
+@@ -1622,6 +2047,7 @@ int brcmf_proto_msgbuf_attach(struct brc
+ 		(struct brcmf_commonring **)if_msgbuf->commonrings;
+ 	msgbuf->flowrings = (struct brcmf_commonring **)if_msgbuf->flowrings;
+ 	msgbuf->max_flowrings = if_msgbuf->max_flowrings;
++	msgbuf->bca_ipc = if_msgbuf->bca_ipc;
+ 	msgbuf->flowring_dma_handle =
+ 		kcalloc(msgbuf->max_flowrings,
+ 			sizeof(*msgbuf->flowring_dma_handle), GFP_KERNEL);
+@@ -1705,6 +2131,9 @@ void brcmf_proto_msgbuf_detach(struct br
+ 			list_del(&work->queue);
+ 			kfree(work);
+ 		}
++		if (msgbuf->hwa_db_buf)
++			dma_free_coherent(drvr->bus_if->dev, BRCMF_HWA_DB_BUFSZ,
++					  msgbuf->hwa_db_buf, msgbuf->hwa_db_handle);
+ 		kfree(msgbuf->flow_map);
+ 		kfree(msgbuf->txstatus_done_map);
+ 		if (msgbuf->txflow_wq)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+@@ -29,6 +29,7 @@ struct msgbuf_buf_addr {
+ };
+ 
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev);
++void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr);
+ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid);
+ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr);
+ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr);
+@@ -38,6 +39,7 @@ static inline int brcmf_proto_msgbuf_att
+ 	return 0;
+ }
+ static inline void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr) {}
++static inline void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr) {}
+ #endif
+ 
+ #endif /* BRCMFMAC_MSGBUF_H */
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -10,6 +10,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
++#include <linux/hrtimer.h>
+ #include <linux/bcma/bcma.h>
+ #include <linux/sched.h>
+ #include <linux/sched/signal.h>
+@@ -42,6 +43,7 @@
+ #include "chip.h"
+ #include "core.h"
+ #include "common.h"
++#include "fwil.h"		/* task #53: live "dump hwa" firmware introspection */
+ 
+ 
+ enum brcmf_pcie_state {
+@@ -137,6 +139,9 @@ static const struct brcmf_firmware_mappi
+ 
+ #define BRCMF_PCIE_REG_LINK_STATUS_CTRL		0xBC
+ 
++#define BRCMF_PCIE_PCIE2REG_PCICONTROL		0x00	/* == IDMAControl (pcie_core.h) */
++#define BRCMF_PCIE_PCICONTROL_IDMA_MODE_EN	0x00800000	/* iDMA engine armed by fw */
++#define BRCMF_PCIE_PCICONTROL_HWA_EN		0x10000000	/* HWA index-update armed by fw */
+ #define BRCMF_PCIE_PCIE2REG_INTMASK		0x24
+ #define BRCMF_PCIE_PCIE2REG_MAILBOXINT		0x48
+ #define BRCMF_PCIE_PCIE2REG_MAILBOXMASK		0x4C
+@@ -144,6 +149,39 @@ static const struct brcmf_firmware_mappi
+ #define BRCMF_PCIE_PCIE2REG_CONFIGDATA		0x124
+ #define BRCMF_PCIE_PCIE2REG_H2D_MAILBOX_0	0x140
+ #define BRCMF_PCIE_PCIE2REG_H2D_MAILBOX_1	0x144
++/* PCIe-core H2D doorbell for DMA channel 2 (Implicit DMA). The BCA/HWA 43684 fw,
++ * once it enables iDMA (pciedev_link_pcie_ipc), stops honoring the classic
++ * MAILBOX_0 doorbell and only reacts to this one, with a db_index that encodes
++ * the iDMA descriptor group (GPL pcie_core.h PCIH2D_MailBox_2 + dhd_msgbuf.c). */
++#define BRCMF_PCIE_PCIE2REG_H2D_MAILBOX_2	0x160
++/* PCIH2D_DB1_2 (GPL pcie_core.h l.799): wakes the dongle HWA (RxPost/RxCpl/TxCpl);
++ * MAILBOX_2 (0x160) only wakes the ARM (TXPOST/control). RxPost MUST use this one. */
++#define BRCMF_PCIE_PCIE2REG_H2D_DB1_2		0x164
++
++/* Test #2 (task #53): drive RxPost as a CLASSIC iDMA ring
++ * (MAILBOX_2 doorbell + WR written to the DMA index array, exactly like the
++ * control-submit ring which the fw DOES drain) with RX HWA dropped from hcap1
++ * (0x0a860281). Tests whether the 43684 fdap fw has ANY host-driven RxPost path
++ * or is hard Runner-gated. Set to 0 to restore the HWA(DB1_2) RxPost path. */
++#define BRCMF_WIFI_RX_CLASSIC			1
++/* HWA-RX advertised by the dongle in pcie_ipc_t.dcap1 (bits 24-27 = HWA
++ * RXPOST/TXCPL/RXCPL IDMA nibble, PCIE_IPC_DCAP1_HWA_*_IDMA). The stock DHD only
++ * ever sends "hwa_rx_en"=1 / configures the HWA soft-doorbell REACTIVELY, under
++ * #ifdef BCMHWA, when the dongle itself asks (WLC_E_HWA_RX_POST). Our speculative
++ * versions of both hacks BREAK a fw that did NOT negotiate HWA-RX: on the
++ * production 17.10.77.12 blob (dcap1=0x20020000, nibble=0x0) "hwa_rx_en"=1 flips
++ * the dongle's internal RX datapath into an HWA-index mode the host never drains,
++ * so the client's assoc-req never reaches wlc_recv() -> no ASSOC_IND -> deauth.
++ * mfg 25.1503 = 0x2f860000 (nibble=0xf) DID advertise HWA. Gate the speculative
++ * HWA bring-up on this bit so the non-Runner (host-D2H) fw is left on the classic
++ * path. (task #53, GPL DHD trace 2026-07-26.) */
++#define BRCMF_PCIE_DCAP1_HWA_RX			0x0f000000u
++/* db_index = (DMA_TYPE_IDMA << DMA_TYPE_SHIFT) | idma_index (GPL dhd_pcie.h). */
++#define BRCMF_PCIE_IDMA_DMA_TYPE_SHIFT		4
++#define BRCMF_PCIE_IDMA_DMA_TYPE_IDMA		1
++#define BRCMF_PCIE_IDMA_H2D_COMMON_INDEX	1
++#define BRCMF_PCIE_IDMA_FLOWS_PER_SET		32
++#define BRCMF_PCIE_IDMA_MAX_DESC		16
+ 
+ #define BRCMF_PCIE_64_PCIE2REG_INTMASK		0xC14
+ #define BRCMF_PCIE_64_PCIE2REG_MAILBOXINT	0xC30
+@@ -246,10 +284,29 @@ static const struct brcmf_firmware_mappi
+ #define BRCMF_RING_MEM_BASE_ADDR_OFFSET		8
+ #define BRCMF_RING_MAX_ITEM_OFFSET		4
+ #define BRCMF_RING_LEN_ITEMS_OFFSET		6
++/* pcie_ipc_ring_mem_t (GPL bcmpcie.h:346-354): id@+0 u16, type@+2 u8,
++ * item_type@+3 u8, max_items@+4 u16, item_size@+6 u16, haddr64@+8. Mainline only
++ * ever wrote max_items/item_size/haddr, leaving item_type = 0 = MSGBUF_WI_WI64
++ * (legacy 32B) while we advertise item_size=8 -> the BCA fw's HWA gets a
++ * contradictory ring config and never fetches RxPost. Stock writes it for every
++ * common ring: dhd_msgbuf.c:7193 (RING_ITEM_TYPE) -> dhd_pcie.c:3561 (wtcm8).
++ * Same class of bug we already hit on flowrings, where a missing item_type made
++ * the fw reject the create with BCMPCIE_BADOPTION (msgbuf.c flowring create). */
++#define BRCMF_RING_ID_OFFSET			0
++#define BRCMF_RING_ITEM_TYPE_OFFSET		3
+ #define BRCMF_RING_MEM_SZ			16
+ #define BRCMF_RING_STATE_SZ			8
+ 
+ #define BRCMF_DEF_MAX_RXBUFPOST			255
++/* BCA/43684: fw advertises max_rx_pkts=2047, but rx_pktids pool = NR_RX_PKTIDS
++ * (1024), shared with event/ioctlresp. Cap posted RX buffers to keep headroom. */
++/* Geometry is GROUND TRUTH from the stock boot log, not from the GPL header:
++ *   "H2D RxPost 1: format 1 = type 1 size 8 max 1024 shift 0"
++ * i.e. the live fw runs a 1024-deep RxPost ring (the bcmmsgbuf.h constant
++ * H2DRING_RXPOST_MAX_ITEM=512 is NOT what this fw uses - a 512 experiment was
++ * reverted). Keep depth 1024 and post at most half so w_ptr never wraps to 0,
++ * which the HWA would read as "ring empty". */
++#define BRCMF_BCA_MAX_RXBUFPOST			512
+ 
+ #define BRCMF_CONSOLE_BUFADDR_OFFSET		8
+ #define BRCMF_CONSOLE_BUFSIZE_OFFSET		12
+@@ -350,6 +407,38 @@ struct brcmf_pciedev_info {
+ 	bool mbdata_completed;
+ 	bool irq_allocated;
+ 	bool wowl_enabled;
++	/* BCM43684 BCA PCIE-IPC (rev 0x81): caps parsed from pcie_ipc_t, stored for
++	 * the CWI64 ring codec (brcmf_cwi.c). */
++	bool bca_ipc;
++	/* Set once the 43684 fw enables iDMA (PCIControl IDMA_MODE_EN, detected in
++	 * preinit). From then on H2D submissions must ring the iDMA doorbell
++	 * (MAILBOX_2), not the classic MAILBOX_0 one (task #56). */
++	bool idma_active;
++	/* task #53: set once the "hwa_rx_en=1" iovar (the HWA Rx-block ENABLE that
++	 * lets the HWA start consuming RxPost) has been accepted by the fw. Per-devinfo
++	 * because both 43684 radios have their own devinfo/poll_work. */
++	bool hwa_rx_enabled;
++	/* task #53 (2026-07-26): deferred sender of "hwa_rx_en"=1. Broadcom's DHD
++	 * sends it from a work item when the firmware raises WLC_E_HWA_EVENT, to
++	 * "Enable hwa Rx blocks to resume receiving packets" (dhd_hwa_event_handler()
++	 * in dhd_linux.c, ISC licence). Sent speculatively during bring-up here: at
++	 * the time no client frames reached the MAC (no ASSOC_IND, fw deauths with
++	 * reason 1); the real causes lay elsewhere (host_mem below, the LLC/SNAP
++	 * header of TxPost), and the iovar stays as a harmless extra.
++	 * MUST run from its own work item: the iovar sleeps and poll_work is the only
++	 * context draining the control-completion ring (calling it there self-deadlocks
++	 * -> the 138 query timeouts / err=-5 we saw). Re-armed because a wl down/up
++	 * may turn the RX blocks off again. */
++	struct delayed_work hwa_rxen_work;
++	u32 hwa_rxen_tries;
++	/* Size actually allocated for shared.scratch: 8 for legacy chips, but
++	 * BRCMF_BCA_HOST_MEM_LEN on BCA (there +52/+56 is host_mem, the dongle's
++	 * host-DRAM heap for per-STA SCB/cubby). Needed to free the right size. */
++	u32 scratch_len;
++	u32 bca_flags;
++	u32 bca_dcap1;
++	u32 bca_hcap1;
++	u32 bca_wifmt;
+ 	u8 dma_idx_sz;
+ 	void *idxbuf;
+ 	u32 idxbuf_sz;
+@@ -359,6 +448,20 @@ struct brcmf_pciedev_info {
+ 			  u16 value);
+ 	struct brcmf_mp_device *settings;
+ 	struct brcmf_otp_params otp;
++	/* BCA/43684: poll the D2H mailbox from a workqueue. The BCA fw signals
++	 * completions with a legacy INTx that our MSI-configured host never sees,
++	 * and its pciedev_link_pcie_ipc() clears PCI_COMMAND_MASTER after boot. This
++	 * worker polls mailboxint + re-asserts master so the control (ioctl)
++	 * completion path advances without a delivered interrupt. */
++	struct delayed_work poll_work;
++	/* Pacing for the above. delayed_work only has jiffy resolution and
++	 * CONFIG_HZ is 100 here, so the shortest non-zero re-arm is 10 ms - which
++	 * turned up directly as a 10 ms floor on ping RTT. The hrtimer lets the
++	 * worker re-arm in microseconds while completions keep arriving and fall
++	 * back to a lazy period once the rings are dry. poll_idle counts
++	 * consecutive empty polls. */
++	struct hrtimer poll_timer;
++	u32 poll_idle;
+ 	bool fwseed;
+ #ifdef DEBUG
+ 	u32 console_interval;
+@@ -431,6 +534,20 @@ static const u32 brcmf_ring_itemsize[BRC
+ 	BRCMF_D2H_MSGRING_RX_COMPLETE_ITEMSIZE
+ };
+ 
++/* BCA PCIE-IPC (BCM43684): the four DATA rings use Compact Work Items. This fw is
++ * NO-ADDR64 (hi32 from the fixed host_physaddrhi register), so RxPost is the 8-byte
++ * CWI32 form (stock log: "RxPost size 8"), NOT 16B CWI64 - the 16B mismatch left
++ * every posted RX buffer's address = 0 so the dongle produced no RX completions.
++ * Tx/Rx-Complete are 8B; TxFlowring 32B is handled in msgbuf.c. The two CONTROL
++ * rings keep the legacy sizes (40/24). See wifi-bca-ipc/INTEGRATION.md §3. */
++static const u32 brcmf_ring_itemsize_bca[BRCMF_NROF_COMMON_MSGRINGS] = {
++	BRCMF_H2D_MSGRING_CONTROL_SUBMIT_ITEMSIZE,	/* control submit - legacy 40 */
++	8,						/* RxPost   CWI32 (NO-ADDR64) = BRCMF_RXPOST_CWI32_BYTES */
++	BRCMF_D2H_MSGRING_CONTROL_COMPLETE_ITEMSIZE,	/* control cmpl  - legacy 24 */
++	8,						/* TxComplete CWI */
++	8,						/* RxComplete CWI */
++};
++
+ struct brcmf_pcie_reginfo {
+ 	u32 intmask;
+ 	u32 mailboxint;
+@@ -495,6 +612,24 @@ brcmf_pcie_write_reg32(struct brcmf_pcie
+ 	iowrite32(value, address);
+ }
+ 
++/* Stage 1 (task #56): the 43684 fw's pciedev_link_pcie_ipc (triggered when we
++ * advertise iDMA) tears the PCIe endpoint down (DL_Down + link retraining) while
++ * enabling IDMA|HWA. A raw BAR0 MMIO (read_reg32/write_reg32) to a down link
++ * causes a CPU Abort that HANGS the accessing thread (pcie-brcmstb.c: "An access
++ * to our HW w/o link-up will cause a CPU Abort"). CONFIG-space reads are safe:
++ * the RC's brcm_pcie_map_bus() link-guards them (returns 0xffff when down). So we
++ * probe link state via a config read of the vendor id (0x14e4 = up, 0xffff = down)
++ * and only touch BAR0 once the link is back. The stock DHD avoids the abort the
++ * same way — it reaches these regs via si_corereg/config-window, not raw BAR0. */
++static bool
++brcmf_pcie_link_up(struct brcmf_pciedev_info *devinfo)
++{
++	u16 vendor = 0xffff;
++
++	pci_read_config_word(devinfo->pdev, PCI_VENDOR_ID, &vendor);
++	return vendor == PCI_VENDOR_ID_BROADCOM;
++}
++
+ 
+ static u8
+ brcmf_pcie_read_tcm8(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+@@ -524,6 +659,18 @@ brcmf_pcie_write_tcm16(struct brcmf_pcie
+ }
+ 
+ 
++/* Needed for the byte-wide pcie_ipc_ring_mem_t fields (type/item_type); stock
++ * uses dhdpcie_bus_wtcm8 for exactly these (GPL dhd_pcie.c:3555-3565). */
++static void
++brcmf_pcie_write_tcm8(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
++		      u8 value)
++{
++	void __iomem *address = devinfo->tcm + mem_offset;
++
++	iowrite8(value, address);
++}
++
++
+ static u16
+ brcmf_pcie_read_idx(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
+ {
+@@ -870,12 +1017,32 @@ static void brcmf_pcie_bus_console_read(
+ 	u8 ch;
+ 	u32 newidx;
+ 
++	/* Gate RESTORED 2026-08-09 (was `if (false && ...)`, a bring-up hack).
++	 *
++	 * Dumping the dongle console unconditionally was not just noise - it was a
++	 * throughput killer. The kernel runs with "console=ttyS0,115200
++	 * ignore_loglevel", so every printk is a SYNCHRONOUS blocking write to a
++	 * 115200-baud UART: ~17 ms for a 200-byte line. This function is called
++	 * from brcmf_pcie_poll_work(), which is the ONLY context draining RX/TX
++	 * completions and refilling RxPost buffers (we have no working MSI). A
++	 * chatty-fw burst therefore stalled the whole data path for tens to
++	 * hundreds of milliseconds, starving the dongle of RX buffers -> measured
++	 * 10-13% loss on 1400-byte frames (0% on 56-byte ones) -> TCP collapse.
++	 *
++	 * Errors are still dumped; set brcmf_msg_level FWCON at init to get the
++	 * full console back for debugging. */
+ 	if (!error && !BRCMF_FWCON_ON())
+ 		return;
+ 
+ 	console = &devinfo->shared.console;
+ 	if (!console->base_addr)
+ 		return;
++	/* The console reader runs on a timer and does raw BAR0/TCM MMIO. If it fires
++	 * while the fw is tearing the endpoint down (pciedev_link, task #56) that MMIO
++	 * CPU-aborts and can wedge the CPU an attach thread is racing on. Skip until
++	 * the link is back (probed abort-safe via config-space). */
++	if (!brcmf_pcie_link_up(devinfo))
++		return;
+ 	addr = console->base_addr + BRCMF_CONSOLE_WRITEIDX_OFFSET;
+ 	newidx = brcmf_pcie_read_tcm32(devinfo, addr);
+ 	while (newidx != console->read_idx) {
+@@ -923,8 +1090,14 @@ static void brcmf_pcie_intr_enable(struc
+ static void brcmf_pcie_hostready(struct brcmf_pciedev_info *devinfo)
+ {
+ 	if (devinfo->shared.flags & BRCMF_PCIE_SHARED_HOSTRDY_DB1)
+-		brcmf_pcie_write_reg32(devinfo,
+-				       devinfo->reginfo->h2d_mailbox_1, 1);
++		/* Legacy writes 1 to H2D_MAILBOX_1; the BCA/43684 fdap firmware
++		 * instead expects the magic value 0x12345678 (RE'd from stock
++		 * dhd_bus_hostready: si_corereg(...,0x144,~0,0x12345678)). It is the
++		 * same "software doorbell" base the fw echoes as 0x12345679.. for HWA
++		 * CPLE. Writing 1 makes the fw log "Hostready Enabled?N" and stall the
++		 * whole handshake (no wiphy/wlan). */
++		brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->h2d_mailbox_1,
++				       devinfo->bca_ipc ? 0x12345678 : 1);
+ }
+ 
+ static irqreturn_t brcmf_pcie_quick_check_isr(int irq, void *arg)
+@@ -966,6 +1139,185 @@ static irqreturn_t brcmf_pcie_isr_thread
+ 	return IRQ_HANDLED;
+ }
+ 
++/* BCA/43684 completion polling. The BCA fw signals completions with a legacy
++ * INTx ("a PCIE Legacy INT to host will be sent on posting to the completion
++ * ring", bcmmsgbuf.h) which our MSI-configured host never receives, and its
++ * pciedev_link_pcie_ipc() clears PCI_COMMAND_MASTER after boot. This worker
++ * polls the D2H mailbox register directly (the fw sets its doorbell bits when it
++ * posts a completion, regardless of whether the CPU interrupt is delivered) and
++ * re-asserts bus master, so the control/ioctl completion path advances. HWA
++ * data-path completions use soft-doorbells and are handled later. */
++/* Poll pacing (2026-08-09). CONFIG_HZ is 100, so msecs_to_jiffies(2) rounds up to
++ * one jiffy = 10 ms, and that showed up on the wire: ping to an associated client
++ * had min RTT 10.0 ms / avg 25 ms, against min 2.1 / avg 3.6 ms on a build where
++ * the worker re-armed with zero delay. TCP throughput is inversely proportional to
++ * RTT, so a 10 ms floor is a hard cap on the link - Mathis with the measured 1.3%
++ * loss puts it at ~4 Mbit/s, which is exactly what the user's phone reported.
++ * Re-arming with zero delay is not the answer either: it is an unpaced busy loop
++ * on the shared workqueue and it pegged two cores.
++ *
++ * So: pace with an hrtimer instead. Short period while completions keep coming
++ * (this is the NAPI idea - if the last poll found work, more is probably queued),
++ * long period once the rings have been dry for a while. The proper fix is still
++ * working MSI; brcmf_pcie_intr has never counted a single interrupt on this board. */
++#define BRCMF_POLL_BUSY_NS	(150 * 1000)		/* 150 us while draining */
++#define BRCMF_POLL_IDLE_NS	(8 * 1000 * 1000)	/* 8 ms when quiet */
++#define BRCMF_POLL_IDLE_RUNS	32			/* empty polls before backing off */
++
++static void brcmf_pcie_poll_rearm(struct brcmf_pciedev_info *devinfo, u32 done)
++{
++	u64 period;
++
++	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
++		return;
++
++	if (done) {
++		devinfo->poll_idle = 0;
++		period = BRCMF_POLL_BUSY_NS;
++	} else if (devinfo->poll_idle < BRCMF_POLL_IDLE_RUNS) {
++		/* Decay window: a lone frame arriving just after a burst should not
++		 * have to wait out the full idle period. */
++		devinfo->poll_idle++;
++		period = BRCMF_POLL_BUSY_NS;
++	} else {
++		period = BRCMF_POLL_IDLE_NS;
++	}
++
++	hrtimer_start(&devinfo->poll_timer, ns_to_ktime(period),
++		      HRTIMER_MODE_REL);
++}
++
++static enum hrtimer_restart brcmf_pcie_poll_timer(struct hrtimer *t)
++{
++	struct brcmf_pciedev_info *devinfo =
++		container_of(t, struct brcmf_pciedev_info, poll_timer);
++
++	/* Timer context is atomic; the poll itself does MMIO and sleeps on locks,
++	 * so it stays in the work item. Zero delay = run as soon as a worker is
++	 * free, and the timer is what keeps that from becoming a busy loop. */
++	schedule_delayed_work(&devinfo->poll_work, 0);
++	return HRTIMER_NORESTART;
++}
++
++static void brcmf_pcie_poll_work(struct work_struct *work)
++{
++	struct brcmf_pciedev_info *devinfo =
++		container_of(to_delayed_work(work),
++			     struct brcmf_pciedev_info, poll_work);
++	u32 status;
++	u32 done;
++	u16 cmd;
++
++	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
++		return;
++
++	pci_read_config_word(devinfo->pdev, PCI_COMMAND, &cmd);
++	if (!(cmd & PCI_COMMAND_MASTER))
++		pci_write_config_word(devinfo->pdev, PCI_COMMAND,
++				      cmd | PCI_COMMAND_MASTER);
++
++	/* When the fw is retraining the endpoint (DL_Down after pciedev_link), a raw
++	 * BAR0 MMIO would CPU-abort and hang this worker. The config-space master
++	 * re-assert above is abort-safe; skip the BAR0 accesses (mailboxint read +
++	 * rx_trigger) until the link is back up (task #56). */
++	if (!brcmf_pcie_link_up(devinfo)) {
++		brcmf_pcie_poll_rearm(devinfo, 0);
++		return;
++	}
++
++	status = brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->mailboxint);
++	if (status) {
++		brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->mailboxint,
++				       status);
++		if (status & devinfo->reginfo->int_fn0)
++			brcmf_pcie_handle_mb_data(devinfo);
++	}
++
++	/* Bring-up diagnostics (task #53) REMOVED 2026-08-09: on EVERY cycle
++	 * (every 2 ms, per chip) it scanned four full D2H rings - at depth=1024
++	 * that is ~4096 reads of DMA-coherent memory, uncached on ARM64,
++	 * i.e. ~4M DRAM reads/s for two chips, plus pci_read_config_word.
++	 * It ate a core and blocked the very work-item that services packets.
++	 * (The removed code is kept outside this tree.) */
++
++	/* Periodic RxPost doorbell kick while the fw has not taken a single buffer.
++	 * (The old "the HWA is purely event-driven, never ring blindly" note here was
++	 * WRONG - stock posts RX buffers proactively and re-rings this doorbell, e.g.
++	 * on WLC_E_LINK; re-ringing with the same value is idempotent and stateless.)
++	 * Only kicks while RD == 0, i.e. until the HWA takes the first buffer, so it
++	 * costs nothing once RX runs. ~every 100 polls * 2ms = 200ms. */
++	if (devinfo->bca_ipc && !BRCMF_WIFI_RX_CLASSIC) {
++		struct brcmf_pcie_ringbuf *rxp =
++			devinfo->shared.commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
++		static u32 rxp_kick;
++
++		if (rxp && rxp->commonring.w_ptr &&
++		    devinfo->read_ptr(devinfo, rxp->r_idx_addr) == 0 &&
++		    (++rxp_kick % 100) == 0) {
++			/* HWA RxPost wake: ONLY DB1_2 (0x164) with the WR in the value
++			 * (see ring_bell). MAILBOX_2 was the wrong iDMA/ARM path. */
++			brcmf_pcie_write_reg32(devinfo,
++					       BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
++					       ((u32)rxp->commonring.w_ptr << 16) |
++					       (5 << 4));
++		}
++
++		/* Fix B (task #53, RxCplE): prime the RX_COMPLETE RD-doorbell. The fw's
++		 * HWA completion engine will not produce RX completions until the host has
++		 * published a read-index for the RX_COMPLETE ring - but our write_rptr for
++		 * RX_COMPLETE only fires AFTER we consume a completion, which never arrives:
++		 * a chicken-and-egg deadlock. Ring DB1_2 with RD=0, DMA_TYPE_HWA_RXCPL=7 and
++		 * INDEX_NUM = (RX_COMPLETE - TX_COMPLETE) (GPL dhd_msgbuf.c:7671-7674), while
++		 * the ring's read-ptr is still 0. Idempotent, stops once RX runs. */
++		{
++			struct brcmf_pcie_ringbuf *rxc =
++				devinfo->shared.commonrings[BRCMF_D2H_MSGRING_RX_COMPLETE];
++			static u32 rxc_kick;
++
++			if (rxc && rxc->commonring.r_ptr == 0 &&
++			    (++rxc_kick % 100) == 0)
++				brcmf_pcie_write_reg32(devinfo,
++					BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
++					(0u << 16) |
++					((u32)(BRCMF_D2H_MSGRING_RX_COMPLETE -
++					       BRCMF_D2H_MSGRING_TX_COMPLETE) << 8) |
++					(7 << 4));
++		}
++
++		/* NOTE (task #53, 2026-07-26): a proactive "hwa_rx_en=1" iovar and a
++		 * one-shot "dump hwa" iovar used to live here. Both were REMOVED because
++		 * calling a SYNCHRONOUS fil iovar from inside poll_work DEADLOCKS the
++		 * control path: poll_work is the only context that drains the control-
++		 * completion ring (we have no working MSI), so blocking it on an iovar
++		 * response starves that very response -> mass brcmf_msgbuf_query_dcmd
++		 * timeouts, "hwa_rx_en -> err=-5", bss-info failures and instability
++		 * (seen live: 138 query timeouts). The HWA RxPost is driven correctly by
++		 * Fix A (DB1_2-only doorbell) + the WLC_E_HWA_EVENT handler
++		 * (brcmf_pcie_hwa_rxpost_event) - neither blocks, and together they give
++		 * wi_cnt>0 and a client that authorizes (4-way handshake completes). Do
++		 * NOT call any sleeping/iovar API from poll_work. */
++	}
++
++	/* Process ALL D2H rings every poll, not only when the mailbox doorbell bit
++	 * is set. Control completions set the mailbox bit (caught above), but HWA
++	 * RX/TX completions are signaled via soft-doorbells to host memory (not the
++	 * mailbox register). The fw still DMAs the completion + updated write-index
++	 * into the ring, so an unconditional rx_trigger picks them up without the
++	 * doorbell - this is what lets client frames (auth/assoc/data) reach hostapd. */
++	done = brcmf_proto_msgbuf_rx_trigger(&devinfo->pdev->dev);
++
++	/* The periodic dongle-console drain that used to live here is GONE
++	 * (2026-08-09). It was a bring-up window into the fw, but it ran inside the
++	 * only thread that drains RX/TX, and each printed line blocks on the
++	 * 115200-baud serial console - see the comment in
++	 * brcmf_pcie_bus_console_read(). The gate there is restored, so errors are
++	 * still reported from the paths that ask for them explicitly. */
++
++	/* A mailbox doorbell counts as work too: it means the fw is talking to us
++	 * even if this particular pass drained no ring items. */
++	brcmf_pcie_poll_rearm(devinfo, done + (status ? 1 : 0));
++}
++
+ 
+ static int brcmf_pcie_request_irq(struct brcmf_pciedev_info *devinfo)
+ {
+@@ -1031,6 +1383,29 @@ static int brcmf_pcie_ring_mb_write_rptr
+ 	brcmf_dbg(PCIE, "W r_ptr %d (%d), ring %d\n", commonring->r_ptr,
+ 		  commonring->w_ptr, ring->id);
+ 
++	/* HWA completion rings: because we ACK HWA_TXCPL_IDMA (bit25) and
++	 * HWA_RXCPL_IDMA (bit26) in hcap1, the fw keeps THEIR read index in its
++	 * internal HWA context too - it does not read our idxbuf for them. The RD
++	 * must therefore be published via the DB1_2 doorbell with the HWA type
++	 * (GPL dhd_msgbuf.c: TxCpl -> (rd<<16)|(6<<4), RxCpl -> (rd<<16)|
++	 * ((id-TXCPL)<<8)|(7<<4)). Without this the fw never learns we consumed
++	 * completions, so both rings stall after one wrap. */
++	if (devinfo->bca_ipc && !BRCMF_WIFI_RX_CLASSIC &&
++	    ring->id == BRCMF_D2H_MSGRING_TX_COMPLETE) {
++		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
++				       ((u32)commonring->r_ptr << 16) | (6 << 4));
++		return 0;
++	}
++	if (devinfo->bca_ipc && !BRCMF_WIFI_RX_CLASSIC &&
++	    ring->id == BRCMF_D2H_MSGRING_RX_COMPLETE) {
++		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
++				       ((u32)commonring->r_ptr << 16) |
++				       ((u32)(ring->id -
++					      BRCMF_D2H_MSGRING_TX_COMPLETE) << 8) |
++				       (7 << 4));
++		return 0;
++	}
++
+ 	devinfo->write_ptr(devinfo, ring->r_idx_addr, commonring->r_ptr);
+ 
+ 	return 0;
+@@ -1049,12 +1424,58 @@ static int brcmf_pcie_ring_mb_write_wptr
+ 	brcmf_dbg(PCIE, "W w_ptr %d (%d), ring %d\n", commonring->w_ptr,
+ 		  commonring->r_ptr, ring->id);
+ 
++	/* HWA RxPost: the write index must NOT be written to the DMA index array /
++	 * TCM - it is carried solely in the DB1_2 doorbell value into the HWA's
++	 * internal RxPost ring context (GPL dhd_msgbuf.c dhd_prot_ring_write_complete
++	 * l.7609-7622 "except case ... don't need update to host memory nor TCM").
++	 * Writing it here drives the ARM/iDMA path instead of the HWA, so the HWA
++	 * never drains RxPost. (TX completions already prove the HWA D2H path works;
++	 * only RxPost consumption is missing.) The doorbell is rung as usual in
++	 * brcmf_pcie_ring_mb_ring_bell, which is what actually wakes the HWA. */
++	/* task #53 (2026-07-26, 3x GPL RE verdict): for HWA RxPost the WR must NOT be
++	 * written to the host DMA index array / TCM at all. Stock skips it explicitly
++	 * (GPL dhd_prot_ring_write_complete, dhd_msgbuf.c:7613 "if (!HWA_RXPOST_ACTIVE
++	 * (ring)) { dhd_prot_dma_indx_set(...) }"; comment l.7609-7612: "The HWA_RXPOST
++	 * is using iDMA to update WR to HWA internal RxPost ring context. So they don't
++	 * need update to host memory nor TCM."). The WR reaches the HWA solely via the
++	 * DB1_2 doorbell value (brcmf_pcie_ring_mb_ring_bell). Our earlier "write BOTH
++	 * idxbuf + DB1_2" left a stale/misleading WR in the array; drop it. */
++	if (devinfo->bca_ipc && !BRCMF_WIFI_RX_CLASSIC &&
++	    ring->id == BRCMF_H2D_MSGRING_RXPOST_SUBMIT)
++		return 0;
++
+ 	devinfo->write_ptr(devinfo, ring->w_idx_addr, commonring->w_ptr);
+ 
+ 	return 0;
+ }
+ 
+ 
++/* iDMA H2D doorbell index for a ring (GPL dhd_idma_flowmgr_ringid_2_index):
++ * the two H2D common rings (control-submit id 0, rxpost-submit id 1) map to
++ * BCMPCIE_IDMA_H2D_COMMON_INDEX; TX flowrings are partitioned 32 per iDMA
++ * descriptor. db_index = (DMA_TYPE_IDMA << 4) | idma_index. */
++static u32 brcmf_pcie_h2d_idma_dbi(struct brcmf_pcie_ringbuf *ring)
++{
++	u16 idma_index;
++
++	if (ring->id < BRCMF_H2D_MSGRING_FLOWRING_IDSTART) {
++		idma_index = BRCMF_PCIE_IDMA_H2D_COMMON_INDEX;
++	} else {
++		/* H2D ring offset counts control-submit(0), rxpost(1), then flowrings */
++		u16 h2d_off = BRCMF_H2D_MSGRING_FLOWRING_IDSTART -
++			      BRCMF_H2D_MSGRING_CONTROL_SUBMIT +
++			      (ring->id - BRCMF_H2D_MSGRING_FLOWRING_IDSTART);
++
++		idma_index = BRCMF_PCIE_IDMA_H2D_COMMON_INDEX +
++			     h2d_off / BRCMF_PCIE_IDMA_FLOWS_PER_SET;
++		if (idma_index >= BRCMF_PCIE_IDMA_MAX_DESC)
++			idma_index = BRCMF_PCIE_IDMA_MAX_DESC - 1;
++	}
++
++	return (BRCMF_PCIE_IDMA_DMA_TYPE_IDMA << BRCMF_PCIE_IDMA_DMA_TYPE_SHIFT) |
++	       idma_index;
++}
++
+ static int brcmf_pcie_ring_mb_ring_bell(void *ctx)
+ {
+ 	struct brcmf_pcie_ringbuf *ring = (struct brcmf_pcie_ringbuf *)ctx;
+@@ -1064,8 +1485,36 @@ static int brcmf_pcie_ring_mb_ring_bell(
+ 		return -EIO;
+ 
+ 	brcmf_dbg(PCIE, "RING !\n");
+-	/* Any arbitrary value will do, lets use 1 */
+-	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->h2d_mailbox_0, 1);
++
++	/* Once the BCA/HWA fw has enabled iDMA it ignores the classic MAILBOX_0
++	 * doorbell and only drains H2D rings signaled via MAILBOX_2 with the iDMA
++	 * db_index (GPL dhd_prot_ring_write_complete). Mainline brcmfmac only ever
++	 * rang MAILBOX_0=1, so after pciedev_link the 43684 never saw our ioctl /
++	 * ring-config submissions -> control path dead (task #56). */
++	if (!BRCMF_WIFI_RX_CLASSIC &&
++	    ring->id == BRCMF_H2D_MSGRING_RXPOST_SUBMIT) {
++		/* HWA RxPost: ring ONLY DB1_2 (0x164). The WR is carried IN the doorbell
++		 * value itself (INDEX_VAL[31:16]); the HWA block reads its WR straight from
++		 * that register, it does NOT read our host idxbuf (Broadcom's DHD puts
++		 * the WR in the doorbell too). dhd_prot_ring_write_complete (dhd_msgbuf.c, ISC):
++		 *   db_index = (ring->wr << 16) | (DMA_TYPE_HWA_RXPOST << 4);  // type 5
++		 *   db1_2_ring_fn(...);            // -> PCIH2D_DB1_2 (0x164)
++		 * MAILBOX_2 (0x160, DMA_TYPE_IDMA) is the WRONG register: it is the
++		 * "else if (IDMA_ACTIVE)" branch (l.7629-7631) used ONLY for non-HWA
++		 * rings/flowrings and wakes the ARM/iDMA engine, never the HWA. Ringing it
++		 * for RxPost delivered the WR nowhere -> HWA wi_cnt stayed 0. (Verdict from
++		 * three reads of the DHD sources, 2026-07-26.) */
++		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
++				       ((u32)ring->commonring.w_ptr << 16) | (5 << 4));
++	} else if (devinfo->idma_active) {
++		/* control-submit, TX flowrings (or CLASSIC RxPost) -> ARM via MAILBOX_2 */
++		brcmf_pcie_write_reg32(devinfo,
++				       BRCMF_PCIE_PCIE2REG_H2D_MAILBOX_2,
++				       brcmf_pcie_h2d_idma_dbi(ring));
++	} else {
++		/* Any arbitrary value will do, lets use 1 */
++		brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->h2d_mailbox_0, 1);
++	}
+ 
+ 	return 0;
+ }
+@@ -1140,7 +1589,9 @@ brcmf_pcie_alloc_dma_and_ring(struct brc
+ 	u32 addr;
+ 	const u32 *ring_itemsize_array;
+ 
+-	if (devinfo->shared.version < BRCMF_PCIE_SHARED_VERSION_7)
++	if (devinfo->bca_ipc)
++		ring_itemsize_array = brcmf_ring_itemsize_bca;
++	else if (devinfo->shared.version < BRCMF_PCIE_SHARED_VERSION_7)
+ 		ring_itemsize_array = brcmf_ring_itemsize_pre_v7;
+ 	else
+ 		ring_itemsize_array = brcmf_ring_itemsize;
+@@ -1157,6 +1608,44 @@ brcmf_pcie_alloc_dma_and_ring(struct brc
+ 	addr = tcm_ring_phys_addr + BRCMF_RING_LEN_ITEMS_OFFSET;
+ 	brcmf_pcie_write_tcm16(devinfo, addr, ring_itemsize_array[ring_id]);
+ 
++	if (devinfo->bca_ipc) {
++		/* Tell the fw the WORK-ITEM FORMAT of each common ring. Without this
++		 * item_type stays 0 = MSGBUF_WI_WI64 (legacy 32B) while item_size=8,
++		 * i.e. a contradictory config the HWA can not fetch -> RxPost is never
++		 * consumed (no data RX at all). MSGBUF_WI_CWI32 = 1 (GPL bcmmsgbuf.h);
++		 * rings 1/3/4 (RxPost, TxCpl, RxCpl) are CWI32, the two control rings
++		 * stay legacy. Mirrors stock dhd_msgbuf.c:7193 -> dhd_pcie.c:3561. */
++		static const u8 bca_item_type[BRCMF_NROF_COMMON_MSGRINGS] = {
++			0,	/* 0 control submit  - legacy */
++			1,	/* 1 RxPost          - CWI32 */
++			0,	/* 2 control cmpl    - legacy */
++			1,	/* 3 TxComplete      - CWI32 */
++			1,	/* 4 RxComplete      - CWI32 */
++		};
++
++		brcmf_pcie_write_tcm16(devinfo,
++				       tcm_ring_phys_addr + BRCMF_RING_ID_OFFSET,
++				       (u16)ring_id);
++		brcmf_pcie_write_tcm8(devinfo,
++				      tcm_ring_phys_addr + BRCMF_RING_ITEM_TYPE_OFFSET,
++				      bca_item_type[ring_id]);
++
++		/* DIAG (task #53): read the ring_mem back so the log proves what the fw
++		 * actually sees. REMOVE before a clean build. */
++		dev_err(&devinfo->pdev->dev,
++			  "DIAG ring_mem[%u]: id=%u type=%u item_type=%u max=%u isz=%u\n",
++			  ring_id,
++			  brcmf_pcie_read_tcm16(devinfo,
++						tcm_ring_phys_addr + BRCMF_RING_ID_OFFSET),
++			  brcmf_pcie_read_tcm8(devinfo, tcm_ring_phys_addr + 2),
++			  brcmf_pcie_read_tcm8(devinfo,
++					       tcm_ring_phys_addr + BRCMF_RING_ITEM_TYPE_OFFSET),
++			  brcmf_pcie_read_tcm16(devinfo,
++						tcm_ring_phys_addr + BRCMF_RING_MAX_ITEM_OFFSET),
++			  brcmf_pcie_read_tcm16(devinfo,
++						tcm_ring_phys_addr + BRCMF_RING_LEN_ITEMS_OFFSET));
++	}
++
+ 	ring = kzalloc(sizeof(*ring), GFP_KERNEL);
+ 	if (!ring) {
+ 		dma_free_coherent(&devinfo->pdev->dev, size, dma_buf,
+@@ -1238,7 +1727,14 @@ static int brcmf_pcie_init_ringbuffers(s
+ 
+ 	memcpy_fromio(&ringinfo, devinfo->tcm + devinfo->shared.ring_info_addr,
+ 		      sizeof(ringinfo));
+-	if (devinfo->shared.version >= 6) {
++	if (devinfo->bca_ipc) {
++		/* pcie_ipc_rings_t shares the first 0x34 bytes with dhi_ringinfo but
++		 * the max_* words @0x34/0x36/0x38 mean max_h2d/max_d2h/max_flowrings
++		 * (dhi_ringinfo reads them as flowrings/submission/completion). */
++		max_submissionrings = le16_to_cpu(ringinfo.max_flowrings);
++		max_completionrings = le16_to_cpu(ringinfo.max_submissionrings);
++		max_flowrings = le16_to_cpu(ringinfo.max_completionrings);
++	} else if (devinfo->shared.version >= 6) {
+ 		max_submissionrings = le16_to_cpu(ringinfo.max_submissionrings);
+ 		max_flowrings = le16_to_cpu(ringinfo.max_flowrings);
+ 		max_completionrings = le16_to_cpu(ringinfo.max_completionrings);
+@@ -1249,8 +1745,18 @@ static int brcmf_pcie_init_ringbuffers(s
+ 		max_completionrings = BRCMF_NROF_D2H_COMMON_MSGRINGS;
+ 	}
+ 	if (max_flowrings > 512) {
+-		brcmf_err(bus, "invalid max_flowrings(%d)\n", max_flowrings);
+-		return -EIO;
++		if (devinfo->bca_ipc) {
++			/* The 43684 advertises max_flowrings=528; brcmfmac's flowring
++			 * infrastructure tops out at 512, which is plenty for an AP. Cap
++			 * it (the host chooses how many flowrings to create) rather than
++			 * failing the whole ring setup. */
++			brcmf_dbg(PCIE, "BCA max_flowrings %d capped to 512\n",
++				  max_flowrings);
++			max_flowrings = 512;
++		} else {
++			brcmf_err(bus, "invalid max_flowrings(%d)\n", max_flowrings);
++			return -EIO;
++		}
+ 	}
+ 
+ 	if (devinfo->dma_idx_sz != 0) {
+@@ -1326,6 +1832,22 @@ static int brcmf_pcie_init_ringbuffers(s
+ 		ring->id = i;
+ 		devinfo->shared.commonrings[i] = ring;
+ 
++		if (devinfo->bca_ipc && i == 0) {
++			/* DIAG (ioctl-timeout debug): read back the control-submit ring
++			 * descriptor the dongle will consume from TCM + the index addrs.
++			 * The 43684 fw reads 0xdeaddead from this ring -> confirm whether
++			 * the desc (addr/size) or the w/r index location is the mismatch. */
++			brcmf_err(bus,
++				  "DIAG ring0(ctrl-sub): tcm_desc=0x%08x max=%u itemsz=%u haddr=0x%08x_%08x w_idx@0x%08x r_idx@0x%08x idxsz=%u idxbuf_dma=0x%llx\n",
++				  ring_mem_ptr,
++				  brcmf_pcie_read_tcm16(devinfo, ring_mem_ptr + BRCMF_RING_MAX_ITEM_OFFSET),
++				  brcmf_pcie_read_tcm16(devinfo, ring_mem_ptr + BRCMF_RING_LEN_ITEMS_OFFSET),
++				  brcmf_pcie_read_tcm32(devinfo, ring_mem_ptr + BRCMF_RING_MEM_BASE_ADDR_OFFSET + 4),
++				  brcmf_pcie_read_tcm32(devinfo, ring_mem_ptr + BRCMF_RING_MEM_BASE_ADDR_OFFSET),
++				  h2d_w_idx_ptr, h2d_r_idx_ptr, devinfo->dma_idx_sz,
++				  (u64)devinfo->idxbuf_dmahandle);
++		}
++
+ 		h2d_w_idx_ptr += idx_offset;
+ 		h2d_r_idx_ptr += idx_offset;
+ 		ring_mem_ptr += BRCMF_RING_MEM_SZ;
+@@ -1382,12 +1904,25 @@ fail:
+ }
+ 
+ 
++/* BCA/CWI64 (43684): pcie_ipc+52/+56 are NOT the legacy "D2H scratch" - in the
++ * BCA IPC layout they are host_mem_len / host_mem_haddr64 (GPL bcmpcie.h:433-466),
++ * i.e. an extension of the DONGLE's heap into host DRAM. The fw allocates per-STA
++ * structures there (BCM_HOST_MEM_SCB - SCB and its "cubbies"). Mainline brcmfmac
++ * publishes an 8-byte buffer, so the fw has nowhere to put the AP cubby of a
++ * joining station and refuses the association:
++ *   CONSOLE: wl0:ap cubby of scb [<sta mac>] NULL, Dump:state[0] oldstate[2]
++ * followed by WLC_E_DEAUTH reason 1 and never a WLC_E_ASSOC_IND (task #53).
++ * Stock size (dhd_msgbuf.c:2453-2473): ROUNDUP(D2H_SCRATCH,4096)=4096
++ *   + ROUNDUP(BCM_DHDHDR_MAXIMUM(3072) * BCM_DHDHDR_SIZE(256), 4096) = 786432
++ *   + DMA_HOST_BUFFER_LEN (0x80000) = 524288   -> 1314816 bytes. */
++#define BRCMF_BCA_HOST_MEM_LEN		1314816
++
+ static void
+ brcmf_pcie_release_scratchbuffers(struct brcmf_pciedev_info *devinfo)
+ {
+ 	if (devinfo->shared.scratch) {
+ 		dma_free_coherent(&devinfo->pdev->dev,
+-				  BRCMF_DMA_D2H_SCRATCH_BUF_LEN,
++				  devinfo->scratch_len,
+ 				  devinfo->shared.scratch,
+ 				  devinfo->shared.scratch_dmahandle);
+ 		devinfo->shared.scratch = NULL;
+@@ -1407,9 +1942,25 @@ static int brcmf_pcie_init_scratchbuffer
+ 	u64 address;
+ 	u32 addr;
+ 
++	/* DIAG (task #53): what does the fw itself publish here before we overwrite
++	 * it? A non-zero len would mean the dongle is REQUESTING a host_mem size. */
++	if (devinfo->bca_ipc)
++		brcmf_err(bus, "DIAG host_mem PRE: len=%u lo=0x%08x hi=0x%08x\n",
++			  brcmf_pcie_read_tcm32(devinfo,
++				devinfo->shared.tcm_base_address +
++				BRCMF_SHARED_DMA_SCRATCH_LEN_OFFSET),
++			  brcmf_pcie_read_tcm32(devinfo,
++				devinfo->shared.tcm_base_address +
++				BRCMF_SHARED_DMA_SCRATCH_ADDR_OFFSET),
++			  brcmf_pcie_read_tcm32(devinfo,
++				devinfo->shared.tcm_base_address +
++				BRCMF_SHARED_DMA_SCRATCH_ADDR_OFFSET + 4));
++
++	devinfo->scratch_len = devinfo->bca_ipc ? BRCMF_BCA_HOST_MEM_LEN
++					        : BRCMF_DMA_D2H_SCRATCH_BUF_LEN;
+ 	devinfo->shared.scratch =
+ 		dma_alloc_coherent(&devinfo->pdev->dev,
+-				   BRCMF_DMA_D2H_SCRATCH_BUF_LEN,
++				   devinfo->scratch_len,
+ 				   &devinfo->shared.scratch_dmahandle,
+ 				   GFP_KERNEL);
+ 	if (!devinfo->shared.scratch)
+@@ -1422,7 +1973,10 @@ static int brcmf_pcie_init_scratchbuffer
+ 	brcmf_pcie_write_tcm32(devinfo, addr + 4, address >> 32);
+ 	addr = devinfo->shared.tcm_base_address +
+ 	       BRCMF_SHARED_DMA_SCRATCH_LEN_OFFSET;
+-	brcmf_pcie_write_tcm32(devinfo, addr, BRCMF_DMA_D2H_SCRATCH_BUF_LEN);
++	brcmf_pcie_write_tcm32(devinfo, addr, devinfo->scratch_len);
++	if (devinfo->bca_ipc)
++		brcmf_err(bus, "BCA host_mem: %u bytes @ 0x%llx (SCB/cubby heap)\n",
++			  devinfo->scratch_len, (u64)devinfo->shared.scratch_dmahandle);
+ 
+ 	devinfo->shared.ringupd =
+ 		dma_alloc_coherent(&devinfo->pdev->dev,
+@@ -1462,11 +2016,199 @@ static int brcmf_pcie_preinit(struct dev
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+ 	struct brcmf_pciedev *buspub = bus_if->bus_priv.pcie;
++	u16 cmd;
+ 
+ 	brcmf_dbg(PCIE, "Enter\n");
+ 
++	/* .preinit runs from brcmf_bus_started right before the core issues its first
++	 * ioctl (cur_etheraddr). Force PCI bus mastering at this LAST point (the
++	 * 43684 firmware download resets the endpoint, clearing PCI_COMMAND_MASTER)
++	 * and log the readback, so we know the master bit's state exactly at ioctl
++	 * time. Without mastering the dongle can't DMA the rings (reads 0xdeaddead).
++	 * setpci proved the write sticks; question is whether it holds here. */
++	pci_read_config_word(buspub->devinfo->pdev, PCI_COMMAND, &cmd);
++	pci_write_config_word(buspub->devinfo->pdev, PCI_COMMAND,
++			      cmd | PCI_COMMAND_MASTER);
++	pci_read_config_word(buspub->devinfo->pdev, PCI_COMMAND, &cmd);
++	brcmf_err(bus_if, "DIAG preinit: PCI_COMMAND after force-master = 0x%04x\n",
++		  cmd);
++
++	/* DIAG host-readback: does our posted control-submit-ring data actually reach
++	 * DRAM? Read ring 0's buffer (via the CPU coherent mapping) + the host write
++	 * pointer. ioctlresp/event buffers are posted during attach (before preinit),
++	 * so the data should already be there. If buf[] shows valid msgtypes but the
++	 * dongle reads 0xdeaddead, the dongle's INBOUND DMA isn't landing; if buf[] is
++	 * poison/zero too, the host-side post never wrote to DRAM. */
++	if (buspub->devinfo->shared.commonrings[0] &&
++	    buspub->devinfo->shared.commonrings[0]->commonring.buf_addr) {
++		struct brcmf_commonring *cr =
++			&buspub->devinfo->shared.commonrings[0]->commonring;
++		u32 *p = cr->buf_addr;
++
++		brcmf_err(bus_if,
++			  "DIAG host-readback ring0: buf[0..3]=%08x %08x %08x %08x w_ptr=%u r_ptr=%u depth=%u\n",
++			  p[0], p[1], p[2], p[3], cr->w_ptr, cr->r_ptr, cr->depth);
++	}
++
++	/* Cold-boot race fix (task #56, serial-DIAG 2026-07-18). On a FRESH fw the
++	 * dongle re-inits its own PCIe core a few seconds into its boot
++	 * (pciedev_link_pcie_ipc: "enable IDMA|HWA"), briefly dropping the link
++	 * (DL_Down + retrain) and clearing bus-mastering. Our preinit runs AHEAD of
++	 * that (~65s) while the fw is still loading ucode/attaching (~68s), so a raw
++	 * BAR0 access (intr_enable/hostready) races the reset and CPU-aborts — the
++	 * host stalled at intr_enable with the fw fully attached (wlc_bmac_attach,
++	 * ThreadX) but no wiphy. FIX: before ANY raw BAR0, wait for the fw to finish
++	 * and arm PCIE_IDMA_MODE_EN in PCIControl (reg 0x00) == link stable. Probe
++	 * link-up via config space (abort-safe) and re-assert master each poll; only
++	 * touch PCIControl (BAR0) while the link is up. The fw runs pciedev_link
++	 * autonomously (before our hostready), so IDMA_MODE_EN appears here. */
++	if (buspub->devinfo->bca_ipc) {
++		u32 pcictl = 0;
++		int wc, down = 0;
++
++		for (wc = 0; wc < 5000; wc++) {
++			pci_read_config_word(buspub->devinfo->pdev, PCI_COMMAND, &cmd);
++			if (!(cmd & PCI_COMMAND_MASTER))
++				pci_write_config_word(buspub->devinfo->pdev,
++						PCI_COMMAND, cmd | PCI_COMMAND_MASTER);
++			if (!brcmf_pcie_link_up(buspub->devinfo)) {
++				down++;
++				usleep_range(1000, 2000);
++				continue;
++			}
++			pcictl = brcmf_pcie_read_reg32(buspub->devinfo,
++					BRCMF_PCIE_PCIE2REG_PCICONTROL);
++			if (pcictl & BRCMF_PCIE_PCICONTROL_IDMA_MODE_EN)
++				break;
++			usleep_range(1000, 2000);
++		}
++		brcmf_err(bus_if,
++			  "BCA fw-link-stable: PCIControl=0x%08x after %dms (link_down=%d IDMA_EN=%d HWA_EN=%d)\n",
++			  pcictl, wc, down,
++			  !!(pcictl & BRCMF_PCIE_PCICONTROL_IDMA_MODE_EN),
++			  !!(pcictl & BRCMF_PCIE_PCICONTROL_HWA_EN));
++	}
++
++	/* Link is stable now (fw's pciedev_link done + iDMA armed); raw BAR0 is safe. */
+ 	brcmf_pcie_intr_enable(buspub->devinfo);
++	brcmf_err(bus_if, "DIAG preinit: intr_enable done, link_up=%d -> hostready\n",
++		  brcmf_pcie_link_up(buspub->devinfo));
+ 	brcmf_pcie_hostready(buspub->devinfo);
++	brcmf_err(bus_if, "DIAG preinit: hostready done\n");
++
++	if (buspub->devinfo->bca_ipc) {
++		u32 pcictl = 0;
++		int wc, down = 0;
++
++		/* Wait for the fw to become READY before the first control ioctl.
++		 * brcmf_c_preinit_dcmds (cur_etheraddr) runs right after preinit returns,
++		 * but on a COLD fw the dongle is still booting (ucode + wlc_bmac_attach)
++		 * and only runs pciedev_link_pcie_ipc (which sets PCIE_IDMA_MODE_EN, ~14s
++		 * after the fw download) once that finishes. Sending the ioctl before then
++		 * races the fw -> 2s query timeout -> attach fails, poll gets cancelled, no
++		 * wiphy (HW-tested c8: intr_enable/hostready passed but cur_etheraddr -5).
++		 * Wait here for IDMA_MODE_EN (fw ready). Probe link-up via config space
++		 * (abort-safe) and re-assert master each poll — the fw's pciedev_link reset
++		 * clears it. Up to ~22s; the fw is normally ready ~4s after hostready. */
++		for (wc = 0; wc < 15000; wc++) {
++			pci_read_config_word(buspub->devinfo->pdev, PCI_COMMAND, &cmd);
++			if (!(cmd & PCI_COMMAND_MASTER))
++				pci_write_config_word(buspub->devinfo->pdev,
++						PCI_COMMAND, cmd | PCI_COMMAND_MASTER);
++			if (!brcmf_pcie_link_up(buspub->devinfo)) {
++				down++;
++				usleep_range(1000, 2000);
++				continue;
++			}
++			pcictl = brcmf_pcie_read_reg32(buspub->devinfo,
++					BRCMF_PCIE_PCIE2REG_PCICONTROL);
++			if (pcictl & BRCMF_PCIE_PCICONTROL_IDMA_MODE_EN)
++				break;
++			usleep_range(1000, 2000);
++		}
++		brcmf_err(bus_if,
++			  "BCA fw-ready: PCIControl=0x%08x after %dms (link_down=%d IDMA_EN=%d HWA_EN=%d)\n",
++			  pcictl, wc, down,
++			  !!(pcictl & BRCMF_PCIE_PCICONTROL_IDMA_MODE_EN),
++			  !!(pcictl & BRCMF_PCIE_PCICONTROL_HWA_EN));
++
++		/* The fw has enabled iDMA: from now on ALL H2D submissions (the config
++		 * below, the first ioctl, later flowrings) must ring the iDMA doorbell
++		 * (MAILBOX_2), not the classic one - else the fw ignores them. */
++		if (pcictl & BRCMF_PCIE_PCICONTROL_IDMA_MODE_EN)
++			buspub->devinfo->idma_active = true;
++
++		/* *** RxPost HWA doorbell RE-ASSERT (task #53, root-cause fix 2026-07-26) ***
++		 *
++		 * ORDERING BUG (proven in code): the initial RxPost fill of max_rxbufpost
++		 * buffers runs in brcmf_proto_msgbuf_attach() (brcmf_msgbuf_rxbuf_data_fill),
++		 * which core.c calls from brcmf_attach() BEFORE brcmf_bus_started() ->
++		 * brcmf_bus_preinit() (this function). So at fill time idma_active is still
++		 * false AND the fw has not yet raised IDMA_EN/HWA_EN: the fill's doorbell went
++		 * out on the classic MAILBOX_0, which the HWA ignores, and the WR landed in the
++		 * idxbuf the HWA never reads (that is exactly the observed "rxpost w=512 r=0").
++		 * Nothing ever rings RxPost again - refills only happen on RX completions, which
++		 * can not arrive while the HWA has no buffers -> permanent deadlock, zero data RX.
++		 *
++		 * Fix: now that the fw reports ready (IDMA/HWA enabled), re-assert the RxPost
++		 * doorbell with the current write index so the HWA finally learns about the
++		 * already-posted buffers. Value = (wr << INDEX_VAL_SHIFT=16) |
++		 * (DMA_TYPE_HWA_RXPOST=5 << DMA_TYPE_SHIFT=4), per GPL dhd_msgbuf.c:7623-7628.
++		 * This mirrors stock ordering: post buffers first, ring the dongle once ready. */
++		if (!BRCMF_WIFI_RX_CLASSIC) {
++			struct brcmf_pcie_ringbuf *rxp =
++				buspub->devinfo->shared.commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
++
++			if (rxp && rxp->commonring.w_ptr) {
++				u32 db = ((u32)rxp->commonring.w_ptr << 16) | (5 << 4);
++
++				/* iDMA sync (MAILBOX_2) THEN HWA wake (DB1_2) - see ring_bell */
++				brcmf_pcie_write_reg32(buspub->devinfo,
++						       BRCMF_PCIE_PCIE2REG_H2D_MAILBOX_2,
++						       (1 << 4) | 1);
++				brcmf_pcie_write_reg32(buspub->devinfo,
++						       BRCMF_PCIE_PCIE2REG_H2D_DB1_2, db);
++				brcmf_err(bus_if,
++					  "RxPost re-assert after fw-ready: wr=%u db=0x%08x (MB2 iDMA + DB1_2)\n",
++					  rxp->commonring.w_ptr, db);
++			}
++		}
++
++		/* ARM the HWA RX completion path (task #53, c33). Config the D2H
++		 * soft-doorbell for the completion rings (CONTROL/TX/RX_COMPLETE),
++		 * matching stock's "Config doorbell for d2h_rings <3>"
++		 * (dhd_prot_runner_preinit, DHD_RNR_SET_RXCMPL_OFFL). This tells the fw's
++		 * HWA WHERE to signal RX completions - and without it the HWA never
++		 * reaches the state where it asks the host to post RxPost (it never emits
++		 * WLC_E_HWA_EVENT). We point it at a host buffer we do not need to watch:
++		 * we still POLL the D2H rings + serve the fw's RxPost STOP/POST requests
++		 * (brcmf_pcie_hwa_rxpost_event, subscribed via event 181 in fweh). c20
++		 * sent this alone (no event handling) and it did nothing; the missing
++		 * halves - subscription (c32) + handler (c31) - are now in place. */
++		if (buspub->devinfo->idma_active &&
++		    (buspub->devinfo->bca_dcap1 & BRCMF_PCIE_DCAP1_HWA_RX))
++			brcmf_msgbuf_config_soft_doorbell(bus_if->drvr);
++
++		/* Turn the HWA RX blocks on, as Broadcom's DHD does on WLC_E_HWA_EVENT
++		 * ("hwa_rx_en"=1 from dhd_hwa_event_handler() in dhd_linux.c, ISC).
++		 * Sent here whether the event comes or not: the fallback in case the fw
++		 * never emits WLC_E_HWA_RX_POST; the work retries for ~20s so it also
++		 * lands after "wl up" (which may otherwise turn the blocks off again).
++		 * Deferred - the iovar sleeps. */
++		buspub->devinfo->hwa_rxen_tries = 0;
++		if (buspub->devinfo->bca_dcap1 & BRCMF_PCIE_DCAP1_HWA_RX)
++			schedule_delayed_work(&buspub->devinfo->hwa_rxen_work,
++					      msecs_to_jiffies(1500));
++		else
++			brcmf_err(bus_if,
++				  "HWA-RX not advertised (dcap1=0x%08x) - non-Runner host-D2H fw, skipping speculative hwa_rx_en/soft-doorbell\n",
++				  buspub->devinfo->bca_dcap1);
++
++		/* Start the poll now (re-asserts bus master, drains the D2H
++		 * control + RX/TX completion rings). It paces itself from here on
++		 * - see brcmf_pcie_poll_rearm(). */
++		brcmf_pcie_poll_rearm(buspub->devinfo, 1);
++	}
+ 
+ 	return 0;
+ }
+@@ -1583,6 +2325,118 @@ static int brcmf_pcie_reset(struct devic
+ 	return err;
+ }
+ 
++/* WLC_E_HWA_EVENT (181) reason sub-codes (GPL bcmevent.h). */
++#define BRCMF_HWA_RX_STOP		0	/* stop RxPost, HWA reset its ring ctx */
++#define BRCMF_HWA_RX_POST		1	/* (re)post RX buffers to the HWA      */
++#define BRCMF_HWA_RX_REINIT		2	/* re-post + re-enable Rx blocks       */
++#define BRCMF_HWA_RX_STOP_REFILL	3	/* stop RxPost                          */
++
++/* HWA RxPost is EVENT-DRIVEN by the fw (task #53). The 43684 does not consume
++ * the RxPost ring just because we ring the doorbell - it runs a STOP->POST
++ * handshake over WLC_E_HWA_EVENT and only reads RxPost after it has told the
++ * host to (re)post. GPL dhd_msgbuf.c dhd_prot_process_hwa_event l.9062 +
++ * dhd_prot_rxpost_upd l.8883. We keep the initial RX buffers posted and just
++ * replay the DB1_2 doorbell the fw is waiting for: wr=0 on STOP (HWA reset its
++ * ring context), the current write index on POST/REINIT (re-read the buffers).
++ * Value = (wr << INDEX_VAL_SHIFT=16) | (DMA_TYPE_HWA_RXPOST=5 << DMA_TYPE_SHIFT=4). */
++/* 40 * 500 ms = 20 s: covers the whole bring-up window (wl up / hostapd start).
++ * Each try is one control message and a refusal is only logged, so the
++ * retries cost nothing when the firmware does not need them. */
++#define BRCMF_HWA_RXEN_TRIES	40
++
++/* Sends "hwa_rx_en"=1, "Enable hwa Rx blocks to resume receiving packets" in
++ * the words of Broadcom's DHD, which sends it from dhd_hwa_event_handler()
++ * (dhd_linux.c, ISC licence) on WLC_E_HWA_EVENT and also defers it to a
++ * workqueue. Kept OUT of poll_work on purpose: the iovar
++ * sleeps and poll_work is our only control-completion drain. */
++static void brcmf_pcie_hwa_rxen_work(struct work_struct *work)
++{
++	struct brcmf_pciedev_info *devinfo = container_of(work,
++			struct brcmf_pciedev_info, hwa_rxen_work.work);
++	struct brcmf_bus *bus_if = dev_get_drvdata(&devinfo->pdev->dev);
++	struct brcmf_if *ifp;
++
++	if (!devinfo->bca_ipc || !bus_if || !bus_if->drvr)
++		return;
++	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
++		return;
++	/* Safety: never poke hwa_rx_en on a fw that did not advertise HWA-RX -
++	 * it breaks association on the non-Runner host-D2H fw (see
++	 * BRCMF_PCIE_DCAP1_HWA_RX). Belt-and-braces; the scheduler is already
++	 * gated in preinit. */
++	if (!(devinfo->bca_dcap1 & BRCMF_PCIE_DCAP1_HWA_RX))
++		return;
++
++	ifp = brcmf_get_ifp(bus_if->drvr, 0);
++	if (ifp && ifp->ndev) {
++		s32 err = brcmf_fil_iovar_int_set(ifp, "hwa_rx_en", 1);
++
++		/* Log success ONCE, errors rate-limited. Every
++		 * RX_POST event clears hwa_rxen_tries and re-arms this work, so an
++		 * an unconditional printk would loop forever alongside traffic, and on
++		 * a 115200 console one message costs ~17 ms of blocked thread. */
++		if (err)
++			dev_warn_ratelimited(&devinfo->pdev->dev,
++					     "hwa_rx_en=1 failed, err=%d (try %u)\n",
++					     err, devinfo->hwa_rxen_tries);
++		else if (!devinfo->hwa_rx_enabled)
++			brcmf_err(bus_if, "HWA hwa_rx_en=1 OK (try %u)\n",
++				  devinfo->hwa_rxen_tries);
++		if (!err)
++			devinfo->hwa_rx_enabled = true;
++	}
++
++	/* Re-arm regardless of success: a wl down/up during bring-up may turn the
++	 * HWA RX blocks off again, and the iovar is cheap. */
++	if (++devinfo->hwa_rxen_tries < BRCMF_HWA_RXEN_TRIES)
++		schedule_delayed_work(&devinfo->hwa_rxen_work,
++				      msecs_to_jiffies(500));
++}
++
++static void brcmf_pcie_hwa_rxpost_event(struct device *dev, u32 reason)
++{
++	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
++	struct brcmf_pciedev *pcie_bus_dev = bus_if->bus_priv.pcie;
++	struct brcmf_pciedev_info *devinfo = pcie_bus_dev->devinfo;
++	struct brcmf_pcie_ringbuf *rxp;
++	u16 wr;
++
++	if (!devinfo->idma_active)
++		return;
++	rxp = devinfo->shared.commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
++	if (!rxp)
++		return;
++
++	/* MIND the printks in this function: the firmware calls it via event 181 on
++	 * EVERY RxPost refill, so under traffic it runs hundreds of times a second.
++	 * The console is a 115200 serial line with "ignore_loglevel" - one printk
++	 * blocks the thread for ~17 ms, which at that rate eats all throughput.
++	 * Hence dev_*_ratelimited/brcmf_dbg instead of brcmf_err. */
++	switch (reason) {
++	case BRCMF_HWA_RX_STOP_REFILL:
++		/* Stock only sets prot->rxpost_stop = TRUE here (no doorbell).
++		 * Ringing DB1_2 with wr=0 told the HWA the ring was empty - wrong. */
++		dev_warn_ratelimited(dev, "HWA-RXPOST STOP_REFILL (no doorbell)\n");
++		return;
++	case BRCMF_HWA_RX_STOP:
++		wr = 0;
++		break;
++	default: /* BRCMF_HWA_RX_POST / BRCMF_HWA_RX_REINIT */
++		wr = rxp->commonring.w_ptr;
++		break;
++	}
++	brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
++			       ((u32)wr << 16) | (5 << 4));
++	brcmf_dbg(PCIE, "HWA-RXPOST reason=%u -> DB1_2 wr=%u\n", reason, wr);
++
++	/* POST/REINIT also mean "enable Rx blocks" (GPL bcmevent.h:586). We are in
++	 * poll_work context here, so hand the sleeping iovar to its own work item. */
++	if (reason == BRCMF_HWA_RX_POST || reason == BRCMF_HWA_RX_REINIT) {
++		devinfo->hwa_rxen_tries = 0;
++		mod_delayed_work(system_wq, &devinfo->hwa_rxen_work, 0);
++	}
++}
++
+ static const struct brcmf_bus_ops brcmf_pcie_bus_ops = {
+ 	.preinit = brcmf_pcie_preinit,
+ 	.txdata = brcmf_pcie_tx,
+@@ -1595,6 +2449,7 @@ static const struct brcmf_bus_ops brcmf_
+ 	.get_blob = brcmf_pcie_get_blob,
+ 	.reset = brcmf_pcie_reset,
+ 	.debugfs_create = brcmf_pcie_debugfs_create,
++	.hwa_rxpost_event = brcmf_pcie_hwa_rxpost_event,
+ };
+ 
+ 
+@@ -1634,6 +2489,183 @@ brcmf_pcie_init_share_ram_info(struct br
+ 	shared->flags = brcmf_pcie_read_tcm32(devinfo, sharedram_addr);
+ 	shared->version = (u8)(shared->flags & BRCMF_PCIE_SHARED_VERSION_MASK);
+ 	brcmf_dbg(PCIE, "PCIe protocol version %d\n", shared->version);
++
++	/* BCM43684 speaks Broadcom's BCA PCIE-IPC (rev 0x81, flags bit7) instead of
++	 * the legacy pciedev_shared_t (rev 5) mainline understands. Detect it and
++	 * stash the pcie_ipc_t capabilities (dcap1@0x50, wi_formats@0xbc — offsets
++	 * found by reverse engineering) for the
++	 * CWI64 ring codec (brcmf_cwi.c). Until that codec + hostcap/ring setup is
++	 * wired we halt cleanly here instead of driving the dongle with legacy rings. */
++	if (shared->version & 0x80) {
++		u32 rings_daddr;
++
++		devinfo->bca_ipc = true;
++
++		/* Revision gate (task #65). The test above is deliberately only
++		 * bit7, because that is what marks "this is BCA IPC, not the
++		 * legacy pciedev_shared_t". It does NOT mean every BCA revision
++		 * is understood: everything below implements rev 0x81 ONLY.
++		 *
++		 * Revisions seen in the wild come straight from the vendor tree:
++		 * PCIE_IPC_REVISION = PCIE_IPC_BCA_REV(0x80) | PCIE_IPC_VERSION,
++		 * and PCIE_IPC_VERSION is 1 here, 3 in impl69 (RT-AX86U,
++		 * GT-AXE11000 -> 0x83) and 5 in impl87 (-> 0x85). The pcie_ipc
++		 * layout is unchanged, so parsing keeps working across all of them.
++		 *
++		 * What DOES change is Host Memory Extension, and it is NOT
++		 * optional: MEASURED 2026-08-24 with the impl87 blob (rev 0x85,
++		 * dcap1=0x208b0000, bit19 set). The dongle logs "HME LINK ...
++		 * dcap<1> hcap<0>", "DHD not HME compatible", "Link HME failure",
++		 * then halts - and the host panics in msgbuf rx_trigger. If bit19
++		 * is set in dcap1 the host MUST implement HME; leaving it clear
++		 * in hcap1 is refused, not silently downgraded. */
++		if (shared->version > 0x81)
++			brcmf_err(bus, "BCA-IPC rev 0x%02x > 0x81 (impl69=0x83, impl87=0x85) - "
++				  "only 0x81 implemented. If dcap1 bit19 (HOST_MEM_EXTN) is "
++				  "set this WILL fail: the dongle refuses a non-HME host and "
++				  "halts (measured, task #65).\n",
++				  shared->version);
++
++		/* Re-assert PCI bus mastering. pci_set_master() runs once early in
++		 * brcmf_pcie_probe, but bringing up the 43684 (firmware download +
++		 * dongle reset) resets the PCIe endpoint and clears PCI_COMMAND_MASTER
++		 * back to 0 (confirmed live: COMMAND=0x0002 = MEM only, no MASTER).
++		 * Without bus mastering the dongle cannot DMA host memory, so it reads
++		 * 0xdeaddead from the (correctly addressed, DIAG-verified) control-submit
++		 * ring -> ioctl times out -> firmware watchdog-crashes. init_share_ram_info
++		 * runs after the firmware has booted (shared RAM is populated) and there is
++		 * no further endpoint reset before the rings are used, so this sticks. */
++		pci_set_master(devinfo->pdev);
++		devinfo->bca_flags = shared->flags;
++		devinfo->bca_dcap1 =
++			brcmf_pcie_read_tcm32(devinfo, sharedram_addr + 0x50);
++		/* rings_daddr = pcie_ipc.rings_daddr32 (offset 0x30); the WI formats
++		 * and rxbuflen live in the pcie_ipc_rings_t it points at, NOT in
++		 * pcie_ipc (that earlier +0xbc read was wrong). */
++		rings_daddr = brcmf_pcie_read_tcm32(devinfo, sharedram_addr + 0x30);
++		devinfo->bca_wifmt =
++			brcmf_pcie_read_tcm32(devinfo, rings_daddr + 0x3c);
++
++		/* Host capabilities (pcie_ipc.hcap1 @ +0x58) = 0x0e860281 (PHASE 0, task #53):
++		 * rev 0x81 | HW_COHERENCY | ACWI | FLOWRING_TID | IDMA | HWA TXCPL/RXCPL/TXPOST;
++		 * *** HWA_RXPOST_IDMA (bit24, 0x01000000) CLEARED *** (stock is 0x0f860281).
++		 *
++		 * Everything host-side is proven correct and complete: DB1_2 (0x164) RxPost
++		 * doorbell with value (wr<<16)|(DMA_TYPE_HWA_RXPOST<<4) (ring_mb_ring_bell),
++		 * WLC_E_HWA_EVENT(181) handler (brcmf_pcie_hwa_rxpost_event), event subscription
++		 * CONFIRMED live in the fw mask (c36 event_msgs_ext readback bit181=1), and the
++		 * D2H soft-doorbell config. Yet the fw never EMITS WLC_E_HWA_RX_POST, so it never
++		 * asks us to fill RxPost -> no data RX.
++		 *
++		 * Hypothesis: acking HWA_RXPOST_IDMA tells the fw "the Runner will iDMA RxPost
++		 * autonomously - do not ask the host", so it stays silent. dcap1=0x2f860000 has
++		 * bit24, so the fw sees our ack. Clear ONLY bit24 (keep RXCPL/TXCPL/TXPOST HWA)
++		 * so the fw falls back to host-driven RxPost and emits WLC_E_HWA_RX_POST, which
++		 * our handler then services. NOT the same as c26 (that cleared ALL HWA and had
++		 * no subscription/handler/soft-doorbell). If the fw now emits the event -> RX
++		 * works with no Runner; if still silent -> RxPost is genuinely Runner-gated. */
++		/* COHERENT HWA-RXPOST test (task #53, 2026-07-26):
++		 * = 0x0f860281 = stock, HWA_RXPOST_IDMA(bit24) + HWA_RXCPL_IDMA(bit26) +
++		 * TXCPL(25) + TXPOST(27) all ACKed. Reading dhd_msgbuf.c:7610-7639 + dhd_pcie.h
++		 * :82-115 proved: the 43684 fdap fw keeps the RxPost WR in its INTERNAL HWA
++		 * ring-context, updated ONLY by the DB1_2 (0x164) doorbell carrying
++		 * (wr<<16)|(DMA_TYPE_HWA_RXPOST=5<<4) - it NEVER reads the host idxbuf for
++		 * RxPost. dcap1=0x2f860000 HAS bit24 set (nibble6=0xf), so the fw advertises
++		 * HWA RxPost; the host MUST ACK bit24 here for the fw to honour our DB1_2
++		 * doorbell. ALL prior experiments CLEARED bit24 (wrong hypothesis "ACK ->
++		 * fw expects Runner"), and c30 made DB1_2 event-driven (event never fired).
++		 * The COHERENT combo (bit24 ACK + BRCMF_WIFI_RX_CLASSIC=0 proactive DB1_2 +
++		 * skip idxbuf) was never tried -> this test. If the dongle now consumes
++		 * RxPost (RD moves / RxComplete idxtail moves / hwa_db 0x3 fires on client
++		 * connect) -> host-only WiFi-RX works with NO Runner. */
++		/* *** 2026-07-27: hcap1 MUST MATCH THE PATH WE ACTUALLY DRIVE ***
++		 * pcie_ipc is a NEGOTIATION: dcap1 = what the dongle can do, hcap1 = what
++		 * the host can do; the fw uses the intersection. The production blob
++		 * (config_pcie_fdap_release_airiq) advertises dcap1=0x2f860000 i.e. all
++		 * four HWA nibble bits 24-27, while the mfgtest blob advertised
++		 * 0x20020000 (no HWA). Until now we ACKed 0x0f860281 (HWA on) while
++		 * BRCMF_WIFI_RX_CLASSIC=1 drives the CLASSIC RxPost (MAILBOX_2 + idxbuf)
++		 * - a contradiction: the fw thinks a HWA agent (the Runner, absent here)
++		 * feeds RxPost, so it never completes STA data to our host ring.
++		 * With CLASSIC we must therefore advertise NO HWA, so the fw negotiates
++		 * down to plain host-D2H msgbuf - the path monitor mode proved works.
++		 * Keep rev 0x81 | HW_COHERENCY | ACWI | FLOWRING_TID | IDMA. */
++#define BRCMF_PCIE_HCAP1_BASE		0x00860281u	/* no HWA nibble */
++#define BRCMF_PCIE_HCAP1_HWA		0x0f000000u	/* RXPOST|TXCPL|RXCPL|TXPOST */
++		devinfo->bca_hcap1 = BRCMF_WIFI_RX_CLASSIC ?
++				     BRCMF_PCIE_HCAP1_BASE :
++				     (BRCMF_PCIE_HCAP1_BASE | BRCMF_PCIE_HCAP1_HWA);
++		brcmf_pcie_write_tcm32(devinfo, sharedram_addr + 0x58,
++				       devinfo->bca_hcap1);
++		/* hcap2 (pcie_ipc+0x5c) = 0 — no secondary host caps (stock writes 0). */
++		brcmf_pcie_write_tcm32(devinfo, sharedram_addr + 0x5c, 0);
++		/* host_physaddrhi (pcie_ipc+0x60) = 0. RE'd from dhd_bus_init: it sets
++		 * *(bus+0x334)=0 then dhd_bus_cmn_writeshared(...,0x18) -> pcie_ipc+0x60.
++		 * GPL bcmpcie.h names it "fixed host hi32 address CWI": in BCA/CWI mode the
++		 * dongle takes the HIGH 32 bits of every host DMA address from this single
++		 * register (compact items). All bcm4908 host DMA lives in the low 4GB, so
++		 * it is 0. WITHOUT this the dongle DMAs host memory with a garbage hi32 and
++		 * reads 0xdeaddead from the control-submit ring -> the ioctl times out and
++		 * the dongle watchdog-crashes (exactly the wall we hit). */
++		brcmf_pcie_write_tcm32(devinfo, sharedram_addr + 0x60, 0);
++		/* RxPost buf_len (pcie_ipc_rings + 0x40) = 1836, stock-exact value
++		 * (stock boot log l.1459 "RxPost buf_len 1836"). This is the max the
++		 * dongle HWA DMAs into each posted RX buffer; matching stock keeps the
++		 * HWA's internal RX sizing aligned. Our RX skbs are ~2KB so 1836 fits. */
++		/* MUST be a 16-bit write: pcie_ipc_rings has rxpost_data_buf_len @+0x40
++		 * (u16) and rxcpln_dataoffset @+0x42 (u16, DONGLE-owned - host only reads
++		 * it). The previous write_tcm32 here also zeroed +0x42, clobbering the
++		 * dongle's own field. Stock uses wtcm16 (GPL dhd_pcie.c IPC_HOST_RXBUFLEN). */
++		brcmf_pcie_write_tcm16(devinfo, rings_daddr + 0x40, 1836);
++
++		brcmf_err(bus,
++			  "BCA-IPC rev=0x%02x flags=0x%08x dcap1=0x%08x rings=0x%08x wifmt=0x%08x DHDHDR=%d hcap1=0x%08x %s\n",
++			  shared->version, shared->flags, devinfo->bca_dcap1,
++			  rings_daddr, devinfo->bca_wifmt, !!(shared->flags & BIT(21)),
++			  devinfo->bca_hcap1,
++			  BRCMF_WIFI_RX_CLASSIC ? "CLASSIC(no-HWA)" : "COHERENT-HWA");
++		/* DMA ring indices (BCA mandates DMA_INDEX + 2-byte indices). */
++		if (shared->flags & BRCMF_PCIE_SHARED_DMA_INDEX) {
++			if (shared->flags & BRCMF_PCIE_SHARED_DMA_2B_IDX)
++				devinfo->dma_idx_sz = sizeof(u16);
++			else
++				devinfo->dma_idx_sz = sizeof(u32);
++		}
++
++		/* pcie_ipc_t fields at BCA offsets (vs legacy pciedev_shared_t):
++		 * max_rx_pkts@0x22, dma_rxoffset@0x24, h2d_mb@0x28, d2h_mb@0x2c,
++		 * rings_daddr32@0x30 (-> pcie_ipc_rings_t, whose first 0x34 bytes match
++		 * brcmf_pcie_dhi_ringinfo; init_ringbuffers reinterprets max_* @0x34+). */
++		shared->max_rxbufpost =
++			brcmf_pcie_read_tcm16(devinfo, sharedram_addr + 0x22);
++		if (shared->max_rxbufpost == 0)
++			shared->max_rxbufpost = BRCMF_DEF_MAX_RXBUFPOST;
++		/* The 43684 fdap fw advertises max_rx_pkts=2047, but the host
++		 * rx_pktids pool is NR_RX_PKTIDS (1024) and is SHARED between RX
++		 * data, event and ioctl-response buffers. Posting all 2047 exhausts
++		 * the pool ("No PKTID available") AND starves the ioctlresp buffers
++		 * -> the control handshake never completes and the dongle watchdog-
++		 * crashes (console fills with 0xdeaddead). Cap to keep pool headroom. */
++		if (shared->max_rxbufpost > BRCMF_BCA_MAX_RXBUFPOST)
++			shared->max_rxbufpost = BRCMF_BCA_MAX_RXBUFPOST;
++		shared->rx_dataoffset =
++			brcmf_pcie_read_tcm32(devinfo, sharedram_addr + 0x24);
++		shared->htod_mb_data_addr =
++			brcmf_pcie_read_tcm32(devinfo, sharedram_addr + 0x28);
++		shared->dtoh_mb_data_addr =
++			brcmf_pcie_read_tcm32(devinfo, sharedram_addr + 0x2c);
++		shared->ring_info_addr = rings_daddr;
++
++		brcmf_err(bus,
++			  "BCA-IPC: rxbufpost=%d rx_dataoffset=%d ring_info=0x%08x -> proceeding with CWI64\n",
++			  shared->max_rxbufpost, shared->rx_dataoffset,
++			  shared->ring_info_addr);
++
++		brcmf_pcie_bus_console_init(devinfo);
++		brcmf_pcie_bus_console_read(devinfo, false);
++		return 0;
++	}
++
+ 	if ((shared->version > BRCMF_PCIE_MAX_SHARED_VERSION) ||
+ 	    (shared->version < BRCMF_PCIE_MIN_SHARED_VERSION)) {
+ 		brcmf_err(bus, "Unsupported PCIE version %d\n",
+@@ -1722,7 +2754,8 @@ static int brcmf_pcie_download_fw_nvram(
+ 	brcmf_pcie_write_ram32(devinfo, devinfo->ci->ramsize - 4, 0);
+ 
+ 	if (nvram) {
+-		brcmf_dbg(PCIE, "Download NVRAM %s\n", devinfo->nvram_name);
++		dev_err(&devinfo->pdev->dev, "DIAG-NVRAM: LOADED %s len=%u (RF-cal applied)\n",
++			devinfo->nvram_name, nvram_len);
+ 		address = devinfo->ci->rambase + devinfo->ci->ramsize -
+ 			  nvram_len;
+ 		memcpy_toio(devinfo->tcm + address, nvram, nvram_len);
+@@ -1748,8 +2781,8 @@ static int brcmf_pcie_download_fw_nvram(
+ 			brcmf_pcie_provide_random_bytes(devinfo, address);
+ 		}
+ 	} else {
+-		brcmf_dbg(PCIE, "No matching NVRAM file found %s\n",
+-			  devinfo->nvram_name);
++		dev_err(&devinfo->pdev->dev, "DIAG-NVRAM: NULL - NOT loaded/parsed %s (fw on DEFAULT cal!)\n",
++			devinfo->nvram_name);
+ 	}
+ 
+ 	sharedram_addr_written = brcmf_pcie_read_ram32(devinfo,
+@@ -2217,6 +3250,7 @@ static void brcmf_pcie_setup(struct devi
+ 	bus->msgbuf->rx_dataoffset = devinfo->shared.rx_dataoffset;
+ 	bus->msgbuf->max_rxbufpost = devinfo->shared.max_rxbufpost;
+ 	bus->msgbuf->max_flowrings = devinfo->shared.max_flowrings;
++	bus->msgbuf->bca_ipc = devinfo->bca_ipc;
+ 
+ 	init_waitqueue_head(&devinfo->mbdata_resp_wait);
+ 
+@@ -2546,6 +3580,11 @@ brcmf_pcie_probe(struct pci_dev *pdev, c
+ 		break;
+ 	}
+ 
++	INIT_DELAYED_WORK(&devinfo->poll_work, brcmf_pcie_poll_work);
++	hrtimer_setup(&devinfo->poll_timer, brcmf_pcie_poll_timer,
++		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	INIT_DELAYED_WORK(&devinfo->hwa_rxen_work, brcmf_pcie_hwa_rxen_work);
++
+ #ifdef DEBUG
+ 	/* Set up the fwcon timer */
+ 	timer_setup(&devinfo->timer, brcmf_pcie_fwcon, 0);
+@@ -2599,6 +3638,13 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
+ 
+ 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
++	/* Timer first: it is what re-queues the work. Order matters - cancelling
++	 * the work while the timer can still fire would leave one last poll
++	 * queued behind us. brcmf_pcie_poll_rearm() also bails on state != UP,
++	 * which is already set above. */
++	hrtimer_cancel(&devinfo->poll_timer);
++	cancel_delayed_work_sync(&devinfo->poll_work);
++	cancel_delayed_work_sync(&devinfo->hwa_rxen_work);
+ 	if (devinfo->ci)
+ 		brcmf_pcie_intr_disable(devinfo);
+ 
+@@ -2691,6 +3737,12 @@ static int brcmf_pcie_pm_leave_D3(struct
+ 		brcmf_pcie_intr_enable(devinfo);
+ 		brcmf_pcie_hostready(devinfo);
+ 		brcmf_pcie_fwcon_timer(devinfo, true);
++		/* Restart the completion poll. Going into D3 set state != UP, which
++		 * makes brcmf_pcie_poll_rearm() stop re-arming, so without this the
++		 * BCA data path would never come back after a resume. (Pre-existing:
++		 * the old unconditional re-arm died the same way, since poll_work
++		 * also returns early when the state is not UP.) */
++		brcmf_pcie_poll_rearm(devinfo, 1);
+ 		return 0;
+ 	}
+ 

@@ -464,6 +464,7 @@ enum bcm6856_umac_mib_idx {
 #define BCM6856_PINMUX_CTRL		0x5cU
 #define BCM6856_PINMUX_LOAD_CMD		0x21U
 #define BCM6856_PINMUX_FUNC_I2C0	1U
+#define BCM6856_PINMUX_FUNC_PER_LED	2U
 #define BCM6856_PINMUX_FUNC_MDIO5	3U
 #define BCM6856_PINMUX_FUNC_GPIO	4U
 
@@ -834,6 +835,9 @@ int bcm6856_sbpm_copy_chain(struct bcm6856_xrdp_priv *priv, u16 first_bn,
 int bcm6856_bbh_rx_flush(struct bcm6856_xrdp_priv *priv);
 
 /* bcm6856_serdes.c */
+int bcm6856_do_bpcm_read(u32 dev, u32 word, u32 *out);
+int bcm6856_do_bpcm_write(u32 dev, u32 word, u32 value);
+bool bcm6856_do_rnr_is_powered(int core);
 int bcm6856_bpcm_power_sgmii(struct bcm6856_xrdp_priv *priv);
 int bcm6856_sgmii_read(struct bcm6856_xrdp_priv *priv, u16 reg);
 int bcm6856_sgmii_write(struct bcm6856_xrdp_priv *priv, u16 reg, u16 val);

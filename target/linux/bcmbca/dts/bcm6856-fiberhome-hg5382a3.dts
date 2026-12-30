@@ -1,0 +1,570 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * FiberHome HG5382A3 (Broadcom BCM68560_B1 / 968560REF) Device Tree for ImmortalWrt
+ *
+ * Pure-source hardware description verified against OEM DTB, live boot logs,
+ * and unified BCM685xx U-Boot 2026.07:
+ *   - 2x Cortex-A53 (Brahma-B53) @ 1500 MHz, PSCI v1.1 (TF-A BL31 @ 0x0..0x100000)
+ *   - 512 MiB DDR3 (dynamically fixed up by U-Boot MEMC probe for 1 GiB / 2 GiB)
+ *   - 256 MiB SLC NAND (Spansion S34ML02G3, 2K page, 128 KiB erase, BCH-4)
+ *   - 4x RJ45:
+ *       eth0 (LAN1, port 5): 2.5G Realtek RTL8221B-VB-CG (C45 MDIO 7, RST GPIO 13, PHY LED0)
+ *       eth1 (LAN2, port 2): 1G internal QEGPHY (MDIO 3, BCA LED bit 7 / pin 52)
+ *       eth2 (LAN3, port 1): 1G internal QEGPHY (MDIO 2, BCA LED bit 5 / pin 50)
+ *       eth3 (LAN4, port 0): 1G internal QEGPHY (MDIO 1, BCA LED bit 3 / pin 48)
+ *   - FTTH PON WAN: WAN_TOP @ 0x82db2000, RX_LOS=GPIO 8, TX_POWER=GPIO 9,
+ *     LBE=GPIO 22 (active-low), ROGUE=GPIO 10, I2C0 BOSA @ 0x50/0x51
+ *     (UX3361 BOSA calibration parser in bcm6856-pon is developed in Phase 2)
+ *   - USB 3.0 xHCI + 2x EHCI + 2x OHCI (BPCM usb30 0x0004, USB1/USB2 LEDs)
+ *   - BCA parallel LED controller (leds-bcm63138 @ 0xff800800) + GPIO LEDs (51, 55)
+ *   - Reset button: GPIO 82 (gpio2 18, active-low)
+ *   - Unified MTD layout: 2 MiB read-only loader + 253 MiB image UBI (owrt + rootfs_data + factory)
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/phy/phy.h>
+#include "broadcom/bcmbca/bcm6856.dtsi"
+
+/ {
+	model = "FiberHome HG5382A3 (2.5G)";
+	compatible = "fiberhome,hg5382a3", "brcm,bcm96856", "brcm,bcm6856", "brcm,bcmbca";
+
+	aliases {
+		serial0 = &uart0;
+		led-boot = &led_power;
+		led-failsafe = &led_los;
+		led-running = &led_power;
+		led-upgrade = &led_pon;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		rootdisk = <&ubi_rootdisk>;
+		bootargs = "earlycon=bcm63xx_uart,mmio,0xff800640,115200n8 console=ttyS0,115200n8 ubi.mtd=image ubi.block=0,owrt rootwait";
+	};
+
+	/*
+	 * Fallback 512 MiB; custom U-Boot detects live DRAM size from BCM68560
+	 * MEMC_GLB_GCFG (0x80180010) and updates /memory@0 via fdt_fixup_memory_banks()
+	 * so hardware-upgraded 1 GiB / 2 GiB boards work with the same firmware image.
+	 */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* TF-A BL31 (0x4000..0x24000) & PMC v3.1 Maestro firmware code (0xc0000) */
+		atf@0 {
+			reg = <0x0 0x0 0x0 0x100000>;
+			no-map;
+		};
+
+		/* PMC v3.1 Maestro runtime data/BSS (PMC3_RESERVED_MEM_START, 1 MiB) */
+		pmc@4000000 {
+			reg = <0x0 0x04000000 0x0 0x00100000>;
+			no-map;
+		};
+
+		/* 32 MiB naturally aligned FPM DDR packet pool (65536 x 512 B chunks, collision-proof) */
+		rdp_fpm: fpm {
+			size = <0x0 0x02000000>;
+			alignment = <0x0 0x02000000>;
+			alloc-ranges = <0x0 0x06000000 0x0 0x16000000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * Plain GPIO active-low LEDs (not routed through the BCA parallel LED controller):
+	 *   POWER = GPIO 51 (gpio1 19)
+	 *   USB2  = GPIO 55 (gpio1 23)
+	 */
+	leds-gpio {
+		compatible = "gpio-leds";
+
+		led_power: power {
+			label = "green:power";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio1 19 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led_usb2: usb2 {
+			label = "green:usb2";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_USB;
+			gpios = <&gpio1 23 GPIO_ACTIVE_LOW>;
+		};
+	};
+
+	gpio-keys-polled {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio2 18 GPIO_ACTIVE_LOW>; /* GPIO 82 */
+		};
+	};
+
+	xrdp_enet: ethernet@82d00000 {
+		compatible = "brcm,bcm6856-xrdp-enet";
+		reg = <0x0 0x82d00000 0x0 0x100000>,  /* xrdp: RNR/BBH_RX/SBPM/UNIMAC/QEGPHY/SGMII */
+		      <0x0 0x82c00000 0x0 0x080000>,  /* bbh: host TX header & RX ring */
+		      <0x0 0x82600000 0x0 0x200000>,  /* sbpm-buf: 2 MiB PSRAM (Normal-NC/WC) */
+		      <0x0 0xffb20100 0x0 0x000020>,  /* bpcm: PMC/BPCM master */
+		      <0x0 0xff800500 0x0 0x000060>,  /* gpio: GPIO/pinmux controller */
+		      <0x0 0xff802060 0x0 0x000010>,  /* mdio5: CMD/CFG */
+		      <0x0 0xff85a068 0x0 0x000004>;  /* mdio5-aux: MdioMasterSelect */
+		reg-names = "xrdp", "bbh", "sbpm-buf", "bpcm", "gpio",
+			    "mdio5", "mdio5-aux";
+		/*
+		 * Board pinmux:
+		 *   gpio-pins    -> func 4: TX_FAULT(4), RX_LOS(8), GPON_PWR(9),
+		 *                           PHY_RST(13), POWER_LED(51), USB2_LED(55), RESET(82)
+		 *   per-led-pins -> func 2: LAN4(48), USB1(49), LAN3(50), LAN2(52),
+		 *                           VOIP(53), spare(54), LOS(56), PON(57), WAN(59)
+		 */
+		brcm,gpio-pins = <4 8 9 13 51 55 82>;
+		brcm,per-led-pins = <48 49 50 52 53 54 56 57 59>;
+		memory-region = <&rdp_fpm>;
+		interrupts = <GIC_SPI 128 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 129 IRQ_TYPE_LEVEL_HIGH>;
+		status = "okay";
+
+		mdio {
+			compatible = "brcm,bcm6856-mdio5";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			brcm,external-phy-mask = <0x00>;
+
+			phy_egphy1: ethernet-phy@1 {
+				reg = <1>;
+			};
+
+			phy_egphy2: ethernet-phy@2 {
+				reg = <2>;
+			};
+
+			phy_egphy3: ethernet-phy@3 {
+				reg = <3>;
+			};
+
+			/* addr 6 is reserved internally for SGMIIPLUS2 SerDes */
+
+			/* LAN1 2.5G PHY: Realtek RTL8221B-VB-CG (C45, PHY ID 0x001cc849, RST GPIO 13) */
+			phy_rtl8221: ethernet-phy@7 {
+				compatible = "ethernet-phy-ieee802.3-c45";
+				reg = <7>;
+				reset-gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+				reset-assert-us = <100000>;
+				reset-deassert-us = <200000>;
+				reset-before-id-read;
+			};
+		};
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* eth0 = LAN1 2.5G: UNIMAC5 -> SGMIIPLUS2 (2500BASE-X/SGMII auto-switch) -> RTL8221B */
+			port@5 {
+				reg = <5>;
+				label = "eth0";
+				phy-handle = <&phy_rtl8221>;
+				phy-mode = "sgmii";
+				nvmem-cells = <&base_mac 0>;
+				nvmem-cell-names = "mac-address";
+			};
+
+			/* eth1 = LAN2: UNIMAC2 -> internal QEGPHY @ MDIO 3 */
+			port@2 {
+				reg = <2>;
+				label = "eth1";
+				phy-handle = <&phy_egphy3>;
+				phy-mode = "gmii";
+				nvmem-cells = <&base_mac 1>;
+				nvmem-cell-names = "mac-address";
+			};
+
+			/* eth2 = LAN3: UNIMAC1 -> internal QEGPHY @ MDIO 2 */
+			port@1 {
+				reg = <1>;
+				label = "eth2";
+				phy-handle = <&phy_egphy2>;
+				phy-mode = "gmii";
+				nvmem-cells = <&base_mac 2>;
+				nvmem-cell-names = "mac-address";
+			};
+
+			/* eth3 = LAN4: UNIMAC0 -> internal QEGPHY @ MDIO 1 */
+			port@0 {
+				reg = <0>;
+				label = "eth3";
+				phy-handle = <&phy_egphy1>;
+				phy-mode = "gmii";
+				nvmem-cells = <&base_mac 3>;
+				nvmem-cell-names = "mac-address";
+			};
+		};
+	};
+
+	usb_phy: usb-phy@8000c200 {
+		compatible = "brcm,bcm4908-usb-phy";
+		reg = <0x0 0x8000c200 0x0 0x100>;
+		reg-names = "ctrl";
+		#phy-cells = <1>;
+		dr_mode = "host";
+		brcm,has-xhci;
+		brcm,has-eohci;
+		status = "okay";
+	};
+
+	usb0_xhci: usb@8000d000 {
+		compatible = "brcm,bcmbca-xhci";
+		reg = <0x0 0x8000d000 0x0 0x1000>;
+		reg-names = "usb-xhci";
+		interrupts = <GIC_SPI 121 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&usb_phy PHY_TYPE_USB3>;
+		phy-names = "usb3-phy";
+		usb3-lpm-capable;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		port@1 {
+			reg = <1>;
+			#trigger-source-cells = <0>;
+		};
+	};
+
+	usb0_ehci: usb@8000c300 {
+		compatible = "generic-ehci";
+		reg = <0x0 0x8000c300 0x0 0x100>;
+		interrupts = <GIC_SPI 125 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&usb_phy PHY_TYPE_USB2>;
+		phy-names = "usb";
+		status = "okay";
+	};
+
+	usb1_ehci: usb@8000c500 {
+		compatible = "generic-ehci";
+		reg = <0x0 0x8000c500 0x0 0x100>;
+		interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&usb_phy PHY_TYPE_USB2>;
+		phy-names = "usb";
+		status = "okay";
+	};
+
+	usb0_ohci: usb@8000c400 {
+		compatible = "generic-ohci";
+		reg = <0x0 0x8000c400 0x0 0x100>;
+		interrupts = <GIC_SPI 124 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&usb_phy PHY_TYPE_USB2>;
+		phy-names = "usb";
+		status = "okay";
+	};
+
+	usb1_ohci: usb@8000c600 {
+		compatible = "generic-ohci";
+		reg = <0x0 0x8000c600 0x0 0x100>;
+		interrupts = <GIC_SPI 122 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&usb_phy PHY_TYPE_USB2>;
+		phy-names = "usb";
+		status = "okay";
+	};
+
+	rnr_offload: runner-offload@82e50000 {
+		compatible = "brcm,bcm6856-rnr-offload", "brcm,bcm6856-natc";
+		reg = <0x0 0x82e50000 0x0 0x1000>,  /* natc */
+		      <0x0 0x82100000 0x0 0x20000>, /* qm */
+		      <0x0 0x82a00000 0x0 0x1000>,  /* fpm */
+		      <0x0 0x82e48000 0x0 0x5000>,  /* cnpl */
+		      <0x0 0x82e00000 0x0 0x5000>,  /* tcam */
+		      <0x0 0x82e20000 0x0 0x20000>, /* hash */
+		      <0x0 0x82d99000 0x0 0x1000>,  /* sbpm */
+		      <0x0 0x82d00000 0x0 0x8000>,  /* rnr_regs (Cores 0..7) */
+		      <0x0 0x82c20000 0x0 0x0e0000>; /* rnr_workers (Cores 1..7 isolated, excludes Core 0) */
+		reg-names = "natc", "qm", "fpm", "cnpl", "tcam", "hash", "sbpm", "rnr_regs", "rnr_workers";
+		status = "okay";
+	};
+
+	pon_ctrl: pon@82db2000 {
+		compatible = "brcm,bcm6856-pon";
+		reg = <0x0 0x82db2000 0x0 0x0200>,  /* wan_top (strictly +0x000..+0x1ff) */
+		      <0x0 0x82d92000 0x0 0x2000>,  /* bbh_tx_wan */
+		      <0x0 0x82d95800 0x0 0x0400>,  /* bbh_rx_wan */
+		      <0x0 0x82db0000 0x0 0x1000>,  /* gpon_tx */
+		      <0x0 0x82db1000 0x0 0x1000>,  /* gpon_rx */
+		      <0x0 0x82db4000 0x0 0xe000>,  /* ngpon */
+		      <0x0 0x82dac000 0x0 0x4000>;  /* epon_top */
+		reg-names = "wan_top", "bbh_tx_wan", "bbh_rx_wan",
+			    "gpon_tx", "gpon_rx", "ngpon", "epon_top";
+		interrupts = <GIC_SPI 98 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 99 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 105 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 106 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 107 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "gpon_tx", "gpon_rx", "ngpon_tx_0",
+				  "ngpon_tx_1", "ngpon_rx";
+		los-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
+		tx-power-gpios = <&gpio0 9 GPIO_ACTIVE_HIGH>;
+		brcm,lbe-pin = <22>;
+		brcm,lbe-func = <1>;
+		/* HG5382A3 OEM lbe_polarity = 0 (active-low pon_lbe_n on GPIO 22) */
+		brcm,lbe-active-low;
+		brcm,rogue-pin = <10>;
+		brcm,rogue-func = <2>;
+		i2c-bus = <&i2c0>;
+		brcm,bob-addr = <0x51>;
+		nvmem-cells = <&epon_mac 0>, <&gpon_sn>, <&device_sn>,
+			      <&board_id>, <&bob_chiptype>, <&bob_fcsn>,
+			      <&bosa_calibration>, <&bosa_calibration_backup>;
+		nvmem-cell-names = "epon_mac", "gpon_sn", "device_sn",
+				   "board_id", "bob_chiptype", "bob_fcsn",
+				   "bosa_calibration", "bosa_calibration_backup";
+		status = "okay";
+	};
+
+	bcm6856_sys: sys {
+		compatible = "brcm,bcm6856-sys";
+		interrupts = <GIC_SPI 29 IRQ_TYPE_LEVEL_HIGH>;
+		status = "okay";
+	};
+};
+
+&clocks {
+	refclk50mhz: refclk50mhz {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <50000000>;
+	};
+};
+
+&{/bus@ff800000} {
+	i2c0: i2c@2100 {
+		compatible = "brcm,brcmper-i2c";
+		reg = <0x2100 0x58>;
+		clock-frequency = <97500>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+	};
+};
+
+&{/bus@ff800000/watchdog@480} {
+	clocks = <&refclk50mhz>;
+	status = "okay";
+};
+
+&{/bus@ff800000/watchdog@4c0} {
+	clocks = <&refclk50mhz>;
+	status = "okay";
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+&gpio1 {
+	status = "okay";
+};
+
+&gpio2 {
+	status = "okay";
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&hsspi {
+	status = "okay";
+
+	/* No voice hardware on this HG5382A3 variant (FH_NO_VOICE_CHIP) */
+	voice7: fxs@7 {
+		compatible = "brcm,bcm6856-fxs", "silabs,si32192";
+		reg = <7>;
+		spi-max-frequency = <2000000>;
+		spi-cpha;
+		brcm,no-clk-gate;
+		reset-gpios = <&gpio0 24 GPIO_ACTIVE_LOW>;
+		brcm,pcm-base = <0x0 0xff860000 0x0 0x2000>;
+		brcm,pcm-mux-base = <0x0 0x83058600 0x0 0x10>;
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 114 IRQ_TYPE_LEVEL_HIGH>;
+		brcm,tx-slot-bit = <1>;
+		brcm,rx-slot-bit = <1>;
+		status = "disabled";
+	};
+};
+
+&nand_controller {
+	brcm,wp-not-connected;
+	status = "okay";
+
+	nandcs: nand@0 {
+		compatible = "brcm,nandcs";
+		reg = <0>;
+		nand-ecc-mode = "hw";
+		nand-on-flash-bbt;
+		brcm,nand-ecc-use-strap;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "loader";
+				reg = <0x0 0x200000>;
+				read-only;
+			};
+
+			ubi_partition: partition@200000 {
+				label = "image";
+				reg = <0x200000 0xfd00000>;
+				compatible = "linux,ubi";
+
+				volumes {
+					ubi_rootdisk: ubi-volume-owrt {
+						volname = "owrt";
+					};
+
+					ubi_factory: ubi-volume-factory {
+						volname = "factory";
+
+						nvmem-layout {
+							compatible = "fixed-layout";
+							#address-cells = <1>;
+							#size-cells = <1>;
+
+							factory_header: header@0 {
+								reg = <0x0000 0x0100>;
+							};
+
+							base_mac: mac-address@1000 {
+								compatible = "mac-base";
+								reg = <0x1000 0x0006>;
+								#nvmem-cell-cells = <1>;
+							};
+
+							epon_mac: mac-address@1010 {
+								compatible = "mac-base";
+								reg = <0x1010 0x0006>;
+								#nvmem-cell-cells = <1>;
+							};
+
+							gpon_sn: gpon-serial@1020 {
+								reg = <0x1020 0x0010>;
+							};
+
+							device_sn: device-serial@1030 {
+								reg = <0x1030 0x0020>;
+							};
+
+							board_id: board-id@1070 {
+								reg = <0x1070 0x0020>;
+							};
+
+							bob_chiptype: bob-chiptype@1130 {
+								reg = <0x1130 0x0010>;
+							};
+
+							bob_fcsn: bob-fcsn@1150 {
+								reg = <0x1150 0x0020>;
+							};
+
+							bosa_calibration: bosa-calibration@2000 {
+								reg = <0x2000 0x2000>;
+							};
+
+							bosa_calibration_backup: bosa-calibration-backup@4000 {
+								reg = <0x4000 0x2000>;
+							};
+
+							bcm_scratchpad: bcm-scratchpad@6000 {
+								reg = <0x6000 0x2000>;
+							};
+
+							bcm_license_a: bcm-license-a@8000 {
+								reg = <0x8000 0x1000>;
+							};
+
+							bcm_license_b: bcm-license-b@9000 {
+								reg = <0x9000 0x1000>;
+							};
+						};
+					};
+				};
+			};
+		};
+	};
+};
+
+/*
+ * Broadcom BCA parallel LED controller @ 0xff800800 (leds-bcm63138).
+ * Front-panel LAN1 (2.5G, eth0) LED is driven by RTL8221B PHY LED0.
+ */
+&leds {
+	status = "okay";
+
+	led_lan4: led@3 {
+		reg = <3>;
+		label = "green:lan4";
+		active-low;
+	};
+
+	led_usb1: led@4 {
+		reg = <4>;
+		label = "green:usb1";
+		active-low;
+	};
+
+	led_lan3: led@5 {
+		reg = <5>;
+		label = "green:lan3";
+		active-low;
+	};
+
+	led_lan2: led@7 {
+		reg = <7>;
+		label = "green:lan2";
+		active-low;
+	};
+
+	led_voip: led@8 {
+		reg = <8>;
+		label = "green:voip";
+		active-low;
+	};
+
+	led_los: led@11 {
+		reg = <11>;
+		label = "red:los";
+		active-low;
+	};
+
+	led_pon: led@12 {
+		reg = <12>;
+		label = "green:pon";
+		active-low;
+	};
+
+	led_wan: led@14 {
+		reg = <14>;
+		label = "green:wan";
+		active-low;
+	};
+};

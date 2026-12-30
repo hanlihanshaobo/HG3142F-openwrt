@@ -1,0 +1,76 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: let the poll in when everything is there
+
+A reset of a radio that is in use, through debugfs or after its firmware has
+crashed, ended in an oops and a restart of the router:
+
+  BCA IPC rev 0x85: TID 0/2 remap off
+  Unable to handle kernel read from unreadable memory at 0000000000001458
+  pc : brcmf_flowring_unblock_stalled
+  lr : brcmf_proto_msgbuf_rx_trigger
+
+brcmf_proto_msgbuf_attach() set drvr->proto->pd half way, long before the
+flowrings. The interrupt is requested before the attach and can start the poll
+of the rings, and that goes on as soon as it finds pd. Its check for stalled
+flowrings then read them through a pointer that was still NULL. Set pd last.
+
+The same can happen at the other end. When the start of a radio fails after
+that point, brcmf_attach() takes everything down again, and the poll went on
+while the rings were freed. A reset and the removal of the driver stop it
+before that, so stop it for a failed start as well, in the stop callback of
+the bus.
+
+The first case was reproduced on an Archer AX6000 v1 with an access point under
+load, at the first try.
+
+Reported-by: Peter Bjursten
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -2673,5 +2673,8 @@
+ 	drvr = bus_if->drvr;
+-	if (!drvr || !drvr->proto || !drvr->proto->pd)
++	if (!drvr || !drvr->proto)
++		return 0;
++	/* set at the end of brcmf_proto_msgbuf_attach() */
++	msgbuf = smp_load_acquire(&drvr->proto->pd);
++	if (!msgbuf)
+ 		return 0;
+-	msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+ 
+@@ -3002,3 +3005,2 @@
+ 	drvr->proto->rx_stats = brcmf_msgbuf_rx_stats;
+-	drvr->proto->pd = msgbuf;
+ 
+@@ -3076,6 +3078,12 @@
+ 	spin_lock_init(&msgbuf->flowring_work_lock);
+ 	INIT_LIST_HEAD(&msgbuf->work_queue);
+ 
++	/*
++	 * Last of all: the timer that polls the rings runs already, and with
++	 * this set it uses all of the above.
++	 */
++	smp_store_release(&drvr->proto->pd, msgbuf);
++
+ 	return 0;
+ 
+ fail:
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -2479,6 +2479,15 @@
+ 	struct brcmf_pciedev_info *devinfo = pcie_bus_dev->devinfo;
+ 
+ 	brcmf_pcie_fwcon_timer(devinfo, false);
++	/*
++	 * The rings are freed after this, and the poll reads them. A reset or
++	 * the removal has stopped it before, a failed attach has not. The
++	 * state goes first, so that nothing starts it again.
++	 */
++	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
++	hrtimer_cancel(&devinfo->poll_timer);
++	cancel_delayed_work_sync(&devinfo->poll_work);
++	cancel_delayed_work_sync(&devinfo->hwa_rxen_work);
+ }
+ 
+ static int brcmf_pcie_preinit(struct device *dev)

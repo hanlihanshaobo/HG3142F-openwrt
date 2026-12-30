@@ -1,0 +1,40 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 05 Jul 2026 00:00:00 +0000
+Subject: [PATCH] brcmfmac: BCM43684 backplane enum base is 0x28000000
+
+The BCM43684 (WiFi 6, TP-Link Archer AX6000 v1) places its backplane
+core-enumeration space at 0x28000000, not the default 0x18000000.
+brcmf_chip_recognition() reads chipid via CORE_CC_REG(enum_base, chipid);
+with the default base this access faults on the PCIe backplane (external
+abort 96000210) and the driver boot-loops the router.
+
+The base was reverse-engineered from the stock proprietary dhd.ko:
+si_enum_base(0xaaa4/0x442a/0x442b) == 0x28000000 (confirmed by dongle log
+"ipxotp_init: mapping otpbase at 0x28007000"). devid passed here is the
+PCI device id, 0xaaa4 for the 43684 endpoint (0x442a/0x442b kept for safety).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+ drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/chip.c
+@@ -967,7 +967,16 @@ int brcmf_chip_dmp_erom_scan(struct brcmf_chip_priv *ci)
+ 
+ u32 brcmf_chip_enum_base(u16 devid)
+ {
+-	return SI_ENUM_BASE_DEFAULT;
++	switch (devid) {
++	case 0x442a:	/* BCM43684 2.4 GHz */
++	case 0x442b:	/* BCM43684 5 GHz */
++	case 0xaaa4:	/* BCM43684 PCIe endpoint id */
++		/* backplane enum base = 0x28000000, not default 0x18000000
++		 * (RE'd from stock dhd.ko si_enum_base); default base faults */
++		return 0x28000000;
++	default:
++		return SI_ENUM_BASE_DEFAULT;
++	}
+ }
+ 
+ static int brcmf_chip_recognition(struct brcmf_chip_priv *ci)

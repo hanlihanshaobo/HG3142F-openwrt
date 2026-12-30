@@ -1,0 +1,393 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: serve BCA IPC Host Memory Extension (HME) for newer 43684 firmware
+
+Every 43684 firmware newer than the 2020 mfgtest build we first ran asks the host
+for Host Memory Extension (the default is now 17.10.188.75 from the Netgear
+RAXE500, rev 0x85): impl51 (rev 0x82), impl69 (0x83) and impl87 (0x85) all
+set pcie_ipc dcap1 bit19. HME is not optional. A host that leaves hcap1 bit19
+clear gets refused and the dongle halts - measured 2026-08-24 with the impl87
+blob:
+
+  HME LINK PCIE IPC dcap<1> hcap<0> HME len<1314816> haddr64 hi 0x0 lo 0x04400000
+  ERROR: HME Link Failure hcap 0x00860281
+  ERROR: DHD not HME compatible
+  PCIE IPC LINK HME KO
+
+Instead of the single rev 0x81 host_mem block, the dongle asks for one region
+per "HME user", in 4 KB pages. Rev 0x82/0x83 publish the page counts in
+hme_pages[8] at pcie_ipc+0x70 and use default attributes (256 B alignment, no
+crossing of a 32 MB window). Rev 0x84+ link a pcie_ipc_hme_t instead
+(users/size/daddr32 at pcie_ipc+0x40/+0x42/+0x44) with per-user attributes.
+The host allocates every region, writes the address of a table of one
+haddr64_t per user to host_mem_haddr64 (+0x38) and the sum to host_mem_len
+(+0x34), and acks bit19. The dongle fetches the table at link time and checks
+the sum against its own request.
+
+Layout and behaviour follow the impl87 host driver of the vendor GPL
+release (bcmpcie.h, dhd_pcie.c dhdpcie_bus_read_pcie_ipc /
+dhd_hme_buf_alloc_try, dhd_msgbuf.c dhd_prot_hme_init); those files are
+ISC-licensed (Broadcom-WL-IPTag/Open), and "GPL" in the comment below names
+the release, not their licence. Split "hybrid" firmware (HME user HMOSWP, whose host half
+the driver would have to preload) is refused; none of the known blobs is split.
+
+The allocation happens in init_share_ram_info, before hcap1 is written, so
+bit19 is acked only when every region exists. init_scratchbuffers then skips
+the legacy block - writing it would replace the table. A dongle that does not
+set bit19 (the 2020 mfgtest blob) keeps the old behaviour unchanged.
+
+Two fixes that HME depends on:
+
+- Stop writing the legacy ring-update block to pcie_ipc offsets 64/68/72 on
+  BCA IPC. Up to rev 0x83 those bytes are PAD[3], which is why the mfgtest
+  blob never minded. From rev 0x84 they are host_mem_users/host_mem_size
+  (+0x40) and host_mem_daddr32 (+0x44): the dongle's own link to its HME
+  request, and we overwrote it with a buffer nothing reads. The stock DHD
+  writes nothing there.
+- Clear the scratch/ringupd pointers on release. With HME the scratch block
+  is not allocated, so a stale pointer from a previous firmware boot (reset
+  path, then remove) would otherwise be freed twice.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -192,6 +192,46 @@ static const struct brcmf_firmware_mappi
+  * HWA bring-up on this bit so the non-Runner (host-D2H) fw is left on the classic
+  * path. (task #53, GPL DHD trace 2026-07-26.) */
+ #define BRCMF_PCIE_DCAP1_HWA_RX			0x0f000000u
++/* Host Memory Extension (task #87, GPL impl87 bcmpcie.h). From BCA IPC rev
++ * 0x82 a dongle that sets dcap1 bit19 borrows host DRAM as per-user regions
++ * of 4 KB pages instead of the single rev 0x81 host_mem block. The host must
++ * serve every request and ack bit19 in hcap1; if it does not, the dongle logs
++ * "DHD not HME compatible" and halts (measured with impl87, 2026-08-24).
++ * rev 0x82/0x83 publish the page counts in hme_pages[8] at pcie_ipc+0x70 and
++ * leave the attributes at their defaults; rev 0x84+ link a pcie_ipc_hme_t
++ * instead (users/size/daddr32 at pcie_ipc+0x40/+0x42/+0x44): a 16-byte header
++ * followed by one 16-byte record per user
++ *   u8 user_id, u8 align_bits, u8 bound_bits, u8 pad, u16 flags, u16 pages,
++ *   char name[8].
++ * Either way the host answers with host_mem_haddr64 (+0x38) = address of a
++ * table of one haddr64_t per user and host_mem_len (+0x34) = sum of all
++ * regions, which the dongle checks against its own request. */
++#define BRCMF_PCIE_DCAP1_HOST_MEM_EXTN		0x00080000u
++#define BRCMF_PCIE_HCAP1_HOST_MEM_EXTN		0x00080000u
++#define BRCMF_BCA_HOST_MEM_LEN_OFFSET		0x34
++#define BRCMF_BCA_HOST_MEM_HADDR_OFFSET		0x38
++#define BRCMF_BCA_HOST_MEM_USERS_OFFSET		0x40
++#define BRCMF_BCA_HOST_MEM_SIZE_OFFSET		0x42
++#define BRCMF_BCA_HOST_MEM_DADDR_OFFSET		0x44
++#define BRCMF_BCA_HME_PAGES_OFFSET		0x70
++#define BRCMF_HME_LEGACY_USERS			8
++#define BRCMF_HME_USERS_MAX			16
++#define BRCMF_HME_HDR_LEN			16
++#define BRCMF_HME_USER_LEN			16
++#define BRCMF_HME_PAGE_SIZE			4096
++#define BRCMF_HME_PAGES_MAX			1023	/* 4 MB - 1 page */
++#define BRCMF_HME_ALIGN_BITS_DEF		8	/* 256 B */
++#define BRCMF_HME_BOUND_BITS_DEF		25	/* 32 MB window */
++/* HYBRIDFW text pages (SW paging): the host would have to preload the
++ * host-resident half of a split firmware image. None of our blobs is split. */
++#define BRCMF_HME_USER_HMOSWP			6
++#define BRCMF_HME_FLAG_HYBRIDFW			0x0001
++
++struct brcmf_pcie_hme_region {
++	void *va;
++	dma_addr_t pa;
++	u32 len;
++};
+ /* db_index = (DMA_TYPE_IDMA << DMA_TYPE_SHIFT) | idma_index (GPL dhd_pcie.h). */
+ #define BRCMF_PCIE_IDMA_DMA_TYPE_SHIFT		4
+ #define BRCMF_PCIE_IDMA_DMA_TYPE_IDMA		1
+@@ -451,6 +491,14 @@ struct brcmf_pciedev_info {
+ 	 * BRCMF_BCA_HOST_MEM_LEN on BCA (there +52/+56 is host_mem, the dongle's
+ 	 * host-DRAM heap for per-STA SCB/cubby). Needed to free the right size. */
+ 	u32 scratch_len;
++	/* Host Memory Extension (task #87): one region per dongle HME user plus
++	 * the table of their addresses that the dongle fetches at link time.
++	 * hme_bytes != 0 means HME is live and pcie_ipc +52/+56 carry that
++	 * table instead of the rev 0x81 host_mem block. */
++	struct brcmf_pcie_hme_region hme[BRCMF_HME_USERS_MAX];
++	__le32 *hme_table;
++	dma_addr_t hme_table_pa;
++	u32 hme_bytes;
+ 	u32 bca_flags;
+ 	u32 bca_dcap1;
+ 	u32 bca_hcap1;
+@@ -1935,6 +1983,182 @@ fail:
+  *   + DMA_HOST_BUFFER_LEN (0x80000) = 524288   -> 1314816 bytes. */
+ #define BRCMF_BCA_HOST_MEM_LEN		1314816
+ 
++static void brcmf_pcie_hme_release(struct brcmf_pciedev_info *devinfo)
++{
++	struct device *dev = &devinfo->pdev->dev;
++	u32 i;
++
++	for (i = 0; i < BRCMF_HME_USERS_MAX; i++) {
++		struct brcmf_pcie_hme_region *r = &devinfo->hme[i];
++
++		if (r->va)
++			dma_free_coherent(dev, r->len, r->va, r->pa);
++		r->va = NULL;
++		r->len = 0;
++	}
++	if (devinfo->hme_table)
++		dma_free_coherent(dev, BRCMF_HME_USERS_MAX * sizeof(u64),
++				  devinfo->hme_table, devinfo->hme_table_pa);
++	devinfo->hme_table = NULL;
++	devinfo->hme_bytes = 0;
++}
++
++/* One HME region: DMA-coherent, aligned to 1 << align_bits and not crossing a
++ * 1 << bound_bits window (the dongle sets up its access windows from these).
++ * The page allocator hands out naturally aligned blocks - power-of-two pages,
++ * or a CMA block aligned to its order - so both hold by construction for any
++ * region below 4 MB. The numbers come from the dongle, though: check them.
++ * 0 means "no constraint", as in the stock DHD (dhd_hme_buf_alloc_try). */
++static int brcmf_pcie_hme_alloc_region(struct brcmf_pciedev_info *devinfo,
++				       u32 user, u32 pages, u32 align_bits,
++				       u32 bound_bits)
++{
++	struct brcmf_pcie_hme_region *r = &devinfo->hme[user];
++	u64 first, last;
++
++	r->len = pages * BRCMF_HME_PAGE_SIZE;
++	r->va = dma_alloc_coherent(&devinfo->pdev->dev, r->len, &r->pa,
++				   GFP_KERNEL);
++	if (!r->va)
++		return -ENOMEM;
++
++	first = r->pa;
++	last = first + r->len - 1;
++	if (align_bits && align_bits < 64 &&
++	    (first & ((1ULL << align_bits) - 1)))
++		return -ERANGE;
++	if (bound_bits && bound_bits < 64 &&
++	    (first >> bound_bits) != (last >> bound_bits))
++		return -ERANGE;
++	return 0;
++}
++
++/* Serve the dongle's HME request (see BRCMF_PCIE_DCAP1_HOST_MEM_EXTN): read
++ * the per-user page counts, allocate every region, then publish the address
++ * table and the total. Must run before hcap1 is written - the caller acks
++ * bit19 only when hme_bytes ends up non-zero. A dongle that does not ask for
++ * HME leaves hme_bytes at 0 and keeps the rev 0x81 host_mem block. Called once
++ * per firmware boot; frees whatever a previous boot allocated. */
++static int brcmf_pcie_hme_init(struct brcmf_pciedev_info *devinfo,
++			       u32 sharedram_addr, u8 rev)
++{
++	struct device *dev = &devinfo->pdev->dev;
++	u32 users = BRCMF_HME_LEGACY_USERS;
++	u32 hme_daddr = 0, bytes = 0, user;
++	int err;
++
++	brcmf_pcie_hme_release(devinfo);
++	if (!(devinfo->bca_dcap1 & BRCMF_PCIE_DCAP1_HOST_MEM_EXTN))
++		return 0;
++
++	if (rev >= 0x84) {
++		u32 size;
++
++		users = brcmf_pcie_read_tcm16(devinfo, sharedram_addr +
++					      BRCMF_BCA_HOST_MEM_USERS_OFFSET);
++		size = brcmf_pcie_read_tcm16(devinfo, sharedram_addr +
++					     BRCMF_BCA_HOST_MEM_SIZE_OFFSET);
++		hme_daddr = brcmf_pcie_read_tcm32(devinfo, sharedram_addr +
++						  BRCMF_BCA_HOST_MEM_DADDR_OFFSET);
++		if (!users || users > BRCMF_HME_USERS_MAX ||
++		    size != BRCMF_HME_HDR_LEN + users * BRCMF_HME_USER_LEN ||
++		    hme_daddr < devinfo->ci->rambase ||
++		    hme_daddr + size > devinfo->ci->rambase +
++				       devinfo->ci->ramsize) {
++			dev_err(dev, "HME: bad pcie_ipc_hme users=%u size=%u daddr32=0x%08x\n",
++				users, size, hme_daddr);
++			return -EINVAL;
++		}
++	}
++
++	devinfo->hme_table = dma_alloc_coherent(dev,
++						BRCMF_HME_USERS_MAX * sizeof(u64),
++						&devinfo->hme_table_pa,
++						GFP_KERNEL);
++	if (!devinfo->hme_table)
++		return -ENOMEM;
++
++	for (user = 0; user < users; user++) {
++		u32 align_bits = BRCMF_HME_ALIGN_BITS_DEF;
++		u32 bound_bits = BRCMF_HME_BOUND_BITS_DEF;
++		u32 flags = 0, pages;
++		char name[9] = "";
++
++		if (rev >= 0x84) {
++			u32 rec = hme_daddr + BRCMF_HME_HDR_LEN +
++				  user * BRCMF_HME_USER_LEN;
++			u32 w0 = brcmf_pcie_read_tcm32(devinfo, rec);
++			u32 w1 = brcmf_pcie_read_tcm32(devinfo, rec + 4);
++			__le32 nm[2] = {
++				cpu_to_le32(brcmf_pcie_read_tcm32(devinfo, rec + 8)),
++				cpu_to_le32(brcmf_pcie_read_tcm32(devinfo, rec + 12)),
++			};
++
++			align_bits = (w0 >> 8) & 0xff;
++			bound_bits = (w0 >> 16) & 0xff;
++			flags = w1 & 0xffff;
++			pages = w1 >> 16;
++			memcpy(name, nm, sizeof(nm));
++		} else {
++			pages = brcmf_pcie_read_tcm16(devinfo, sharedram_addr +
++						      BRCMF_BCA_HME_PAGES_OFFSET +
++						      2 * user);
++			snprintf(name, sizeof(name), "USR_%02u", user);
++		}
++		if (!pages)
++			continue;
++
++		if (user == BRCMF_HME_USER_HMOSWP ||
++		    (flags & BRCMF_HME_FLAG_HYBRIDFW) ||
++		    pages > BRCMF_HME_PAGES_MAX) {
++			dev_err(dev, "HME: user %u %s: %u pages, flags 0x%04x - hybrid firmware or oversize, not supported\n",
++				user, name, pages, flags);
++			err = -EOPNOTSUPP;
++			goto fail;
++		}
++
++		err = brcmf_pcie_hme_alloc_region(devinfo, user, pages,
++						  align_bits, bound_bits);
++		if (err) {
++			dev_err(dev, "HME: user %u %s: %u pages (align %u bits, bound %u bits) failed: %d\n",
++				user, name, pages, align_bits, bound_bits, err);
++			goto fail;
++		}
++		devinfo->hme_table[2 * user] =
++			cpu_to_le32(lower_32_bits(devinfo->hme[user].pa));
++		devinfo->hme_table[2 * user + 1] =
++			cpu_to_le32(upper_32_bits(devinfo->hme[user].pa));
++		bytes += devinfo->hme[user].len;
++		dev_info(dev, "HME: user %u %-8s %4u pages @ %pad\n",
++			 user, name, pages, &devinfo->hme[user].pa);
++	}
++
++	if (!bytes) {
++		/* bit19 without a single page asked for - the stock DHD fails
++		 * here too. Leave bit19 unacked and keep the legacy block. */
++		dev_err(dev, "HME: dcap1 advertises HME but no user asks for pages\n");
++		brcmf_pcie_hme_release(devinfo);
++		return 0;
++	}
++
++	brcmf_pcie_write_tcm32(devinfo, sharedram_addr +
++			       BRCMF_BCA_HOST_MEM_HADDR_OFFSET,
++			       lower_32_bits(devinfo->hme_table_pa));
++	brcmf_pcie_write_tcm32(devinfo, sharedram_addr +
++			       BRCMF_BCA_HOST_MEM_HADDR_OFFSET + 4,
++			       upper_32_bits(devinfo->hme_table_pa));
++	brcmf_pcie_write_tcm32(devinfo, sharedram_addr +
++			       BRCMF_BCA_HOST_MEM_LEN_OFFSET, bytes);
++	devinfo->hme_bytes = bytes;
++	dev_info(dev, "HME: IPC rev 0x%02x, %u user slots, %u bytes, table @ %pad\n",
++		 rev, users, bytes, &devinfo->hme_table_pa);
++	return 0;
++
++fail:
++	brcmf_pcie_hme_release(devinfo);
++	return err;
++}
++
+ static void
+ brcmf_pcie_release_scratchbuffers(struct brcmf_pciedev_info *devinfo)
+ {
+@@ -1952,6 +2176,9 @@ brcmf_pcie_release_scratchbuffers(struct
+ 				  devinfo->shared.ringupd_dmahandle);
+ 		devinfo->shared.ringupd = NULL;
+ 	}
++	/* the HME regions go with them: a firmware swap from an HME blob to a
++	 * legacy host_mem one must not leave them behind */
++	brcmf_pcie_hme_release(devinfo);
+ }
+ 
+ static int brcmf_pcie_init_scratchbuffers(struct brcmf_pciedev_info *devinfo)
+@@ -1974,6 +2201,13 @@ static int brcmf_pcie_init_scratchbuffer
+ 				devinfo->shared.tcm_base_address +
+ 				BRCMF_SHARED_DMA_SCRATCH_ADDR_OFFSET + 4));
+ 
++	/* HME live (task #87): +52/+56 already carry the HME address table,
++	 * written by brcmf_pcie_hme_init(). A legacy block written here would
++	 * replace it, and the dongle would halt on its length check
++	 * ("HME Allocated memory != Requested"). */
++	if (devinfo->hme_bytes)
++		goto ringupd;
++
+ 	devinfo->scratch_len = devinfo->bca_ipc ? BRCMF_BCA_HOST_MEM_LEN
+ 					        : BRCMF_DMA_D2H_SCRATCH_BUF_LEN;
+ 	devinfo->shared.scratch =
+@@ -1996,6 +2230,17 @@ static int brcmf_pcie_init_scratchbuffer
+ 		brcmf_diag(bus, "BCA host_mem: %u bytes @ 0x%llx (SCB/cubby heap)\n",
+ 			  devinfo->scratch_len, (u64)devinfo->shared.scratch_dmahandle);
+ 
++ringupd:
++	/* BCA IPC has no ring-update status block. The legacy offsets 64/68/72
++	 * written below are pcie_ipc_t fields owned by the DONGLE there: PAD[3]
++	 * up to rev 0x83 (harmless, which is why the mfgtest blob never
++	 * minded), but from rev 0x84 host_mem_users/host_mem_size (+0x40) and
++	 * host_mem_daddr32 (+0x44) - the link to the dongle's own HME request,
++	 * which it still needs after we have read it. The stock DHD writes
++	 * nothing there. */
++	if (devinfo->bca_ipc)
++		return 0;
++
+ 	devinfo->shared.ringupd =
+ 		dma_alloc_coherent(&devinfo->pdev->dev,
+ 				   BRCMF_DMA_D2H_RINGUPD_BUF_LEN,
+@@ -2516,6 +2761,7 @@ brcmf_pcie_init_share_ram_info(struct br
+ 	 * wired we halt cleanly here instead of driving the dongle with legacy rings. */
+ 	if (shared->version & 0x80) {
+ 		u32 rings_daddr;
++		int err;
+ 
+ 		devinfo->bca_ipc = true;
+ 
+@@ -2536,12 +2782,16 @@ brcmf_pcie_init_share_ram_info(struct br
+ 		 * dcap<1> hcap<0>", "DHD not HME compatible", "Link HME failure",
+ 		 * then halts - and the host panics in msgbuf rx_trigger. If bit19
+ 		 * is set in dcap1 the host MUST implement HME; leaving it clear
+-		 * in hcap1 is refused, not silently downgraded. */
++		 * in hcap1 is refused, not silently downgraded.
++		 * brcmf_pcie_hme_init() below serves it (task #87) in both the
++		 * rev 0x82/0x83 and the rev 0x84+ form. Still not handled above
++		 * 0x81: split "hybrid" firmware (HME user HMOSWP, refused there)
++		 * and rev 0x85's 2560-byte ioctl requests (optional for a host;
++		 * ours never exceed 1518). hcap1 keeps announcing host rev 0x81. */
+ 		if (shared->version > 0x81)
+-			brcmf_err(bus, "BCA-IPC rev 0x%02x > 0x81 (impl69=0x83, impl87=0x85) - "
+-				  "only 0x81 implemented. If dcap1 bit19 (HOST_MEM_EXTN) is "
+-				  "set this WILL fail: the dongle refuses a non-HME host and "
+-				  "halts (measured, task #65).\n",
++			brcmf_err(bus, "BCA-IPC rev 0x%02x > 0x81 (impl51=0x82, impl69=0x83, impl87=0x85): "
++				  "HME is served if dcap1 bit19 asks for it; split (hybrid) "
++				  "firmware is not supported (task #65/#87).\n",
+ 				  shared->version);
+ 
+ 		/* Re-assert PCI bus mastering. pci_set_master() runs once early in
+@@ -2557,6 +2807,13 @@ brcmf_pcie_init_share_ram_info(struct br
+ 		devinfo->bca_flags = shared->flags;
+ 		devinfo->bca_dcap1 =
+ 			brcmf_pcie_read_tcm32(devinfo, sharedram_addr + 0x50);
++		/* Before hcap1 is composed: bit19 is acked only if every HME
++		 * region could be allocated. Failing here stops the bring-up
++		 * cleanly instead of letting the dongle halt on its own. */
++		err = brcmf_pcie_hme_init(devinfo, sharedram_addr,
++					  shared->version);
++		if (err)
++			return err;
+ 		/* rings_daddr = pcie_ipc.rings_daddr32 (offset 0x30); the WI formats
+ 		 * and rxbuflen live in the pcie_ipc_rings_t it points at, NOT in
+ 		 * pcie_ipc (that earlier +0xbc read was wrong). */
+@@ -2613,6 +2870,8 @@ brcmf_pcie_init_share_ram_info(struct br
+ 		devinfo->bca_hcap1 = BRCMF_WIFI_RX_CLASSIC ?
+ 				     BRCMF_PCIE_HCAP1_BASE :
+ 				     (BRCMF_PCIE_HCAP1_BASE | BRCMF_PCIE_HCAP1_HWA);
++		if (devinfo->hme_bytes)
++			devinfo->bca_hcap1 |= BRCMF_PCIE_HCAP1_HOST_MEM_EXTN;
+ 		brcmf_pcie_write_tcm32(devinfo, sharedram_addr + 0x58,
+ 				       devinfo->bca_hcap1);
+ 		/* hcap2 (pcie_ipc+0x5c) = 0 — no secondary host caps (stock writes 0). */

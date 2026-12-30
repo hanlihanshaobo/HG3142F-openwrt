@@ -1,0 +1,141 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: an access point checks its stations from its start
+
+Patch 798 gives an access point rings only for its stations once it has
+had one. Before that, unicast the bridge floods to it, as to a phone that
+has just left for another network, asks the firmware for a ring for every
+such frame, and the firmware refuses it: "Flowring creation failed, code
+1". On an Archer AX6000 whose 2.4 GHz access point had no station, a
+15 minutes test with a phone on the 5 GHz ones left 98 such lines.
+
+Check the stations of an access point from when it starts. Station mode
+and IBSS stay without the check: they get no association events.
+
+Tested on that router with no station at all: 5 pings from the router to
+an address no station has (a static neighbour) gave 5 refused rings on the
+2.4 GHz access point and 10 dropped frames on the two 5 GHz ones, which had
+had stations; with this patch 0 refused rings and 5 dropped frames on the
+2.4 GHz access point.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
+@@ -86,9 +86,10 @@ struct brcmf_flowring {
+ 	bool tdls_active;
+ 	struct brcmf_flowring_tdls_entry *tdls_entry;
+ 	/* The stations of each access point, under table_lock. Once an
+-	 * interface has had a station (peers_on), a ring is created only for
+-	 * one of them; one whose stations did not all fit goes without the
+-	 * check (peers_full). A bit per ifidx in both.
++	 * access point has started or an interface has had a station
++	 * (peers_on), a ring is created only for one of them; one whose
++	 * stations did not all fit goes without the check (peers_full). A bit
++	 * per ifidx in both.
+ 	 */
+ 	struct brcmf_flowring_peer peers[BRCMF_FLOWRING_MAX_PEERS];
+ 	u32 peers_on;
+@@ -126,6 +127,7 @@ void brcmf_flowring_delete_peer(struct b
+ 				u8 peer[ETH_ALEN]);
+ void brcmf_flowring_add_tdls_peer(struct brcmf_flowring *flow, int ifidx,
+ 				  u8 peer[ETH_ALEN]);
++void brcmf_flowring_check_peers(struct brcmf_flowring *flow, int ifidx);
+ void brcmf_flowring_add_peer(struct brcmf_flowring *flow, int ifidx,
+ 			     u8 peer[ETH_ALEN]);
+ bool brcmf_flowring_peer_known(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
+@@ -457,6 +457,20 @@ static bool __brcmf_flowring_add_peer(st
+ }
+ 
+ 
++/* The access point ifidx started: rings only for its stations from now on, not
++ * once it has had one, so that unicast the bridge floods to an access point
++ * with no station yet does not ask the firmware for rings it refuses.
++ */
++void brcmf_flowring_check_peers(struct brcmf_flowring *flow, int ifidx)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&flow->table_lock, flags);
++	flow->peers_on |= BIT(ifidx);
++	spin_unlock_irqrestore(&flow->table_lock, flags);
++}
++
++
+ /* A station associated with the access point ifidx. Called before cfg80211
+  * hears of it, so that hostapd's first EAPOL frame to it finds it here.
+  */
+@@ -481,9 +495,9 @@ void brcmf_flowring_add_peer(struct brcm
+  * it; for an address with no station the firmware refuses ("Flowring creation
+  * failed, code 1"), as often as such frames come, and each refused ring is
+  * deleted again. DHD checks first (dhd_sta_associated() in
+- * dhd_flowid_lookup()). Everything else passes: multicast, an interface that has
+- * had no station yet (station mode, IBSS, an access point just started) and one
+- * whose stations did not fit.
++ * dhd_flowid_lookup()). Everything else passes: multicast, an interface that is
++ * no access point and has had no station (station mode, IBSS) and one whose
++ * stations did not fit.
+  */
+ bool brcmf_flowring_peer_known(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
+ 			       u8 ifidx)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/proto.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/proto.h
+@@ -36,6 +36,7 @@ struct brcmf_proto {
+ 	 * the rings of an access point only for its stations, as DHD does.
+ 	 */
+ 	void (*add_peer)(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN]);
++	void (*check_peers)(struct brcmf_pub *drvr, int ifidx);
+ 	void (*rxreorder)(struct brcmf_if *ifp, struct sk_buff *skb);
+ 	void (*add_if)(struct brcmf_if *ifp);
+ 	void (*del_if)(struct brcmf_if *ifp);
+@@ -144,6 +145,13 @@ brcmf_proto_add_peer(struct brcmf_pub *d
+ 	if (drvr->proto->add_peer)
+ 		drvr->proto->add_peer(drvr, ifidx, peer);
+ }
++
++static inline void
++brcmf_proto_check_peers(struct brcmf_pub *drvr, int ifidx)
++{
++	if (drvr->proto->check_peers)
++		drvr->proto->check_peers(drvr, ifidx);
++}
+ static inline bool brcmf_proto_is_reorder_skb(struct sk_buff *skb)
+ {
+ 	struct brcmf_skb_reorder_data *rd;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -1444,6 +1444,14 @@ brcmf_msgbuf_add_peer(struct brcmf_pub *
+ 	brcmf_flowring_add_peer(msgbuf->flow, ifidx, peer);
+ }
+ 
++static void
++brcmf_msgbuf_check_peers(struct brcmf_pub *drvr, int ifidx)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++
++	brcmf_flowring_check_peers(msgbuf->flow, ifidx);
++}
++
+ 
+ static void
+ brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
+@@ -2632,6 +2640,7 @@ int brcmf_proto_msgbuf_attach(struct brc
+ 	drvr->proto->delete_peer = brcmf_msgbuf_delete_peer;
+ 	drvr->proto->add_tdls_peer = brcmf_msgbuf_add_tdls_peer;
+ 	drvr->proto->add_peer = brcmf_msgbuf_add_peer;
++	drvr->proto->check_peers = brcmf_msgbuf_check_peers;
+ 	drvr->proto->rxreorder = brcmf_msgbuf_rxreorder;
+ 	drvr->proto->debugfs_create = brcmf_msgbuf_debugfs_create;
+ 	drvr->proto->tx_stats = brcmf_msgbuf_tx_stats;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -7106,6 +7106,8 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 	}
+ 
+ 	brcmf_config_ap_mgmt_ie(ifp->vif, &settings->beacon);
++	/* rings only for its stations, also before it has had one */
++	brcmf_proto_check_peers(drvr, ifp->ifidx);
+ 	set_bit(BRCMF_VIF_STATUS_AP_CREATED, &ifp->vif->sme_state);
+ 	brcmf_net_setcarrier(ifp, true);
+ 	brcmf_txpwr_channel_max(cfg);

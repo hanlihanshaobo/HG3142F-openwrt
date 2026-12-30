@@ -1,0 +1,36 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: bcm43684: dump the raw sta_info reply once per assoc
+
+The firmware answers "sta_info" with ver=7 len=84 and every statistics field
+reading back as zero, so nl80211 reports no signal, no bitrate and no packet
+counters - LuCI's wireless page is blank for connected clients.
+
+The field offsets were checked against the vendor header (sta_info_v7_t plus
+wl_rateset_t with WL_MAXRATES_IN_SET=16) and they match the struct used here
+byte for byte, so this is not a layout mismatch. Dump the raw reply to tell
+apart the two remaining explanations: the firmware genuinely leaving the block
+empty (it does not set WL_STA_SCBSTATS), or filling more than the len it
+advertises. Diagnostic only, no behaviour change.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -3188,6 +3188,17 @@ brcmf_cfg80211_get_station(struct wiphy
+ 			  (sta_flags & BRCMF_STA_SCBSTATS) ? "tak" : "NIE",
+ 			  le32_to_cpu(sta_info_le.tx_rate),
+ 			  le32_to_cpu(sta_info_le.rx_rate));
++		/* Raw dump of the whole reply. The offsets were checked against the
++		 * vendor header (sta_info_v7_t plus wl_rateset_t, WL_MAXRATES_IN_SET
++		 * = 16) and they match this struct byte for byte: tx_pkts@52,
++		 * tx_rate@68, end of the common part @84 - which is exactly the len
++		 * the firmware reports. So the counters coming back as zero is NOT a
++		 * layout mismatch. What is still open is whether the firmware leaves
++		 * them zero (it does not set WL_STA_SCBSTATS) or fills more than the
++		 * len it advertises. From the decoded fields alone those two look
++		 * identical; anything non-zero past offset 84 settles it. */
++		print_hex_dump(KERN_ERR, "sta_info raw: ", DUMP_PREFIX_OFFSET, 16, 1,
++			       &sta_info_le, sizeof(sta_info_le), false);
+ 	}
+ 	brcmf_convert_sta_flags(sta_flags, sinfo);
+ 	sinfo->sta_flags.mask |= BIT(NL80211_STA_FLAG_TDLS_PEER);

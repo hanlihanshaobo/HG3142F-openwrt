@@ -1,0 +1,24 @@
+From: bcm685xx port <dev@localhost>
+Subject: [PATCH] gpio: mmio: register bgpio_driver at postcore_initcall_sync
+
+--- a/drivers/gpio/gpio-mmio.c
++++ b/drivers/gpio/gpio-mmio.c
+@@ -842,7 +842,17 @@
+ 	.probe = bgpio_pdev_probe,
+ };
+ 
+-module_platform_driver(bgpio_driver);
++static int __init bgpio_driver_init(void)
++{
++	return platform_driver_register(&bgpio_driver);
++}
++postcore_initcall_sync(bgpio_driver_init);
++
++static void __exit bgpio_driver_exit(void)
++{
++	platform_driver_unregister(&bgpio_driver);
++}
++module_exit(bgpio_driver_exit);
+ 
+ #endif /* CONFIG_GPIO_GENERIC_PLATFORM */
+ 

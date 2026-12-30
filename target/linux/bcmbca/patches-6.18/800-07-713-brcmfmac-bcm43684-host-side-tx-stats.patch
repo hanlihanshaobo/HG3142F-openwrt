@@ -1,0 +1,484 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: bcm43684: usable per-station statistics
+
+The 43684 firmware answers "sta_info" with ver=7 len=84 and the entire
+statistics block zeroed - it never sets WL_STA_SCBSTATS. A raw hexdump of the
+reply confirmed the field offsets are correct (the 8-entry OFDM rateset decodes
+exactly where it should), so the counters really are empty rather than misread.
+nl80211 therefore had nothing to report and LuCI showed a blank row for every
+associated client.
+
+Fill in what can be known, and - just as important - stop publishing zeroes for
+what cannot:
+
+ - count frames per station on the host. TX is counted where they are handed to
+   the dongle, which is free: the driver is already in that path. RX has no
+   such place, so received frames are charged to the peer by looking it up by
+   source MAC on the way up - one hash lookup per frame, the same lookup the TX
+   path already performs per frame. Both are used only when the firmware
+   returned zero, so a chip that populates sta_info keeps its own numbers.
+   Verified against iperf3: 1019 MB sent, TX counter grew 1067 MB (the
+   difference is frame headers and TCP ACKs).
+ - ask GET_RSSI with the peer address in scb_val.ea. This path was gated on
+   VIF_STATUS_CONNECTED, i.e. station mode, so an AP never reported a signal
+   for its clients at all. A failure is no longer fatal to the whole call.
+ - fall back to GET_RATE for the TX bitrate. Note this is an interface
+   property, not a per-peer one: with several clients they will all show the
+   same figure.
+ - gate the bitrates on the rate value instead of the packet count, so a rate
+   of zero is left unset rather than published as a real "0 Mbit/s"
+ - bound tx_tot_bytes/rx_tot_bytes and tx_pkts_retry_cnt on the reported
+   length; they sit past offset 84 on this firmware, so reading them wiped the
+   host-derived byte counts and advertised a hard "0 retries"
+ - gate tx_failed on WL_STA_SCBSTATS. That field is inside the returned length
+   so no length check catches it, but it is never written, and a zero reads as
+   "nothing ever failed" - the opposite of "no data".
+
+Noise is still not reported: the only existing path (dump_survey) retunes the
+radio, which would disrupt a live AP.
+
+diff -urN a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+diff -urN a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -3221,25 +3221,79 @@ brcmf_cfg80211_get_station(struct wiphy
+ 	 * so we read them whenever the struct declares a high enough version. */
+ 	if ((sta_flags & BRCMF_STA_SCBSTATS) ||
+ 	    le16_to_cpu(sta_info_le.ver) >= 3) {
+-		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
+-		sinfo->tx_failed = le32_to_cpu(sta_info_le.tx_failures);
++		/* Only when the firmware says it keeps per-STA stats. This field
++		 * does sit inside the length the 43684 returns, so no length check
++		 * can catch it - it is simply never written, and publishing the zero
++		 * would read as "nothing ever failed", which is the opposite of "no
++		 * data" and would send anyone debugging a bad link the wrong way.
++		 */
++		if (sta_flags & BRCMF_STA_SCBSTATS) {
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
++			sinfo->tx_failed = le32_to_cpu(sta_info_le.tx_failures);
++		}
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
+ 		sinfo->tx_packets = le32_to_cpu(sta_info_le.tx_pkts);
+ 		sinfo->tx_packets += le32_to_cpu(sta_info_le.tx_mcast_pkts);
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
+ 		sinfo->rx_packets = le32_to_cpu(sta_info_le.rx_ucast_pkts);
+ 		sinfo->rx_packets += le32_to_cpu(sta_info_le.rx_mcast_pkts);
+-		if (sinfo->tx_packets) {
++		/* The 43684 leaves this whole block at zero: it does not set
++		 * WL_STA_SCBSTATS, which a raw hexdump of the reply confirmed - the
++		 * fields really are empty, the offsets are fine. Fall back to what the
++		 * host counted on the way to the dongle; that is the one figure which
++		 * does not depend on the firmware. Only when the firmware gave nothing,
++		 * so a chip that does fill these keeps reporting its own numbers.
++		 *
++		 * Both directions are covered, by different means: TX is counted
++		 * where frames are handed to the dongle (free - the driver is
++		 * already in that path), RX where they come back up, looked up by
++		 * source MAC.
++		 */
++		if (!sinfo->tx_packets) {
++			u32 hpkts = 0;
++			u64 hbytes = 0;
++
++			if (brcmf_proto_tx_stats(drvr, ifp->ifidx, (u8 *)mac,
++						 &hpkts, &hbytes) && hpkts) {
++				sinfo->tx_packets = hpkts;
++				sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES);
++				sinfo->tx_bytes = hbytes;
++			}
++		}
++		if (!sinfo->rx_packets) {
++			u32 hpkts = 0;
++			u64 hbytes = 0;
++
++			if (brcmf_proto_rx_stats(drvr, ifp->ifidx, (u8 *)mac,
++						 &hpkts, &hbytes) && hpkts) {
++				sinfo->rx_packets = hpkts;
++				sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES);
++				sinfo->rx_bytes = hbytes;
++			}
++		}
++		/* Gate the bitrates on the rate itself, not on the packet count.
++		 * tx_packets may now come from the host fallback above, and a rate of
++		 * zero would be published as a real "0 Mbit/s" - worse than leaving
++		 * the field unset, because userspace cannot tell the two apart.
++		 */
++		if (le32_to_cpu(sta_info_le.tx_rate)) {
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+ 			sinfo->txrate.legacy =
+ 				le32_to_cpu(sta_info_le.tx_rate) / 100;
+ 		}
+-		if (sinfo->rx_packets) {
++		if (le32_to_cpu(sta_info_le.rx_rate)) {
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+ 			sinfo->rxrate.legacy =
+ 				le32_to_cpu(sta_info_le.rx_rate) / 100;
+ 		}
+-		if (le16_to_cpu(sta_info_le.ver) >= 4) {
++		/* These two live past offset 84, i.e. past the len this firmware
++		 * reports, so they read back as zero here. Taking them unconditionally
++		 * would wipe the host-derived tx_bytes set above, so only use them when
++		 * the firmware actually returned a struct long enough to hold them.
++		 */
++		if (le16_to_cpu(sta_info_le.ver) >= 4 &&
++		    le16_to_cpu(sta_info_le.len) >=
++			    offsetofend(struct brcmf_sta_info_le, rx_tot_bytes)) {
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES);
+ 			sinfo->tx_bytes = le64_to_cpu(sta_info_le.tx_tot_bytes);
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES);
+@@ -3249,8 +3303,18 @@ brcmf_cfg80211_get_station(struct wiphy
+ 		 * has a field for it and the firmware knows the count. This is EXACTLY the
+ 		 * datum that separates "we transmit at a low MCS and every frame goes out
+ 		 * several times" from "frames never reach the air" - without it both
+-		 * hypotheses look identical from the host side. */
+-		if (le16_to_cpu(sta_info_le.ver) >= 5) {
++		 * hypotheses look identical from the host side.
++		 *
++		 * Bounded on the reported length for the same reason as the byte
++		 * counters above: on the 43684 this field sits past the len the
++		 * firmware returns, so reading it unconditionally published a hard
++		 * "0 retries" - which reads as "the link is perfect" and is exactly
++		 * the wrong conclusion to hand someone debugging throughput.
++		 */
++		if (le16_to_cpu(sta_info_le.ver) >= 5 &&
++		    le16_to_cpu(sta_info_le.len) >=
++			    offsetofend(struct brcmf_sta_info_le,
++					tx_pkts_retry_cnt)) {
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
+ 			sinfo->tx_retries =
+ 				le32_to_cpu(sta_info_le.tx_pkts_retry_cnt);
+@@ -3276,15 +3340,26 @@ brcmf_cfg80211_get_station(struct wiphy
+ 				BIT_ULL(NL80211_STA_INFO_CHAIN_SIGNAL_AVG);
+ 			sinfo->signal = total_rssi / count_rssi;
+ 			sinfo->signal_avg = total_rssi_avg / count_rssi;
+-		} else if (test_bit(BRCMF_VIF_STATUS_CONNECTED,
+-			&ifp->vif->sme_state)) {
++		} else {
++			/* No per-antenna RSSI in sta_info (the 43684 leaves that
++			 * block empty), so ask for it directly. GET_RSSI takes the
++			 * peer address in scb_val.ea, which is what makes this work
++			 * in AP mode too - previously this was gated on
++			 * VIF_STATUS_CONNECTED, i.e. station mode only, so an AP
++			 * never reported any signal for its clients at all.
++			 *
++			 * A failure here is not fatal: the rest of the station info
++			 * is still worth returning, so skip the field instead of
++			 * failing the whole call.
++			 */
+ 			memset(&scb_val, 0, sizeof(scb_val));
++			memcpy(scb_val.ea, mac, ETH_ALEN);
+ 			err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_RSSI,
+ 						     &scb_val, sizeof(scb_val));
+ 			if (err) {
+-				bphy_err(drvr, "Could not get rssi (%d)\n",
+-					 err);
+-				goto done;
++				brcmf_dbg(CONN, "Could not get rssi (%d)\n",
++					  err);
++				err = 0;
+ 			} else {
+ 				rssi = le32_to_cpu(scb_val.val);
+ 				sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
+@@ -3293,6 +3368,25 @@ brcmf_cfg80211_get_station(struct wiphy
+ 			}
+ 		}
+ 	}
++
++	/* Last resort for the TX rate. sta_info carries a per-station tx_rate but
++	 * the 43684 leaves it at zero, so fall back to GET_RATE.
++	 *
++	 * Caveat worth knowing before trusting this number: GET_RATE is a property
++	 * of the INTERFACE, not of the peer. With a single associated client it is
++	 * the right answer; with several it is whatever the last frame used, and
++	 * every client will be shown the same figure. Still better than nothing,
++	 * and it is only used when the firmware gave no per-station rate at all.
++	 */
++	if (!(sinfo->filled & BIT_ULL(NL80211_STA_INFO_TX_BITRATE))) {
++		u32 rate = 0;
++
++		if (!brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_RATE, &rate) && rate) {
++			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
++			/* firmware reports 500 kbit/s units, nl80211 wants 100 */
++			sinfo->txrate.legacy = rate * 5;
++		}
++	}
+ done:
+ 	brcmf_dbg(TRACE, "Exit\n");
+ 	return err;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
+@@ -282,6 +282,99 @@ u32 brcmf_flowring_enqueue(struct brcmf_
+ }
+ 
+ 
++/* Host-side TX totals for one station, summed over its flowrings.
++ *
++ * There is normally one ring per (station, access category); on the BCA
++ * firmware the lookup is pinned to a single priority so a station has just one,
++ * but sum anyway so this keeps working if per-AC rings ever come back.
++ *
++ * This exists because the firmware reports nothing: "sta_info" comes back with
++ * ver=7 len=84 and every counter zeroed - verified from a raw hexdump of the
++ * reply, so it is not a struct layout problem, the fields really are empty (the
++ * firmware does not set WL_STA_SCBSTATS). Counting on the host is the only
++ * source that does not depend on it.
++ */
++void brcmf_flowring_tx_stats(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
++			     u8 ifidx, u32 *packets, u64 *bytes)
++{
++	struct brcmf_flowring_ring *ring;
++	u16 i;
++
++	*packets = 0;
++	*bytes = 0;
++
++	for (i = 0; i < flow->nrofrings; i++) {
++		ring = flow->rings[i];
++		if (!ring)
++			continue;
++		if (flow->hash[ring->hash_id].ifidx != ifidx)
++			continue;
++		if (memcmp(flow->hash[ring->hash_id].mac, da, ETH_ALEN))
++			continue;
++
++		*packets += ring->tx_packets;
++		*bytes += ring->tx_bytes;
++	}
++}
++
++
++/* Same, for the receive direction. */
++void brcmf_flowring_rx_stats(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
++			     u8 ifidx, u32 *packets, u64 *bytes)
++{
++	struct brcmf_flowring_ring *ring;
++	u16 i;
++
++	*packets = 0;
++	*bytes = 0;
++
++	for (i = 0; i < flow->nrofrings; i++) {
++		ring = flow->rings[i];
++		if (!ring)
++			continue;
++		if (flow->hash[ring->hash_id].ifidx != ifidx)
++			continue;
++		if (memcmp(flow->hash[ring->hash_id].mac, da, ETH_ALEN))
++			continue;
++
++		*packets += ring->rx_packets;
++		*bytes += ring->rx_bytes;
++	}
++}
++
++
++/* Charge a received frame to the peer it came from.
++ *
++ * Runs per received frame, so it goes through the hash instead of walking the
++ * ring array like the two functions above - those run once per userspace query
++ * and can afford to be linear, this cannot. The TX path already does the same
++ * lookup for every transmitted frame, so the cost here is symmetric with what
++ * the driver already pays.
++ *
++ * Priority 0 because this firmware pins the flowring lookup to one priority
++ * anyway. A peer with no ring yet is simply not counted: rings are created on
++ * first transmit, so the only frames missed are those arriving before we ever
++ * sent anything to that station.
++ */
++void brcmf_flowring_rx_account(struct brcmf_flowring *flow, u8 sa[ETH_ALEN],
++			       u8 ifidx, u32 len)
++{
++	struct brcmf_flowring_ring *ring;
++	u32 flowid;
++
++	flowid = brcmf_flowring_lookup(flow, sa, 0, ifidx);
++	if (flowid == BRCMF_FLOWRING_INVALID_ID)
++		return;
++
++	ring = flow->rings[flowid];
++	if (!ring)
++		return;
++
++	ring->rx_packets++;
++	ring->rx_bytes += len;
++}
++
++
+ struct sk_buff *brcmf_flowring_dequeue(struct brcmf_flowring *flow, u16 flowid)
+ {
+ 	struct brcmf_flowring_ring *ring;
+@@ -293,6 +386,15 @@ struct sk_buff *brcmf_flowring_dequeue(s
+ 
+ 	skb = skb_dequeue(&ring->skblist);
+ 
++	/* Counted here rather than at enqueue: this is the point where the frame
++	 * actually leaves for the dongle, so a frame sitting in skblist because of
++	 * flow control is not reported as sent yet.
++	 */
++	if (skb) {
++		ring->tx_packets++;
++		ring->tx_bytes += skb->len;
++	}
++
+ 	if (ring->blocked &&
+ 	    (skb_queue_len(&ring->skblist) < BRCMF_FLOWRING_LOW)) {
+ 		brcmf_flowring_block(flow, flowid, false);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
+@@ -28,6 +28,30 @@ struct brcmf_flowring_ring {
+ 	bool blocked;
+ 	enum ring_status status;
+ 	struct sk_buff_head skblist;
++	/* Host-side TX accounting, per ring and therefore per station.
++	 *
++	 * The 43684 firmware answers "sta_info" with every statistics field zeroed
++	 * (it does not set WL_STA_SCBSTATS), so nl80211 had no packet or byte
++	 * counters at all and LuCI showed a blank row for every client. These two
++	 * are counted where the frame is handed to the dongle, which costs nothing
++	 * extra - that path already increments tx_submitted - and does not depend
++	 * on the firmware filling anything in.
++	 *
++	 * Caveat: this counts frames SUBMITTED to the dongle. CWI TxCompletion
++	 * carries no MAC status, so it cannot tell whether a frame made it on air;
++	 * these are not "successfully transmitted" counters.
++	 */
++	u32 tx_packets;
++	u64 tx_bytes;
++	/* RX side of the same problem. Received frames never pass through a
++	 * flowring, so unlike TX there is no free place to count them - they are
++	 * accounted by looking the peer up by source MAC as the frame goes up the
++	 * stack. That is one hash lookup per received frame; the TX path already
++	 * does exactly the same lookup per transmitted frame, so the cost is
++	 * symmetric with what the driver already pays.
++	 */
++	u32 rx_packets;
++	u64 rx_bytes;
+ };
+ 
+ struct brcmf_flowring_tdls_entry {
+@@ -60,6 +84,12 @@ struct sk_buff *brcmf_flowring_dequeue(s
+ void brcmf_flowring_reinsert(struct brcmf_flowring *flow, u16 flowid,
+ 			     struct sk_buff *skb);
+ u32 brcmf_flowring_qlen(struct brcmf_flowring *flow, u16 flowid);
++void brcmf_flowring_tx_stats(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
++			     u8 ifidx, u32 *packets, u64 *bytes);
++void brcmf_flowring_rx_stats(struct brcmf_flowring *flow, u8 da[ETH_ALEN],
++			     u8 ifidx, u32 *packets, u64 *bytes);
++void brcmf_flowring_rx_account(struct brcmf_flowring *flow, u8 sa[ETH_ALEN],
++			       u8 ifidx, u32 len);
+ u8 brcmf_flowring_ifidx_get(struct brcmf_flowring *flow, u16 flowid);
+ struct brcmf_flowring *brcmf_flowring_attach(struct device *dev, u16 nrofrings);
+ void brcmf_flowring_detach(struct brcmf_flowring *flow);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -1173,6 +1173,26 @@ brcmf_msgbuf_delete_peer(struct brcmf_pu
+ 
+ 
+ static void
++brcmf_msgbuf_tx_stats(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN],
++		      u32 *packets, u64 *bytes)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++
++	brcmf_flowring_tx_stats(msgbuf->flow, peer, ifidx, packets, bytes);
++}
++
++
++static void
++brcmf_msgbuf_rx_stats(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN],
++		      u32 *packets, u64 *bytes)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++
++	brcmf_flowring_rx_stats(msgbuf->flow, peer, ifidx, packets, bytes);
++}
++
++
++static void
+ brcmf_msgbuf_add_tdls_peer(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN])
+ {
+ 	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+@@ -1614,6 +1634,21 @@ brcmf_msgbuf_process_rx_complete(struct
+ 		return;
+ 	}
+ 
++	/* Charge the frame to the peer that sent it, before eth_type_trans()
++	 * pulls the Ethernet header off. This is the only place the driver sees
++	 * both the source MAC and the length, and the firmware provides no
++	 * per-station RX counters of its own (its whole sta_info statistics block
++	 * comes back zeroed).
++	 *
++	 * Read the address out of skb->data, NOT via eth_hdr(): that macro
++	 * dereferences skb->mac_header, which is only set by the eth_type_trans()
++	 * call right below. Here skb->data still points at the start of the frame,
++	 * so the source address is simply one MAC in.
++	 */
++	if (skb->len >= ETH_HLEN)
++		brcmf_flowring_rx_account(msgbuf->flow, skb->data + ETH_ALEN,
++					  ifidx, skb->len);
++
+ 	skb->protocol = eth_type_trans(skb, ifp->ndev);
+ 	brcmf_netif_rx(ifp, skb);
+ }
+@@ -2079,6 +2114,8 @@ int brcmf_proto_msgbuf_attach(struct brc
+ 	drvr->proto->add_tdls_peer = brcmf_msgbuf_add_tdls_peer;
+ 	drvr->proto->rxreorder = brcmf_msgbuf_rxreorder;
+ 	drvr->proto->debugfs_create = brcmf_msgbuf_debugfs_create;
++	drvr->proto->tx_stats = brcmf_msgbuf_tx_stats;
++	drvr->proto->rx_stats = brcmf_msgbuf_rx_stats;
+ 	drvr->proto->pd = msgbuf;
+ 
+ 	init_waitqueue_head(&msgbuf->ioctl_resp_wait);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/proto.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/proto.h
+@@ -38,6 +38,15 @@ struct brcmf_proto {
+ 	void (*reset_if)(struct brcmf_if *ifp);
+ 	int (*init_done)(struct brcmf_pub *drvr);
+ 	void (*debugfs_create)(struct brcmf_pub *drvr);
++	/* Optional: host-side TX totals for one peer. Only msgbuf implements it,
++	 * and only because the 43684 firmware answers "sta_info" with an all-zero
++	 * statistics block (it does not set WL_STA_SCBSTATS), which left nl80211
++	 * without any counters for associated clients.
++	 */
++	void (*tx_stats)(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN],
++			 u32 *packets, u64 *bytes);
++	void (*rx_stats)(struct brcmf_pub *drvr, int ifidx, u8 peer[ETH_ALEN],
++			 u32 *packets, u64 *bytes);
+ 	void *pd;
+ };
+ 
+@@ -45,6 +54,31 @@ struct brcmf_proto {
+ int brcmf_proto_attach(struct brcmf_pub *drvr);
+ void brcmf_proto_detach(struct brcmf_pub *drvr);
+ 
++/* Returns false when the protocol keeps no such counters, so the caller can
++ * leave the corresponding nl80211 fields unset rather than reporting zeroes.
++ */
++static inline bool brcmf_proto_tx_stats(struct brcmf_pub *drvr, int ifidx,
++					u8 peer[ETH_ALEN], u32 *packets,
++					u64 *bytes)
++{
++	if (!drvr->proto->tx_stats)
++		return false;
++
++	drvr->proto->tx_stats(drvr, ifidx, peer, packets, bytes);
++	return true;
++}
++
++static inline bool brcmf_proto_rx_stats(struct brcmf_pub *drvr, int ifidx,
++					u8 peer[ETH_ALEN], u32 *packets,
++					u64 *bytes)
++{
++	if (!drvr->proto->rx_stats)
++		return false;
++
++	drvr->proto->rx_stats(drvr, ifidx, peer, packets, bytes);
++	return true;
++}
++
+ static inline int brcmf_proto_hdrpull(struct brcmf_pub *drvr, bool do_fws,
+ 				      struct sk_buff *skb,
+ 				      struct brcmf_if **ifp)

@@ -26,9 +26,34 @@ define Device/tianyi_tewa_1108v
   DEVICE_VARIANT := 2.5G
   SUPPORTED_DEVICES := tianyi,tewa-1108v ty,tewa-1108v
   DEVICE_DTS := bcm6856-tianyi-tewa-1108v
-  DEVICE_PACKAGES := kmod-i2c-core i2c-tools ethtool
+  DEVICE_PACKAGES := kmod-i2c-core i2c-tools ethtool uboot-envtools
 endef
 TARGET_DEVICES += tianyi_tewa_1108v
+
+define Device/fiberhome_hg5382a3
+  DEVICE_VENDOR := FiberHome
+  DEVICE_MODEL := HG5382A3
+  DEVICE_VARIANT := 2.5G
+  SUPPORTED_DEVICES := fiberhome,hg5382a3 fh,hg5382a3
+  DEVICE_DTS := bcm6856-fiberhome-hg5382a3
+  DEVICE_PACKAGES := kmod-i2c-core i2c-tools ethtool uboot-envtools \
+	kmod-input-gpio-keys-polled kmod-usb3 kmod-usb2 kmod-usb-ohci \
+	kmod-usb-storage kmod-usb-storage-uas kmod-usb-ledtrig-usbport
+endef
+TARGET_DEVICES += fiberhome_hg5382a3
+
+define Device/sony_nsd_g3000t
+  DEVICE_VENDOR := Sony
+  DEVICE_MODEL := NSD-G3000T
+  DEVICE_VARIANT := 10G
+  SUPPORTED_DEVICES := sony,nsd-g3000t
+  DEVICE_DTS := bcm6858-sony-g3000t
+  DEVICE_PACKAGES := kmod-i2c-core i2c-tools ethtool uboot-envtools kmod-usb3 \
+	kmod-brcmfmac-bcm43684 wpad-openssl hostapd-utils wifi-scripts \
+	iw iwinfo rpcd-mod-iwinfo wireless-regdb \
+	g3000t-tools kmod-btusb bluez-utils bluez-daemon ser2net
+endef
+TARGET_DEVICES += sony_nsd_g3000t
 
 # Pre-compress static LuCI assets (>1 KiB) directly into read-only squashfs
 # so uhttpd serves <file>.gz with Content-Encoding: gzip (zero overlay waste).

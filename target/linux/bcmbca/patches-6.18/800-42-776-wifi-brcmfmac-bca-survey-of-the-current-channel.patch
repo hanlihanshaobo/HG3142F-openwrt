@@ -1,0 +1,163 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: survey of the current channel
+
+Without a survey, iw survey dump fails, LuCI and iwinfo show no noise and
+usteer has no channel load. The mainline dump_survey needs the "dump_obss"
+iovar, which the BCM43684's firmware lacks, and tunes the radio to each
+channel in turn, which an access point cannot do.
+
+"chanim_stats" with count US_ONE (0xfc) gives the current channel's times
+in microseconds (wl_chanim_stats_us_v2_t: total, busy, transmit, in-BSS and
+other receive) as Broadcom's wlioctl.h defines it; WLC_GET_PHY_NOISE gives the
+noise. Report the current channel from them, as in use, and keep the answer
+for half a second: usteer asks every second for each BSS.
+
+Sources: wl_chanim_stats_us_v2_t of wlioctl.h, WL_CHANIM_COUNT_US_ONE of
+wlioctl_defs.h and WLC_GET_PHY_NOISE as wl_cfg80211.c of Broadcom's impl87
+DHD uses it, all ISC-licensed; the chanim_stats iovar as the wl utility
+of the stock firmware names it.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -10430,6 +10430,118 @@ brcmf_set_channel(struct brcmf_cfg80211_
+ 	return err;
+ }
+ 
++/*
++ * Survey on BCA firmware: iw survey dump, the noise in LuCI and iwinfo,
++ * usteer's channel load. brcmf_cfg80211_dump_survey() below needs
++ * "dump_obss", which this firmware lacks, and tunes the radio to each
++ * channel in turn, which an access point cannot do. "chanim_stats" with
++ * count US_ONE gives the current channel's times since it became current, in
++ * microseconds (wl_chanim_stats_us_v2_t of Broadcom's wlioctl.h); the
++ * noise is WLC_GET_PHY_NOISE. Only the current channel is reported, and one
++ * firmware query serves the calls of half a second (usteer asks every second
++ * for each BSS).
++ */
++#define BRCMF_CHANIM_US_ONE		0xfc
++#define BRCMF_CHANIM_US_VERSION		2
++#define BRCMF_CHANIM_BUFLEN		512
++
++enum {
++	BRCMF_CCA_TXDUR,
++	BRCMF_CCA_INBSS,
++	BRCMF_CCA_OBSS,
++	BRCMF_CCA_NOCTG,
++	BRCMF_CCA_NOPKT,
++	BRCMF_CCA_MAX = 9,
++};
++
++struct brcmf_chanim_us_le {
++	__le32 buflen;
++	__le32 version;
++	__le32 count;
++	__le32 dur;
++	/* the first chanim_stats_us_v2_t */
++	__le64 total_tm;
++	__le64 busy_tm;
++	__le64 ccastats_us[BRCMF_CCA_MAX];
++	__le64 rxcrs[4];
++	__le16 chanspec;
++} __packed;
++
++static int brcmf_bca_dump_survey(struct wiphy *wiphy, struct net_device *ndev,
++				 int idx, struct survey_info *info)
++{
++	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
++	struct brcmf_if *ifp = netdev_priv(cfg_to_ndev(cfg));
++	struct brcmf_chanim_us_le *st;
++	struct ieee80211_channel *chan;
++	struct brcmu_chan ch;
++	u64 rx, inbss;
++	u32 noise;
++	int err;
++
++	if (idx)
++		return -ENOENT;
++	if (cfg->bca_survey.channel &&
++	    time_before(jiffies, cfg->bca_survey_at + HZ / 2)) {
++		*info = cfg->bca_survey;
++		return 0;
++	}
++
++	st = kzalloc(BRCMF_CHANIM_BUFLEN, GFP_KERNEL);
++	if (!st)
++		return -ENOMEM;
++	st->buflen = cpu_to_le32(BRCMF_CHANIM_BUFLEN);
++	st->version = cpu_to_le32(BRCMF_CHANIM_US_VERSION);
++	st->count = cpu_to_le32(BRCMF_CHANIM_US_ONE);
++	err = brcmf_fil_iovar_data_get(ifp, "chanim_stats", st,
++				       BRCMF_CHANIM_BUFLEN);
++	if (err || le32_to_cpu(st->version) != BRCMF_CHANIM_US_VERSION ||
++	    !le32_to_cpu(st->count)) {
++		brcmf_dbg(INFO, "chanim_stats: err %d version %u count %u\n", err,
++			  le32_to_cpu(st->version), le32_to_cpu(st->count));
++		err = -ENOENT;
++		goto out;
++	}
++
++	ch.chspec = le16_to_cpu(st->chanspec);
++	cfg->d11inf.decchspec(&ch);
++	chan = ieee80211_get_channel(wiphy,
++		ieee80211_channel_to_frequency(ch.control_ch_num,
++					       ch.band == BRCMU_CHAN_BAND_2G ?
++					       NL80211_BAND_2GHZ :
++					       NL80211_BAND_5GHZ));
++	if (!chan) {
++		err = -ENOENT;
++		goto out;
++	}
++
++	inbss = le64_to_cpu(st->ccastats_us[BRCMF_CCA_INBSS]);
++	rx = inbss + le64_to_cpu(st->ccastats_us[BRCMF_CCA_OBSS]) +
++	     le64_to_cpu(st->ccastats_us[BRCMF_CCA_NOCTG]) +
++	     le64_to_cpu(st->ccastats_us[BRCMF_CCA_NOPKT]);
++	memset(info, 0, sizeof(*info));
++	info->channel = chan;
++	info->time = div_u64(le64_to_cpu(st->total_tm), 1000);
++	info->time_busy = div_u64(le64_to_cpu(st->busy_tm), 1000);
++	info->time_tx = div_u64(le64_to_cpu(st->ccastats_us[BRCMF_CCA_TXDUR]),
++				1000);
++	info->time_rx = div_u64(rx, 1000);
++	info->time_bss_rx = div_u64(inbss, 1000);
++	info->filled = SURVEY_INFO_IN_USE | SURVEY_INFO_TIME |
++		       SURVEY_INFO_TIME_BUSY | SURVEY_INFO_TIME_TX |
++		       SURVEY_INFO_TIME_RX | SURVEY_INFO_TIME_BSS_RX;
++	if (!brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_PHY_NOISE, &noise) &&
++	    (s32)noise < 0 && (s32)noise > -128) {
++		info->noise = (s32)noise;
++		info->filled |= SURVEY_INFO_NOISE_DBM;
++	}
++	cfg->bca_survey = *info;
++	cfg->bca_survey_at = jiffies;
++out:
++	kfree(st);
++	return err;
++}
++
+ static int
+ brcmf_cfg80211_dump_survey(struct wiphy *wiphy, struct net_device *ndev,
+ 			   int idx, struct survey_info *info)
+@@ -10768,6 +10880,8 @@ struct brcmf_cfg80211_info *brcmf_cfg802
+ #endif
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_DUMP_OBSS))
+ 		ops->dump_survey = brcmf_cfg80211_dump_survey;
++	else if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA)
++		ops->dump_survey = brcmf_bca_dump_survey;
+ 
+ 	err = wiphy_register(wiphy);
+ 	if (err < 0) {
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -442,6 +442,9 @@ struct brcmf_cfg80211_info {
+ 	u8 zwd_state;
+ 	u8 zwd_fails;
+ 	s8 zwd_move_status;
++	/* the current channel's last survey, see brcmf_bca_dump_survey() */
++	struct survey_info bca_survey;
++	unsigned long bca_survey_at;
+ };
+ 
+ /**

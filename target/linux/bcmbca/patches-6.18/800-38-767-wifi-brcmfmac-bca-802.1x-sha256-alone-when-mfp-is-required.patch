@@ -1,0 +1,43 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: 802.1X-SHA256 alone when MFP is required
+
+With management frame protection required, brcmfmac adds the plain 802.1X
+AKM to 802.1X-SHA256, for a requirement of the firmware of other chips.
+The BCA firmware builds the RSN element of its beacons itself from
+wpa_auth, so a WPA3-Enterprise access point (hostapd: WPA-EAP-SHA256 alone,
+ieee80211w=2) announced two AKMs where hostapd's element in message 3/4 of
+the 4-way handshake has one. A station compares the two elements byte by
+byte and leaves on a difference (reason 17): it disconnected right after a
+successful EAP exchange, while WPA2/WPA3-Enterprise, which has both AKMs
+in hostapd's element too, worked.
+
+Broadcom's own driver for this firmware sets 802.1X-SHA256 alone; do the
+same on BCA firmware.
+
+Sources: wl_cfg80211.c of Broadcom's impl87 DHD (ISC), which takes the
+AKMs of the RSN element one for one (RSN_AKM_MFP_1X becomes
+WPA2_AUTH_1X_SHA256) and adds no plain 802.1X to them.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5101,11 +5101,16 @@ brcmf_configure_wpaie(struct brcmf_if *i
+ 				}
+ 				/* Firmware has requirement that WPA2_AUTH_PSK/
+ 				 * WPA2_AUTH_UNSPECIFIED be set, if SHA256 OUI
+-				 * is to be included in the rsn ie.
++				 * is to be included in the rsn ie. Not BCA
++				 * firmware: Broadcom's own driver sets
++				 * 802.1X-SHA256 alone there, and with 802.1X
++				 * added the firmware's element no longer
++				 * matches hostapd's (WPA3-Enterprise).
+ 				 */
+ 				if (wpa_auth & WPA2_AUTH_PSK_SHA256)
+ 					wpa_auth |= WPA2_AUTH_PSK;
+-				else if (wpa_auth & WPA2_AUTH_1X_SHA256)
++				else if ((wpa_auth & WPA2_AUTH_1X_SHA256) &&
++					 drvr->bus_if->fwvid != BRCMF_FWVENDOR_BCA)
+ 					wpa_auth |= WPA2_AUTH_UNSPECIFIED;
+ 			} else if (rsn_cap & RSN_CAP_MFPC_MASK) {
+ 				brcmf_dbg(TRACE, "MFP Capable\n");

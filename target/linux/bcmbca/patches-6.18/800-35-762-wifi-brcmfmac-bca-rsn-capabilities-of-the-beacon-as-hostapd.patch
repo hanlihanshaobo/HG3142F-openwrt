@@ -1,0 +1,57 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sat, 03 Oct 2026 18:00:00 +0200
+Subject: [PATCH] wifi: brcmfmac: BCA: RSN capabilities of the beacon as hostapd has them (pre-authentication)
+
+The BCA firmware builds the RSN element of its beacons and probe responses
+itself, and for 802.1X it sets the pre-authentication capability by
+default. hostapd does not (rsn_preauth=0), and a station compares the RSN
+element of message 3/4 of the 4-way handshake with the beacon's and leaves
+with reason 17 when they differ: every WPA2-EAP and WPA3-EAP connection
+failed right after a successful EAP exchange. Set the bit as hostapd's RSN
+element has it, through iovar wpa_cap, as Broadcom's own driver does.
+
+Tested on the AX11000 v1 (wpa_cap 0xd -> 0xc by hand first): WPA2-EAP with
+PEAP/MSCHAPv2 against hostapd's internal EAP server connects.
+
+Sources: the wpa_cap iovar as wl_cfg80211.c of Broadcom's impl87 DHD
+sets it (ISC).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -65,6 +65,7 @@
+ #define RSN_CAP_PTK_REPLAY_CNTR_MASK	(BIT(2) | BIT(3))
+ #define RSN_CAP_MFPR_MASK		BIT(6)
+ #define RSN_CAP_MFPC_MASK		BIT(7)
++#define RSN_CAP_PREAUTH_MASK		BIT(0)
+ #define RSN_PMKID_COUNT_LEN		2
+ 
+ #define VNDR_IE_CMD_LEN			4	/* length of the set command
+@@ -5150,6 +5151,25 @@ brcmf_configure_wpaie(struct brcmf_if *i
+ 		bphy_err(drvr, "wsec error %d\n", err);
+ 		goto exit;
+ 	}
++	/* BCA firmware builds the RSN element of its beacons itself and sets
++	 * pre-authentication there for 802.1X by default; a station compares
++	 * the element with hostapd's in message 3/4 of the 4-way handshake and
++	 * leaves (reason 17) when they differ. Take the bit from hostapd's
++	 * element, as Broadcom's own driver does through iovar wpa_cap.
++	 */
++	if (is_rsn_ie && drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		u32 wpa_cap;
++
++		if (!brcmf_fil_bsscfg_int_get(ifp, "wpa_cap", &wpa_cap)) {
++			if (rsn_cap & RSN_CAP_PREAUTH_MASK)
++				wpa_cap |= RSN_CAP_PREAUTH_MASK;
++			else
++				wpa_cap &= ~RSN_CAP_PREAUTH_MASK;
++			err = brcmf_fil_bsscfg_int_set(ifp, "wpa_cap", wpa_cap);
++			if (err < 0)
++				bphy_err(drvr, "wpa_cap error %d\n", err);
++		}
++	}
+ 	/* Configure MFP, this needs to go after wsec otherwise the wsec command
+ 	 * will overwrite the values set by MFP
+ 	 */

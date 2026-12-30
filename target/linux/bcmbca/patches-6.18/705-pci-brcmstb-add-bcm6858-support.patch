@@ -1,0 +1,281 @@
+From: BCM685xx Pure-Source Porting Team
+Subject: [PATCH] PCI: brcmstb: add Broadcom BCM68580 (Rev 3.20) PCIe RC and BCA MSI L1 support
+
+Add "brcm,bcm6858-pcie" support for Broadcom BCM68580 Rev B0 (Sony NSD-G3000T):
+  - Rev 3.20 PERST# control via PCIE_MISC_PCIE_CTRL (0x4064) BIT(2) PERSTB
+    (brcm_pcie_perst_set_7278), asserting PERST# during setup so warm
+    reboots cleanly reset attached BCM43684 radios.
+  - Use a no-op bridge_sw_init_set callback and skip brcm_extend_rbus_timeout()
+    because BCM68580 has no RGR1 register block at +0x9208/+0x9210 (PMC BPCM
+    reg 0x0a handles core reset).
+  - Program UBUS inbound BAR remap registers (ACCESS_EN + CPU addr) in
+    set_inbound_win_registers() for BCM4908 and BCM6858, plus set
+    PCIE_MISC_UBUS_CTRL (0x40a4) |= BIT(14) and apply PROCMON Gen2 RCal MDIO
+    calibration in brcm_pcie_post_setup_bcm6858().
+  - Unmask BCA PCIe CPU_INTR1 (0x9400 + 0x0c) MSI L1 gate (BIT(9) on rev >=
+    3.03, BIT(5) on legacy) for BCM4908/BCM6858 and add per-vector MSI block
+    mask/unmask (MSI_FLAG_PCI_MSI_MASK_PARENT) + unowned latched vector clear,
+    adapted from mlody1212's BCM4908 MSI L1 gate/mask work.
+
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -142,8 +142,11 @@
+ 	  (PCIE_MISC_HARD_PCIE_HARD_DEBUG_CLKREQ_DEBUG_ENABLE_MASK | \
+ 	   PCIE_MISC_HARD_PCIE_HARD_DEBUG_L1SS_ENABLE_MASK)
+ 
++#define PCIE_MISC_UBUS_CTRL					0x40a4
++#define  PCIE_MISC_UBUS_CTRL_BCM6858_BIT14			BIT(14)
+ #define PCIE_MISC_UBUS_BAR1_CONFIG_REMAP			0x40ac
+ #define  PCIE_MISC_UBUS_BAR1_CONFIG_REMAP_ACCESS_EN_MASK	BIT(0)
++#define PCIE_MISC_UBUS_BAR2_CONFIG_REMAP			0x40b4
+ #define PCIE_MISC_UBUS_BAR4_CONFIG_REMAP			0x410c
+ 
+ #define PCIE_MSI_INTR2_BASE		0x4500
+@@ -154,6 +157,15 @@
+ #define  MSI_INT_MASK_SET		0x10
+ #define  MSI_INT_MASK_CLR		0x14
+ 
++/*
++ * BCM4908 / BCM6858: level-1 interrupt controller between the MSI block and
++ * the GIC line. Comes out of reset masked; STB cores have no such stage.
++ */
++#define PCIE_CPU_INTR1_BASE		0x9400
++#define  CPU_INTR1_MASK_CLR		0x0c
++#define  CPU_INTR1_PCIE_INTR2_INTR	BIT(5)	/* INTR2_CPU: legacy MSIs */
++#define  CPU_INTR1_PCIE_MSI_INTR	BIT(9)	/* MSI_INTR2 */
++
+ #define  PCIE_RGR1_SW_INIT_1_PERST_MASK			0x1
+ #define  PCIE_RGR1_SW_INIT_1_PERST_SHIFT		0x0
+ 
+@@ -228,6 +240,7 @@ enum pcie_soc_base {
+ 	GENERIC,
+ 	BCM2711,
+ 	BCM4908,
++	BCM6858,
+ 	BCM7278,
+ 	BCM7425,
+ 	BCM7435,
+@@ -280,6 +293,9 @@ struct brcm_msi {
+ 	int			nr; /* No. of MSI available, depends on chip */
+ 	/* This is the base pointer for interrupt status/set/clr regs */
+ 	void __iomem		*intr_base;
++	/* BCM4908 / BCM6858: CPU_INTR1 mask-clear register, NULL elsewhere */
++	void __iomem		*l1_mask_clr;
++	u32			l1_bit;
+ };
+ 
+ /* Internal PCIe Host Controller Information.*/
+@@ -470,8 +486,13 @@ static void brcm_pcie_set_outbound_win(s
+ 	writel(tmp, pcie->base + PCIE_MEM_WIN0_LIMIT_HI(win));
+ }
+ 
++/*
++ * Mask an MSI in the MSI block (brcm_msi_bottom_irq_chip): endpoints without
++ * per-vector masking make the PCI level mask a no-op.
++ */
+ #define BRCM_MSI_FLAGS_REQUIRED (MSI_FLAG_USE_DEF_DOM_OPS	| \
+ 				 MSI_FLAG_USE_DEF_CHIP_OPS	| \
++				 MSI_FLAG_PCI_MSI_MASK_PARENT	| \
+ 				 MSI_FLAG_NO_AFFINITY)
+ 
+ #define BRCM_MSI_FLAGS_SUPPORTED (MSI_GENERIC_FLAGS_MASK	| \
+@@ -504,8 +525,12 @@ static void brcm_pcie_msi_isr(struct irq
+ 	for_each_set_bit(bit, &status, msi->nr) {
+ 		int ret;
+ 		ret = generic_handle_domain_irq(msi->inner_domain, bit);
+-		if (ret)
++		if (ret) {
++			/* Clear unowned vector so a level parent line does not storm */
++			writel(BIT(bit + msi->legacy_shift),
++			       msi->intr_base + MSI_INT_CLR);
+ 			dev_dbg(dev, "unexpected MSI\n");
++		}
+ 	}
+ 
+ 	chained_irq_exit(chip, desc);
+@@ -528,11 +553,28 @@ static void brcm_msi_ack_irq(struct irq_
+ 	writel(1 << shift_amt, msi->intr_base + MSI_INT_CLR);
+ }
+ 
++static void brcm_msi_mask_irq(struct irq_data *data)
++{
++	struct brcm_msi *msi = irq_data_get_irq_chip_data(data);
++
++	writel(BIT(data->hwirq + msi->legacy_shift),
++	       msi->intr_base + MSI_INT_MASK_SET);
++}
++
++static void brcm_msi_unmask_irq(struct irq_data *data)
++{
++	struct brcm_msi *msi = irq_data_get_irq_chip_data(data);
++
++	writel(BIT(data->hwirq + msi->legacy_shift),
++	       msi->intr_base + MSI_INT_MASK_CLR);
++}
+ 
+ static struct irq_chip brcm_msi_bottom_irq_chip = {
+ 	.name			= "BRCM STB MSI",
+ 	.irq_compose_msi_msg	= brcm_msi_compose_msi_msg,
+ 	.irq_ack                = brcm_msi_ack_irq,
++	.irq_mask		= brcm_msi_mask_irq,
++	.irq_unmask		= brcm_msi_unmask_irq,
+ };
+ 
+ static int brcm_msi_alloc(struct brcm_msi *msi, unsigned int nr_irqs)
+@@ -641,6 +683,9 @@ static void brcm_msi_set_regs(struct brc
+ 
+ 	val = msi->legacy ? PCIE_MISC_MSI_DATA_CONFIG_VAL_8 : PCIE_MISC_MSI_DATA_CONFIG_VAL_32;
+ 	writel(val, msi->base + PCIE_MISC_MSI_DATA_CONFIG);
++
++	if (msi->l1_mask_clr)
++		writel(msi->l1_bit, msi->l1_mask_clr);
+ }
+ 
+ static int brcm_pcie_enable_msi(struct brcm_pcie *pcie)
+@@ -683,6 +728,23 @@ static int brcm_pcie_enable_msi(struct b
+ 		msi->legacy_shift = 0;
+ 	}
+ 
++	if (pcie->cfg->soc_base == BCM4908 ||
++	    pcie->cfg->soc_base == BCM6858) {
++		struct resource *res;
++
++		res = platform_get_resource(to_platform_device(dev),
++					    IORESOURCE_MEM, 0);
++		if (res && resource_size(res) >= PCIE_CPU_INTR1_BASE +
++						 CPU_INTR1_MASK_CLR + 4) {
++			msi->l1_mask_clr = msi->base + PCIE_CPU_INTR1_BASE +
++					   CPU_INTR1_MASK_CLR;
++			msi->l1_bit = msi->legacy ? CPU_INTR1_PCIE_INTR2_INTR :
++						    CPU_INTR1_PCIE_MSI_INTR;
++		} else {
++			dev_warn(dev, "registers end before CPU_INTR1, MSIs will not reach the CPU\n");
++		}
++	}
++
+ 	ret = brcm_allocate_domains(msi);
+ 	if (ret)
+ 		return ret;
+@@ -791,6 +853,12 @@ static int brcm_pcie_bridge_sw_init_set_
+ 	return 0;
+ }
+ 
++static int brcm_pcie_bridge_sw_init_set_noop(struct brcm_pcie *pcie, u32 val)
++{
++	/* BCM68580 has no RGR1_SW_INIT_1 (+0x9210); PMC BPCM 0x0a resets the core */
++	return 0;
++}
++
+ static int brcm_pcie_perst_set_4908(struct brcm_pcie *pcie, u32 val)
+ {
+ 	int ret;
+@@ -832,6 +900,48 @@ static int brcm_pcie_perst_set_generic(s
+ 	return 0;
+ }
+ 
++static int brcm_pcie_post_setup_bcm6858(struct brcm_pcie *pcie)
++{
++	void __iomem *rcal_reg;
++	u32 tmp, val = 0;
++
++	/*
++	 * Expose BCM68580 XRDP/Runner MMIO (0x82000000..0x82ffffff, 16 MiB)
++	 * via unused inbound BAR1 (BAR2 holds system DDR) so BCM43684
++	 * soft-doorbell DMA writes reach RNR_REGS[core] CFG_CPU_WAKEUP
++	 * directly over UBUS4 without polluting DT dma-ranges.
++	 */
++	tmp = 0x82000000U;
++	u32p_replace_bits(&tmp, brcm_pcie_encode_ibar_size(SZ_16M),
++			  PCIE_MISC_RC_BAR1_CONFIG_LO_SIZE_MASK);
++	writel_relaxed(tmp, pcie->base + PCIE_MISC_RC_BAR1_CONFIG_LO);
++	writel_relaxed(0U, pcie->base + PCIE_MISC_RC_BAR1_CONFIG_LO + 4);
++	writel_relaxed(0x82000000U |
++		       PCIE_MISC_UBUS_BAR1_CONFIG_REMAP_ACCESS_EN_MASK,
++		       pcie->base + PCIE_MISC_UBUS_BAR1_CONFIG_REMAP);
++	writel_relaxed(0U, pcie->base + PCIE_MISC_UBUS_BAR1_CONFIG_REMAP + 4);
++
++	/* BCM68580 Rev 3.20 UBUS4 inbound DMA control (stock bcm_pcie_hcd.ko) */
++	tmp = readl(pcie->base + PCIE_MISC_UBUS_CTRL);
++	tmp |= PCIE_MISC_UBUS_CTRL_BCM6858_BIT14;
++	writel(tmp, pcie->base + PCIE_MISC_UBUS_CTRL);
++
++	/* Apply PROCMON RCal (0x8028005c) to Gen2 SerDes PHY when valid */
++	rcal_reg = ioremap(0x8028005c, 4);
++	if (rcal_reg) {
++		u32 rcal = readl(rcal_reg);
++
++		iounmap(rcal_reg);
++		if (rcal & BIT(16)) {
++			if (!brcm_pcie_mdio_write(pcie->base, 0, 0x1f, 0x1000) &&
++			    !brcm_pcie_mdio_read(pcie->base, 0, 0x01, &val))
++				brcm_pcie_mdio_write(pcie->base, 0, 0x01,
++						     (val & ~0x1fU) | 0x10U | (rcal & 0xfU));
++		}
++	}
++	return 0;
++}
++
+ static int brcm_pcie_post_setup_bcm2712(struct brcm_pcie *pcie)
+ {
+ 	static const u16 data[] = { 0x50b9, 0xbda1, 0x0094, 0x97b4, 0x5030,
+@@ -1057,10 +1167,12 @@ static void set_inbound_win_registers(st
+ 		/*
+ 		 * Most STB chips:
+ 		 *     Do nothing.
+-		 * 7712:
++		 * 7712 / BCM4908 / BCM6858:
+ 		 *     All of their BARs need to be set.
+ 		 */
+-		if (pcie->cfg->soc_base == BCM7712) {
++		if (pcie->cfg->soc_base == BCM7712 ||
++		    pcie->cfg->soc_base == BCM4908 ||
++		    pcie->cfg->soc_base == BCM6858) {
+ 			/* BUS remap register settings */
+ 			reg_offset = brcm_ubus_reg_offset(i);
+ 			tmp = lower_32_bits(cpu_addr) & ~0xfff;
+@@ -1090,7 +1202,8 @@ static int brcm_pcie_setup(struct brcm_p
+ 		return ret;
+ 
+ 	/* Ensure that PERST# is asserted; some bootloaders may deassert it. */
+-	if (pcie->cfg->soc_base == BCM2711) {
++	if (pcie->cfg->soc_base == BCM2711 ||
++	    pcie->cfg->soc_base == BCM6858) {
+ 		ret = pcie->cfg->perst_set(pcie, 1);
+ 		if (ret) {
+ 			pcie->cfg->bridge_sw_init_set(pcie, 0);
+@@ -1267,8 +1380,9 @@ static void brcm_extend_rbus_timeout(str
+ 	const unsigned int REG_OFFSET = PCIE_RGR1_SW_INIT_1(pcie) - 8;
+ 	u32 timeout_us = 4000000; /* 4 seconds, our setting for L1SS */
+ 
+-	/* 7712 does not have this (RGR1) timer */
+-	if (pcie->cfg->soc_base == BCM7712)
++	/* 7712 and BCM6858 do not have this (RGR1) timer */
++	if (pcie->cfg->soc_base == BCM7712 ||
++	    pcie->cfg->soc_base == BCM6858)
+ 		return;
+ 
+ 	/* Each unit in timeout register is 1/216,000,000 seconds */
+@@ -1790,6 +1904,15 @@ static const struct pcie_cfg_data bcm490
+ 	.num_inbound_wins = 3,
+ };
+ 
++static const struct pcie_cfg_data bcm6858_cfg = {
++	.offsets	= pcie_offsets,
++	.soc_base	= BCM6858,
++	.perst_set	= brcm_pcie_perst_set_7278,
++	.bridge_sw_init_set = brcm_pcie_bridge_sw_init_set_noop,
++	.post_setup	= brcm_pcie_post_setup_bcm6858,
++	.num_inbound_wins = 3,
++};
++
+ static const struct pcie_cfg_data bcm7278_cfg = {
+ 	.offsets	= pcie_offsets_bcm7278,
+ 	.soc_base	= BCM7278,
+@@ -1835,6 +1958,7 @@ static const struct of_device_id brcm_pc
+ 	{ .compatible = "brcm,bcm2711-pcie", .data = &bcm2711_cfg },
+ 	{ .compatible = "brcm,bcm2712-pcie", .data = &bcm2712_cfg },
+ 	{ .compatible = "brcm,bcm4908-pcie", .data = &bcm4908_cfg },
++	{ .compatible = "brcm,bcm6858-pcie", .data = &bcm6858_cfg },
+ 	{ .compatible = "brcm,bcm7211-pcie", .data = &generic_cfg },
+ 	{ .compatible = "brcm,bcm7216-pcie", .data = &bcm7216_cfg },
+ 	{ .compatible = "brcm,bcm7278-pcie", .data = &bcm7278_cfg },

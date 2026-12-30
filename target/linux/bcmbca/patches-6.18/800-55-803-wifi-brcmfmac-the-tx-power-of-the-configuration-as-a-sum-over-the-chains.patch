@@ -1,0 +1,238 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: the TX power of the configuration as a sum over the chains
+
+qtxpower is the power of each TX chain: with 4 chains the access point
+sends 6 dB more than "option txpower" asks for, as OpenWrt and mac80211's
+drivers take it for the sum. And LuCI offers the power up to the maximum
+cfg80211 reports for the channel, which brcmf_regdom makes 20 dBm for
+every channel: on a channel where the firmware sends more, 30 dBm on
+channel 100 in Denmark, the highest choice lowers the power, and "iw"
+shows 31 dBm, the qtxpower of no limit, whatever the firmware sends.
+
+Take the TX power of the configuration for the sum over the TX chains of
+"txchain", and take 10 * log10(chains) dB off it for qtxpower. Once an
+access point has started or a station has connected, read what the
+firmware sends on the channel with no limit (txpwr_target_max), report
+the sum over the chains as the maximum of that channel, and set the
+power of the configuration again. cfg80211 sets the maximum of
+brcmf_regdom again whenever the regulatory domain changes, as when a
+station takes the country of its access point: the regulatory notifier
+puts the measured one back. Report what the firmware sends as the TX
+power of the interface.
+
+On an Archer AX6000 (BCM43684, 4 chains, Denmark), the firmware sends
+14 dBm on each chain on channel 11 and 24 dBm on channel 100: "iw" and
+LuCI now give 20 and 30 dBm, and "option txpower '17'" gives 11 dBm on
+each chain. On an Archer AX11000, a station on channel 100 gives 30 dBm
+and an access point on channel 36 23 dBm (17.25 dBm on each chain), also
+after the station took the country of its access point.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -2628,21 +2628,100 @@ static void brcmf_bca_dwds_sta(struct br
+ 			   on ? "on" : "off");
+ }
+ 
++/* qdB to take off a TX power for each of n TX chains: 10 * log10(n) dB */
++static const u8 brcmf_txpwr_chains_qdb[] = { 0, 0, 12, 19, 24 };
++
++static u32 brcmf_txpwr_chains_off(struct brcmf_cfg80211_info *cfg,
++				  struct brcmf_if *ifp)
++{
++	u32 mask;
++
++	if (!cfg->txpwr_chains &&
++	    !brcmf_fil_iovar_int_get(ifp, "txchain", &mask))
++		cfg->txpwr_chains = min_t(u32, hweight8(mask),
++					  ARRAY_SIZE(brcmf_txpwr_chains_qdb) - 1);
++	return brcmf_txpwr_chains_qdb[cfg->txpwr_chains];
++}
++
++/* The highest TX power the firmware sends with on a chain now, in qdBm, after
++ * its regulatory and board limits and qtxpower, and the chanspec it is for.
++ */
++static int brcmf_txpwr_target(struct brcmf_if *ifp, u16 *chanspec)
++{
++	struct brcmf_txpwr_target_max_le tm = {};
++	int i, max = 0;
++
++	if (brcmf_fil_iovar_data_get(ifp, "txpwr_target_max", &tm, sizeof(tm)) ||
++	    le32_to_cpu(tm.version))
++		return -EOPNOTSUPP;
++	for (i = 0; i < min_t(int, tm.rf_cores, ARRAY_SIZE(tm.txpwr)); i++)
++		max = max_t(int, max, tm.txpwr[i]);
++	if (chanspec)
++		*chanspec = le16_to_cpu(tm.chanspec);
++	return tm.rf_cores ? max : -ENODATA;
++}
++
++/* What the firmware sends on the channel the radio is on with no limit of the
++ * configuration, as the sum over the TX chains, becomes the maximum cfg80211
++ * reports for that channel, up to which LuCI offers the TX power. brcmf_regdom
++ * gives every channel 20 dBm, and the firmware tells the power for the channel
++ * it is on only. cfg80211 sets brcmf_regdom's again when the regulatory domain
++ * changes, as when a station takes the country of its access point, and the
++ * regulatory notifier puts this one back. The caller sets the TX power of the
++ * configuration again.
++ */
++static void brcmf_txpwr_channel_max(struct brcmf_cfg80211_info *cfg)
++{
++	struct brcmf_if *ifp = netdev_priv(cfg_to_ndev(cfg));
++	struct ieee80211_channel *chan;
++	struct brcmu_chan ch = {};
++	enum nl80211_band band;
++	int max;
++
++	if (brcmf_fil_iovar_int_set(ifp, "qtxpower", 127))
++		return;
++	max = brcmf_txpwr_target(ifp, &ch.chspec);
++	if (max < 0)
++		return;
++	cfg->d11inf.decchspec(&ch);
++	if (ch.band == BRCMU_CHAN_BAND_2G)
++		band = NL80211_BAND_2GHZ;
++	else if (ch.band == BRCMU_CHAN_BAND_5G)
++		band = NL80211_BAND_5GHZ;
++	else
++		return;
++	chan = ieee80211_get_channel(cfg_to_wiphy(cfg),
++				     ieee80211_channel_to_frequency(ch.control_ch_num,
++								    band));
++	if (!chan)
++		return;
++	cfg->txpwr_max_chan = chan;
++	cfg->txpwr_max_dbm = (max + brcmf_txpwr_chains_off(cfg, ifp)) / 4;
++	chan->max_power = cfg->txpwr_max_dbm;
++}
++
+ /* Without WL_TXPWR_OVERRIDE, which would lift them, the firmware keeps its
+  * regulatory and board limits: the TX power of the configuration can only
+  * lower the power. The firmware takes qtxpower with the radio up only
+  * (BCME_NOTUP), and netifd sets the power before the interfaces are up: it is
+  * tried then quietly, and set again where the radio is up, when an access
+  * point has started and when a station connects.
++ *
++ * The configuration asks for the sum over the TX chains, as with mac80211's
++ * drivers, and qtxpower is for each of them.
+  */
+ static s32 brcmf_set_txpwr(struct brcmf_cfg80211_info *cfg, bool quiet)
+ {
+ 	struct brcmf_if *ifp = netdev_priv(cfg_to_ndev(cfg));
+ 	struct brcmf_pub *drvr = cfg->pub;
++	s32 qdbm = 127;
+ 	s32 err;
+ 
+ 	if (!cfg->txpwr_set)
+ 		return 0;
++	if (cfg->txpwr_type != NL80211_TX_POWER_AUTOMATIC)
++		qdbm = clamp_t(s32, (s32)cfg->txpwr_qdbm -
++				    (s32)brcmf_txpwr_chains_off(cfg, ifp), 0, 127);
+ 
+ 	/* Make sure radio is off or on as far as software is concerned */
+ 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_RADIO,
+@@ -2650,10 +2729,10 @@ static s32 brcmf_set_txpwr(struct brcmf_
+ 	if (err)
+ 		bphy_err(drvr, "WLC_SET_RADIO error (%d)\n", err);
+ 
+-	err = brcmf_fil_iovar_int_set(ifp, "qtxpower", cfg->txpwr_qdbm);
++	err = brcmf_fil_iovar_int_set(ifp, "qtxpower", qdbm);
+ 	if (err && quiet)
+-		brcmf_dbg(INFO, "qtxpower %u: %d, set again with the radio up\n",
+-			  cfg->txpwr_qdbm, err);
++		brcmf_dbg(INFO, "qtxpower %d: %d, set again with the radio up\n",
++			  qdbm, err);
+ 	else if (err)
+ 		bphy_err(drvr, "qtxpower error (%d)\n", err);
+ 	return err;
+@@ -2965,6 +3044,7 @@ brcmf_cfg80211_set_tx_power(struct wiphy
+ 		bphy_err(drvr, "Unsupported type %d\n", type);
+ 		return -EINVAL;
+ 	}
++	cfg->txpwr_type = type;
+ 	cfg->txpwr_qdbm = qdbm;
+ 	cfg->txpwr_set = true;
+ 
+@@ -2987,6 +3067,13 @@ brcmf_cfg80211_get_tx_power(struct wiphy
+ 	if (!check_vif_up(vif))
+ 		return -EIO;
+ 
++	/* what the firmware sends now, as the sum over the TX chains */
++	qdbm = brcmf_txpwr_target(vif->ifp, NULL);
++	if (qdbm >= 0) {
++		*dbm = (qdbm + brcmf_txpwr_chains_off(cfg, vif->ifp)) / 4;
++		return 0;
++	}
++
+ 	err = brcmf_fil_iovar_int_get(vif->ifp, "qtxpower", &qdbm);
+ 	if (err) {
+ 		bphy_err(drvr, "error (%d)\n", err);
+@@ -7021,6 +7108,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 	brcmf_config_ap_mgmt_ie(ifp->vif, &settings->beacon);
+ 	set_bit(BRCMF_VIF_STATUS_AP_CREATED, &ifp->vif->sme_state);
+ 	brcmf_net_setcarrier(ifp, true);
++	brcmf_txpwr_channel_max(cfg);
+ 	brcmf_set_txpwr(cfg, false);
+ 
+ exit:
+@@ -8547,6 +8635,8 @@ brcmf_bss_connect_done(struct brcmf_cfg8
+ 			brcmf_update_bss_info(cfg, ifp);
+ 			set_bit(BRCMF_VIF_STATUS_CONNECTED,
+ 				&ifp->vif->sme_state);
++			brcmf_txpwr_channel_max(cfg);
++			brcmf_set_txpwr(cfg, true);
+ 			conn_params.status = WLAN_STATUS_SUCCESS;
+ 		} else {
+ 			clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS,
+@@ -10862,6 +10952,10 @@ static void brcmf_cfg80211_reg_notifier(
+ 	s32 err;
+ 	int i;
+ 
++	/* cfg80211 has set every channel's maximum from brcmf_regdom again */
++	if (cfg->txpwr_max_chan)
++		cfg->txpwr_max_chan->max_power = cfg->txpwr_max_dbm;
++
+ 	/* The country code gets set to "00" by default at boot, ignore */
+ 	if (req->alpha2[0] == '0' && req->alpha2[1] == '0')
+ 		return;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -400,8 +400,13 @@ struct brcmf_cfg80211_info {
+ 	bool ibss_starter;
+ 	bool pwr_save;
+ 	bool dongle_up;
+-	bool txpwr_set;		/* txpwr_qdbm: the TX power of the configuration */
+-	u32 txpwr_qdbm;
++	bool txpwr_set;		/* txpwr_*: the TX power of the configuration */
++	enum nl80211_tx_power_setting txpwr_type;
++	u32 txpwr_qdbm;		/* the sum over the TX chains */
++	u8 txpwr_chains;	/* TX chains, 0 = not known yet */
++	/* the channel brcmf_txpwr_channel_max() last measured, and its maximum */
++	struct ieee80211_channel *txpwr_max_chan;
++	int txpwr_max_dbm;
+ 	bool scan_tried;
+ 	/* BCA v2 scan layout the firmware accepted (fixed part: 80 or 72 bytes),
+ 	 * 0 until the first escan finds out - see brcmf_run_escan_bca().
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil_types.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil_types.h
+@@ -1330,4 +1330,19 @@ struct brcmf_mkeep_alive_pkt_le {
+ 	u8   data[];
+ } __packed;
+ 
++/**
++ * struct brcmf_txpwr_target_max_le - the highest TX power, txpwr_target_max.
++ *
++ * @version: 0.
++ * @chanspec: the chanspec it is for.
++ * @txpwr: for each TX chain, in qdBm.
++ * @rf_cores: how many of @txpwr are filled in.
++ */
++struct brcmf_txpwr_target_max_le {
++	__le32 version;
++	__le16 chanspec;
++	s8 txpwr[4];
++	u8 rf_cores;
++};
++
+ #endif /* FWIL_TYPES_H_ */

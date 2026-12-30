@@ -1,0 +1,394 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Zero-blob on-device hardware firmware & per-unit RF calibration extractor for
+# Sony NSD-G3000T (Broadcom BCM68580_B0 + dual BCM43684B0 + BCM84891L + BT).
+#
+# Primary source (TEWA-1108V-style unified 6-partition layout):
+#   - mtd "factory" (mtd3, read-only 16 MiB UBI) -> static vol "firmware"
+#     (tar.gz containing the unit's 6 extracted hardware blobs + SHA256SUMS):
+#       * brcmfmac43684-pcie.bin
+#       * brcmfmac43684-pcie.clm_blob
+#       * brcmfmac43684-pcie.txt
+#       * bcm84891l_b0.bin
+#       * bcm6858_merlin.bin
+#       * BCM20703A2.sony,nsd-g3000t.hcd
+#
+# Legacy fallback (19-partition stock-preserving layout):
+#   - mtd "kfs_2"   (mtd10) -> rtecdc.bin, BCM20703A2*.hcd, 10G PHY/Merlin FW
+#   - mtd "protect" (mtd14) -> .kernel_nvram.setting (sanitized 1:*/2:* RF NVRAM)
+
+set -eu
+
+FW_DIR="/lib/firmware/brcm"
+FW_BIN="$FW_DIR/brcmfmac43684-pcie.bin"
+FW_CLM="$FW_DIR/brcmfmac43684-pcie.clm_blob"
+FW_TXT="$FW_DIR/brcmfmac43684-pcie.txt"
+FW_BT_HCD="$FW_DIR/BCM20703A2.sony,nsd-g3000t.hcd"
+FW_84891="$FW_DIR/bcm84891l_b0.bin"
+FW_MERLIN="$FW_DIR/bcm6858_merlin.bin"
+FORCE=0
+RELOAD=0
+
+for arg in "$@"; do
+	case "$arg" in
+	--force|-f) FORCE=1 ;;
+	--reload|-r) RELOAD=1 ;;
+	esac
+done
+
+# Only run on Sony NSD-G3000T
+if [ ! -f /proc/device-tree/compatible ] || \
+   ! tr '\0' '\n' < /proc/device-tree/compatible | grep -qx 'sony,nsd-g3000t'; then
+	echo "g3000t-extract-wifi-fw: not a Sony NSD-G3000T, skipping." >&2
+	exit 0
+fi
+
+find_mtd_num() {
+	local name="$1"
+	awk -F: -v n="\"$name\"" '$0 ~ n { gsub(/^mtd/, "", $1); print $1; exit }' /proc/mtd
+}
+
+pick_free_ubi() {
+	local n=2
+	while [ -e "/dev/ubi${n}" ] || [ -d "/sys/class/ubi/ubi${n}" ]; do
+		n=$((n + 1))
+	done
+	echo "$n"
+}
+
+# OpenWrt uses tmpfs /dev without devtmpfs; procd hotplug creates nodes
+# asynchronously, which can race during early boot (START=09). Wait briefly
+# and fall back to mknod using the kernel's sysfs major:minor.
+ensure_dev_node() {
+	local dev="$1" sysdev="$2" dtype="$3" i=0 mm major minor
+	while [ "$i" -lt 10 ]; do
+		[ -e "$dev" ] && return 0
+		if [ -r "$sysdev" ]; then
+			mm="$(cat "$sysdev" 2>/dev/null || true)"
+			major="${mm%%:*}"
+			minor="${mm##*:}"
+			if [ -n "$major" ] && [ -n "$minor" ] && [ "$major" != "$mm" ]; then
+				mknod "$dev" "$dtype" "$major" "$minor" 2>/dev/null || true
+				[ -e "$dev" ] && return 0
+			fi
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	[ -e "$dev" ]
+}
+
+log_msg() {
+	logger -t g3000t-wifi-fw "$1" 2>/dev/null || true
+	[ -w /dev/kmsg ] && echo "g3000t-wifi-fw: $1" > /dev/kmsg 2>/dev/null || true
+}
+
+install_blob() {
+	local src="$1" dst="$2"
+	if [ -s "$src" ]; then
+		cp "$src" "${dst}.tmp"
+		mv "${dst}.tmp" "$dst"
+		chmod 0644 "$dst"
+		return 0
+	fi
+	return 1
+}
+
+mkdir -p "$FW_DIR"
+CHANGED=0
+PHY_CHANGED=0
+
+# Fast exit when all 6 hardware firmware files are already present
+if [ "$FORCE" -eq 0 ] && \
+   [ -s "$FW_BIN" ] && [ -s "$FW_CLM" ] && [ -s "$FW_TXT" ] && \
+   [ -s "$FW_BT_HCD" ] && [ -s "$FW_84891" ] && [ -s "$FW_MERLIN" ]; then
+	exit 0
+fi
+
+# -------------------------------------------------------------------------
+# Primary path: extract verified blobs from read-only MTD "factory" UBI
+# -------------------------------------------------------------------------
+MTD_FAC="$(find_mtd_num factory)"
+if [ -n "$MTD_FAC" ]; then
+	UBI_DEV="$(pick_free_ubi)"
+	TMP_FAC="/tmp/g3000t-fac.$$"
+	FW_VOL=""
+	mkdir -p "$TMP_FAC"
+
+	cleanup_fac() {
+		rm -rf "$TMP_FAC" 2>/dev/null || true
+		ubidetach -d "$UBI_DEV" 2>/dev/null || true
+		if [ -n "$FW_VOL" ]; then
+			[ -d "/sys/class/ubi/ubi${UBI_DEV}_${FW_VOL}" ] || rm -f "/dev/ubi${UBI_DEV}_${FW_VOL}" 2>/dev/null || true
+		fi
+	}
+
+	# Use -b 2 (max 2 bad PEBs / 1024 chip PEBs) so read-only 16 MiB (128 PEB)
+	# factory attaches cleanly even on 512 MiB (4096 PEBs) / 1 GiB (8192 PEBs) NAND.
+	if ubiattach -m "$MTD_FAC" -d "$UBI_DEV" -b 2 >/dev/null 2>&1 || \
+	   ubiattach -m "$MTD_FAC" -d "$UBI_DEV" >/dev/null; then
+		for vdir in "/sys/class/ubi/ubi${UBI_DEV}_"*; do
+			[ -r "$vdir/name" ] || continue
+			if [ "$(cat "$vdir/name" 2>/dev/null)" = "firmware" ]; then
+				FW_VOL="${vdir##*_}"
+				break
+			fi
+		done
+		[ -n "$FW_VOL" ] || FW_VOL="0"
+
+		if ensure_dev_node "/dev/ubi${UBI_DEV}_${FW_VOL}" "/sys/class/ubi/ubi${UBI_DEV}_${FW_VOL}/dev" c && \
+		   cat "/dev/ubi${UBI_DEV}_${FW_VOL}" | tar -xzf - -C "$TMP_FAC"; then
+			if [ -s "$TMP_FAC/SHA256SUMS" ]; then
+				if ! (cd "$TMP_FAC" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+					cleanup_fac
+					echo "g3000t-extract-wifi-fw: SHA256SUMS verification failed on mtd${MTD_FAC} (factory)" >&2
+					exit 1
+				fi
+			fi
+
+			for f in brcmfmac43684-pcie.bin brcmfmac43684-pcie.clm_blob brcmfmac43684-pcie.txt; do
+				if [ "$FORCE" -eq 1 ] || [ ! -s "$FW_DIR/$f" ]; then
+					if install_blob "$TMP_FAC/$f" "$FW_DIR/$f"; then
+						CHANGED=1
+					fi
+				fi
+			done
+
+			if [ "$FORCE" -eq 1 ] || [ ! -s "$FW_BT_HCD" ]; then
+				install_blob "$TMP_FAC/BCM20703A2.sony,nsd-g3000t.hcd" "$FW_BT_HCD" || true
+			fi
+
+			for f in bcm84891l_b0.bin bcm6858_merlin.bin; do
+				if [ "$FORCE" -eq 1 ] || [ ! -s "$FW_DIR/$f" ]; then
+					if install_blob "$TMP_FAC/$f" "$FW_DIR/$f"; then
+						PHY_CHANGED=1
+					fi
+				fi
+			done
+
+			cleanup_fac
+			log_msg "Extracted verified hardware firmware blobs from read-only mtd${MTD_FAC} (factory)"
+
+			# Regenerate multi-country CLM if not bundled in factory archive
+			if [ -s "$FW_BIN" ] && [ -x /usr/sbin/g3000t-gen-clm ] && [ ! -s "$FW_CLM" ]; then
+				if /usr/sbin/g3000t-gen-clm "$FW_BIN" "${FW_CLM}.tmp" >/dev/null 2>&1; then
+					mv "${FW_CLM}.tmp" "$FW_CLM"
+					chmod 0644 "$FW_CLM"
+					CHANGED=1
+					log_msg "Generated multi-country $FW_CLM ($(wc -c < "$FW_CLM") bytes)"
+				else
+					rm -f "${FW_CLM}.tmp"
+				fi
+			fi
+		else
+			cleanup_fac
+			echo "g3000t-extract-wifi-fw: failed reading firmware archive from mtd${MTD_FAC} (factory)" >&2
+			exit 1
+		fi
+	else
+		cleanup_fac
+		echo "g3000t-extract-wifi-fw: failed attaching read-only factory (mtd${MTD_FAC})" >&2
+		exit 1
+	fi
+else
+	# -------------------------------------------------------------------------
+	# Legacy fallback: 19-partition stock-preserving layout (kfs_2 + protect)
+	# -------------------------------------------------------------------------
+	NEED_ROOTFS=0
+	NEED_PHY=0
+	if [ "$FORCE" -eq 1 ] || [ ! -s "$FW_BIN" ] || [ ! -s "$FW_BT_HCD" ]; then
+		NEED_ROOTFS=1
+	fi
+	if [ -x /usr/sbin/g3000t-extract-phy-fw ] && \
+	   { [ "$FORCE" -eq 1 ] || [ ! -s "$FW_84891" ] || [ ! -s "$FW_MERLIN" ]; }; then
+		NEED_PHY=1
+	fi
+
+	if [ "$NEED_ROOTFS" -eq 1 ] || [ "$NEED_PHY" -eq 1 ]; then
+		MTD_KFS2="$(find_mtd_num kfs_2)"
+		if [ -z "$MTD_KFS2" ]; then
+			echo "g3000t-extract-wifi-fw: neither mtd 'factory' nor legacy 'kfs_2' found" >&2
+			exit 1
+		fi
+
+		UBI_DEV="$(pick_free_ubi)"
+		MNT="/tmp/g3000t-kfs2.$$"
+		FS_VOL=""
+		mkdir -p "$MNT"
+
+		cleanup_kfs2() {
+			umount "$MNT" 2>/dev/null || true
+			ubiblock --remove "/dev/ubi${UBI_DEV}_0" 2>/dev/null || true
+			ubidetach -d "$UBI_DEV" 2>/dev/null || true
+			[ -d "/sys/class/block/ubiblock${UBI_DEV}_0" ] || rm -f "/dev/ubiblock${UBI_DEV}_0" 2>/dev/null || true
+			[ -d "/sys/class/ubi/ubi${UBI_DEV}_0" ] || rm -f "/dev/ubi${UBI_DEV}_0" 2>/dev/null || true
+			if [ -n "$FS_VOL" ]; then
+				[ -d "/sys/class/ubi/ubi${UBI_DEV}_${FS_VOL}" ] || rm -f "/dev/ubi${UBI_DEV}_${FS_VOL}" 2>/dev/null || true
+			fi
+			rmdir "$MNT" 2>/dev/null || true
+		}
+
+		if ubiattach -m "$MTD_KFS2" -d "$UBI_DEV" >/dev/null; then
+			if [ "$NEED_ROOTFS" -eq 1 ]; then
+				if ensure_dev_node "/dev/ubi${UBI_DEV}_0" "/sys/class/ubi/ubi${UBI_DEV}_0/dev" c && \
+				   ubiblock --create "/dev/ubi${UBI_DEV}_0" >/dev/null && \
+				   ensure_dev_node "/dev/ubiblock${UBI_DEV}_0" "/sys/class/block/ubiblock${UBI_DEV}_0/dev" b && \
+				   mount -t squashfs -o ro "/dev/ubiblock${UBI_DEV}_0" "$MNT"; then
+					if [ "$FORCE" -eq 1 ] || [ ! -s "$FW_BIN" ]; then
+						SRC="$MNT/etc/wlan/dhd/43684b0/rtecdc.bin"
+						if install_blob "$SRC" "$FW_BIN"; then
+							CHANGED=1
+							log_msg "Extracted $FW_BIN ($(wc -c < "$FW_BIN") bytes) from mtd${MTD_KFS2} (kfs_2)"
+						else
+							echo "g3000t-extract-wifi-fw: $SRC missing in kfs_2" >&2
+							cleanup_kfs2
+							exit 1
+						fi
+					fi
+					if [ "$FORCE" -eq 1 ] || [ ! -s "$FW_BT_HCD" ]; then
+						BT_SRC="$(ls "$MNT"/etc/bluetooth/BCM20703A2*.hcd 2>/dev/null | head -n 1 || true)"
+						if [ -n "$BT_SRC" ] && install_blob "$BT_SRC" "$FW_BT_HCD"; then
+							log_msg "Extracted $FW_BT_HCD ($(wc -c < "$FW_BT_HCD") bytes) from mtd${MTD_KFS2} (kfs_2)"
+						else
+							log_msg "BCM20703A2 .hcd not found in kfs_2 (Bluetooth patchram skipped)"
+						fi
+					fi
+				else
+					cleanup_kfs2
+					echo "g3000t-extract-wifi-fw: failed mounting read-only kfs_2 (mtd${MTD_KFS2})" >&2
+					exit 1
+				fi
+			fi
+
+			if [ "$NEED_PHY" -eq 1 ]; then
+				for vdir in "/sys/class/ubi/ubi${UBI_DEV}_"*; do
+					[ -r "$vdir/name" ] || continue
+					if [ "$(cat "$vdir/name" 2>/dev/null)" = "filestruct_full.bin" ]; then
+						FS_VOL="${vdir##*_}"
+						break
+					fi
+				done
+				[ -n "$FS_VOL" ] || FS_VOL="10"
+				if ensure_dev_node "/dev/ubi${UBI_DEV}_${FS_VOL}" "/sys/class/ubi/ubi${UBI_DEV}_${FS_VOL}/dev" c; then
+					if /usr/sbin/g3000t-extract-phy-fw "/dev/ubi${UBI_DEV}_${FS_VOL}" "$FW_DIR" >/dev/null 2>&1; then
+						PHY_CHANGED=1
+						log_msg "Extracted $FW_84891 ($(wc -c < "$FW_84891") B) & $FW_MERLIN ($(wc -c < "$FW_MERLIN") B) from mtd${MTD_KFS2} (kfs_2 vol ${FS_VOL})"
+					else
+						log_msg "WARNING: g3000t-extract-phy-fw failed on kfs_2 vol ${FS_VOL} (eth3 10G offline)"
+					fi
+				else
+					log_msg "WARNING: kfs_2 filestruct_full.bin volume ${FS_VOL} unavailable"
+				fi
+			fi
+
+			cleanup_kfs2
+		else
+			cleanup_kfs2
+			echo "g3000t-extract-wifi-fw: failed attaching read-only kfs_2 (mtd${MTD_KFS2})" >&2
+			exit 1
+		fi
+	fi
+
+	# Generate multi-country CLM v27.1 BLOB locally from extracted rtecdc.bin
+	if [ -s "$FW_BIN" ] && [ -x /usr/sbin/g3000t-gen-clm ] && { [ "$FORCE" -eq 1 ] || [ ! -s "$FW_CLM" ]; }; then
+		if /usr/sbin/g3000t-gen-clm "$FW_BIN" "${FW_CLM}.tmp" >/dev/null 2>&1; then
+			mv "${FW_CLM}.tmp" "$FW_CLM"
+			chmod 0644 "$FW_CLM"
+			CHANGED=1
+			log_msg "Generated multi-country $FW_CLM ($(wc -c < "$FW_CLM") bytes)"
+		else
+			rm -f "${FW_CLM}.tmp"
+			log_msg "WARNING: g3000t-gen-clm failed; continuing with built-in SONY.v0 CLM"
+		fi
+	fi
+
+	# Extract per-unit RF calibration NVRAM from read-only protect (sc_ft_data)
+	if [ "$FORCE" -eq 1 ] || [ ! -s "$FW_TXT" ]; then
+		MTD_PROT="$(find_mtd_num protect)"
+		if [ -z "$MTD_PROT" ]; then
+			echo "g3000t-extract-wifi-fw: mtd 'protect' not found" >&2
+			exit 1
+		fi
+
+		UBI_DEV="$(pick_free_ubi)"
+		MNT="/tmp/g3000t-prot.$$"
+		mkdir -p "$MNT"
+
+		cleanup_prot() {
+			umount "$MNT" 2>/dev/null || true
+			ubidetach -d "$UBI_DEV" 2>/dev/null || true
+			[ -d "/sys/class/ubi/ubi${UBI_DEV}_0" ] || rm -f "/dev/ubi${UBI_DEV}_0" 2>/dev/null || true
+			rmdir "$MNT" 2>/dev/null || true
+		}
+
+		if ubiattach -m "$MTD_PROT" -d "$UBI_DEV" >/dev/null && \
+		   ensure_dev_node "/dev/ubi${UBI_DEV}_0" "/sys/class/ubi/ubi${UBI_DEV}_0/dev" c && \
+		   mount -t ubifs -o ro "/dev/ubi${UBI_DEV}_0" "$MNT"; then
+			SRC=""
+			if [ -s "$MNT/.kernel_nvram.setting" ]; then
+				SRC="$MNT/.kernel_nvram.setting"
+			elif [ -s "$MNT/nvram_cfg.txt" ]; then
+				SRC="$MNT/nvram_cfg.txt"
+			fi
+			if [ -n "$SRC" ]; then
+				{
+					echo "# Sony NSD-G3000T (BCM68580_B0) per-unit BCM43684B0 multi-device NVRAM"
+					echo "# Extracted locally from read-only mtd${MTD_PROT} (protect/sc_ft_data)"
+					echo "# pcie0 (domain 0, 5 GHz 0x442b) -> pcie/1/1/ (section 2:)"
+					echo "# pcie2 (domain 1, 2.4GHz 0x442a) -> pcie/2/1/ (section 1:)"
+					echo "devpath2=pcie/1/1/"
+					echo "devpath1=pcie/2/1/"
+					tr '\0' '\n' < "$SRC" | awk -F= '
+						/^[12]:/ {
+							k = $1
+							v = substr($0, index($0, "=") + 1)
+							if (k ~ /^[12]:devpath/) next
+							if (k ~ /^[12]:ccode$/ && v ~ /\//) {
+								sub(/\/.*/, "", v)
+							}
+							print k "=" v
+						}
+					'
+				} > "${FW_TXT}.tmp"
+				mv "${FW_TXT}.tmp" "$FW_TXT"
+				chmod 0644 "$FW_TXT"
+				CHANGED=1
+				log_msg "Extracted $FW_TXT ($(wc -l < "$FW_TXT") lines) from mtd${MTD_PROT} (protect)"
+			else
+				echo "g3000t-extract-wifi-fw: .kernel_nvram.setting not found in protect" >&2
+				cleanup_prot
+				exit 1
+			fi
+			cleanup_prot
+		else
+			cleanup_prot
+			echo "g3000t-extract-wifi-fw: failed mounting read-only protect (mtd${MTD_PROT})" >&2
+			exit 1
+		fi
+	fi
+fi
+
+# 3. Reload brcmfmac if requested or newly extracted while driver was already loaded
+if [ "$RELOAD" -eq 1 ] || [ "$CHANGED" -eq 1 ]; then
+	if [ -d /sys/module/brcmfmac ]; then
+		log_msg "Reloading brcmfmac modules to bind newly extracted firmware"
+		rmmod brcmfmac_bca 2>/dev/null || rmmod brcmfmac-bca 2>/dev/null || true
+		rmmod brcmfmac 2>/dev/null || true
+		modprobe brcmfmac 2>/dev/null || true
+		modprobe brcmfmac-bca 2>/dev/null || true
+	fi
+fi
+
+# 4. Bounce eth3 if 10G PHY/Merlin FW was newly extracted while eth3 was already up without carrier
+if [ "$RELOAD" -eq 1 ] || [ "$PHY_CHANGED" -eq 1 ]; then
+	if [ -d /sys/class/net/eth3 ] && [ "$(cat /sys/class/net/eth3/carrier 2>/dev/null || echo 0)" = "0" ]; then
+		if ip link show dev eth3 2>/dev/null | grep -q '<[^>]*UP'; then
+			log_msg "Bouncing eth3 to load newly extracted Merlin/BCM84891L 10G PHY firmware"
+			ip link set dev eth3 down 2>/dev/null || true
+			ip link set dev eth3 up 2>/dev/null || true
+		fi
+	fi
+fi
+
+exit 0

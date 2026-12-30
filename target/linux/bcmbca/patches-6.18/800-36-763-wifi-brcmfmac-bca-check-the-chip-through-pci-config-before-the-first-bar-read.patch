@@ -1,0 +1,150 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: check the chip through PCI config before the first BAR read
+
+The firmware request of a built-in brcmfmac completes once userspace serves
+the files, about 14 s after probe reset the chip. A series of 87 warm
+restarts of a TP-Link Archer AX11000 (BCM4908, three BCM43684) with the
+console recorded caught one kernel panic there: the first BAR read after the
+pause, CONFIGDATA in brcmf_pcie_attach(), ended in a synchronous external
+abort on the second PCIe controller. All PCIe links had come up normally.
+
+A config read of a device that does not answer returns all ones instead of
+aborting, so check the BCM43684 through configuration space before the first
+BAR read: vendor/device ID, memory decoding and BAR0. When the chip lost its
+configuration (it restarted behind the driver's back), put back the
+configuration saved at probe and repeat what probe did after its reset
+(watchdog reset, passive cores), after which the first read has never
+failed. When the chip does not come back, leave the radio down without
+touching its BARs - the usual failure path dumps the chip memory.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -458,6 +458,8 @@ struct brcmf_pciedev_info {
+ 	const struct brcmf_pcie_reginfo *reginfo;
+ 	void __iomem *regs;
+ 	void __iomem *tcm;
++	/* PCI configuration as probe left it, put back if the chip loses it */
++	struct pci_saved_state *saved_cfg;
+ 	u32 ram_base;
+ 	u32 ram_size;
+ 	struct brcmf_chip *ci;
+@@ -951,6 +953,78 @@ static void brcmf_pcie_attach(struct brc
+ 	device_wakeup_enable(&devinfo->pdev->dev);
+ }
+ 
++/* BCM43684 on BCM4908 boards: the firmware request completes once userspace
++ * serves the files, about 14 s after the probe reset the chip. Once in 87
++ * warm starts the first BAR read after that pause (CONFIGDATA in
++ * brcmf_pcie_attach()) ended in a synchronous external abort, that is a
++ * kernel panic, on the second PCIe controller. Check the chip through
++ * configuration space first: a config read of a device that does not answer
++ * returns all ones instead of aborting. When the chip lost its configuration
++ * (it restarted behind our back), put the configuration back and repeat what
++ * probe did after its reset, after which the first read has never failed.
++ * When the chip does not come back, leave the radio down without a BAR access.
++ */
++static bool brcmf_pcie_cfg_alive(struct brcmf_pciedev_info *devinfo)
++{
++	struct pci_dev *pdev = devinfo->pdev;
++	u32 id, cmd, bar0;
++
++	if (pci_read_config_dword(pdev, PCI_VENDOR_ID, &id) ||
++	    id != ((u32)pdev->device << 16 | pdev->vendor))
++		return false;
++	if (pci_read_config_dword(pdev, PCI_COMMAND, &cmd) ||
++	    !(cmd & PCI_COMMAND_MEMORY))
++		return false;
++	if (pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &bar0) ||
++	    (bar0 & PCI_BASE_ADDRESS_MEM_MASK) !=
++	    (lower_32_bits(pci_bus_address(pdev, 0)) & PCI_BASE_ADDRESS_MEM_MASK))
++		return false;
++	return true;
++}
++
++static void brcmf_pcie_cfg_restore(struct brcmf_pciedev_info *devinfo)
++{
++	pci_load_saved_state(devinfo->pdev, devinfo->saved_cfg);
++	pci_restore_state(devinfo->pdev);
++}
++
++static int brcmf_pcie_check_before_attach(struct brcmf_pciedev_info *devinfo)
++{
++	struct pci_dev *pdev = devinfo->pdev;
++	int try;
++
++	if (devinfo->ci->chip != BRCM_CC_43684_CHIP_ID ||
++	    brcmf_pcie_cfg_alive(devinfo))
++		return 0;
++
++	for (try = 1; try <= 5; try++) {
++		pci_warn(pdev, "chip lost its PCI configuration before the firmware download, restoring it (try %d)\n",
++			 try);
++		brcmf_pcie_cfg_restore(devinfo);
++		msleep(20 * try);
++		if (brcmf_pcie_cfg_alive(devinfo))
++			break;
++	}
++	if (try > 5) {
++		pci_err(pdev, "chip does not answer on PCI, leaving the radio down\n");
++		return -EIO;
++	}
++
++	/* the chip restarted on its own: repeat what probe did after its reset */
++	brcmf_pcie_reset_device(devinfo);
++	if (!brcmf_pcie_cfg_alive(devinfo)) {
++		brcmf_pcie_cfg_restore(devinfo);
++		msleep(20);
++		if (!brcmf_pcie_cfg_alive(devinfo)) {
++			pci_err(pdev, "chip lost its PCI configuration again after the reset, leaving the radio down\n");
++			return -EIO;
++		}
++	}
++	brcmf_chip_set_passive(devinfo->ci);
++	pci_info(pdev, "chip back before the firmware download\n");
++	return 0;
++}
++
+ 
+ static int brcmf_pcie_enter_download_state(struct brcmf_pciedev_info *devinfo)
+ {
+@@ -3309,6 +3383,10 @@ static int brcmf_pcie_get_resource(struc
+ 		  devinfo->tcm, (unsigned long long)bar1_addr,
+ 		  (unsigned int)bar1_size);
+ 
++	kfree(devinfo->saved_cfg);
++	pci_save_state(pdev);
++	devinfo->saved_cfg = pci_store_saved_state(pdev);
++
+ 	return 0;
+ }
+ 
+@@ -3320,6 +3398,9 @@ static void brcmf_pcie_release_resource(
+ 	if (devinfo->regs)
+ 		iounmap(devinfo->regs);
+ 
++	kfree(devinfo->saved_cfg);
++	devinfo->saved_cfg = NULL;
++
+ 	pci_disable_device(devinfo->pdev);
+ }
+ 
+@@ -3638,6 +3719,17 @@ static void brcmf_pcie_setup(struct devi
+ 	if (ret)
+ 		goto fail;
+ 
++	if (brcmf_pcie_check_before_attach(devinfo)) {
++		/* not through "fail": the crash dump there reads the chip */
++		release_firmware(fwreq->items[BRCMF_PCIE_FW_CODE].binary);
++		brcmf_fw_nvram_free(fwreq->items[BRCMF_PCIE_FW_NVRAM].nv_data.data);
++		release_firmware(fwreq->items[BRCMF_PCIE_FW_CLM].binary);
++		release_firmware(fwreq->items[BRCMF_PCIE_FW_TXCAP].binary);
++		kfree(fwreq);
++		device_release_driver(dev);
++		return;
++	}
++
+ 	brcmf_pcie_attach(devinfo);
+ 
+ 	fw = fwreq->items[BRCMF_PCIE_FW_CODE].binary;

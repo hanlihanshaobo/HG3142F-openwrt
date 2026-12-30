@@ -1,0 +1,95 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: do not take a flowring for a completion ring
+
+The BCM43684 firmware gets the read indices of the Tx and Rx completion rings
+with a doorbell, and the driver picked these rings by ring->id. The ids of the
+flowrings start at 2, so flowids 1 and 2 have the same ids as the two
+completion rings. Each time one of these flowrings was created, for example
+for the first station that connects, the driver told the hardware that it had
+read the completion ring up to index 0.
+
+Mostly this does no harm, because the next completion corrects it. But when
+the ring is idle at its last index, 1023, it looks full. No completion can
+come any more, so nothing corrects the index, and the radio stops sending
+(flowid 1). The network can still be seen, but nobody can connect to it. Going
+by the code, the Rx completion ring has the same problem with flowid 2.
+
+This matches the failure of the 2.4 GHz radio of a router in daily use on 3
+December 2026: its Tx completion ring stood at 1023, with 505 times "No PKTID
+available" in the log, and no station could join. Since then, the check of
+patch 806 notices it after some seconds and publishes the index again. This
+patch removes the cause.
+
+Mark the flowrings and leave them out of these checks. Make the id larger as
+well, from flowid 254 on it did not fit in 8 bits.
+
+Tested on an Archer AX6000 v1, with the Tx completion ring brought to index
+1023 before a station connects again. Without this patch there was no
+completion for more than 5 s, with 1615 frames out, until the index was
+published again. With it the completions go on right away.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -556,7 +556,8 @@
+ 	u32 w_idx_addr;
+ 	u32 r_idx_addr;
+ 	struct brcmf_pciedev_info *devinfo;
+-	u8 id;
++	u16 id;
++	bool flowring;	/* the ids of flowrings overlap with the common rings */
+ };
+ 
+ /**
+@@ -1659,13 +1660,13 @@
+ 	 * (GPL dhd_msgbuf.c: TxCpl -> (rd<<16)|(6<<4), RxCpl -> (rd<<16)|
+ 	 * ((id-TXCPL)<<8)|(7<<4)). Without this the fw never learns we consumed
+ 	 * completions, so both rings stall after one wrap. */
+-	if (devinfo->hwa_rx &&
++	if (devinfo->hwa_rx && !ring->flowring &&
+ 	    ring->id == BRCMF_D2H_MSGRING_TX_COMPLETE) {
+ 		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
+ 				       ((u32)commonring->r_ptr << 16) | (6 << 4));
+ 		return 0;
+ 	}
+-	if (devinfo->hwa_rx &&
++	if (devinfo->hwa_rx && !ring->flowring &&
+ 	    ring->id == BRCMF_D2H_MSGRING_RX_COMPLETE) {
+ 		brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
+ 				       ((u32)commonring->r_ptr << 16) |
+@@ -1709,7 +1710,7 @@
+ 	 * need update to host memory nor TCM."). The WR reaches the HWA solely via the
+ 	 * DB1_2 doorbell value (brcmf_pcie_ring_mb_ring_bell). Our earlier "write BOTH
+ 	 * idxbuf + DB1_2" left a stale/misleading WR in the array; drop it. */
+-	if (devinfo->hwa_rx &&
++	if (devinfo->hwa_rx && !ring->flowring &&
+ 	    ring->id == BRCMF_H2D_MSGRING_RXPOST_SUBMIT)
+ 		return 0;
+ 
+@@ -1727,7 +1728,7 @@
+ {
+ 	u16 idma_index;
+ 
+-	if (ring->id < BRCMF_H2D_MSGRING_FLOWRING_IDSTART) {
++	if (!ring->flowring) {
+ 		idma_index = BRCMF_PCIE_IDMA_H2D_COMMON_INDEX;
+ 	} else {
+ 		/* H2D ring offset counts control-submit(0), rxpost(1), then flowrings */
+@@ -1760,7 +1761,7 @@
+ 	 * db_index (GPL dhd_prot_ring_write_complete). Mainline brcmfmac only ever
+ 	 * rang MAILBOX_0=1, so after pciedev_link the 43684 never saw our ioctl /
+ 	 * ring-config submissions -> control path dead (task #56). */
+-	if (devinfo->hwa_rx &&
++	if (devinfo->hwa_rx && !ring->flowring &&
+ 	    ring->id == BRCMF_H2D_MSGRING_RXPOST_SUBMIT) {
+ 		/* HWA RxPost: ring ONLY DB1_2 (0x164). The WR is carried IN the doorbell
+ 		 * value itself (INDEX_VAL[31:16]); the HWA block reads its WR straight from
+@@ -2152,6 +2153,7 @@
+ 		ring = &rings[i];
+ 		ring->devinfo = devinfo;
+ 		ring->id = i + BRCMF_H2D_MSGRING_FLOWRING_IDSTART;
++		ring->flowring = true;
+ 		brcmf_commonring_register_cb(&ring->commonring,
+ 					     brcmf_pcie_ring_mb_ring_bell,
+ 					     brcmf_pcie_ring_mb_update_rptr,

@@ -1,0 +1,317 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: only for the BCM43684 generation, not the BCM4366
+
+Mainline counts the BCM4365 and BCM4366 as BCA too (BRCMF_FWVENDOR_BCA),
+and the bcm4908 target has boards with them (Asus GT-AC5300, Netgear
+R8000P, TP-Link Archer C2300), whose images are built with the patches of
+this port. Their firmware knows none of what the BCA patches send: the AP
+options of 709, the extra BSS of 747, STBC and HE features (750), SAE as
+an AP (760), the RSN capabilities of 762, 802.1X-SHA256 (767), GCMP-256
+(768), probe requests (774), the survey (776) and dynamic WDS (777).
+
+brcmf_bus_bca_ipc() tells whether the radio runs the BCA PCIe-IPC
+(rev 0x81) of the BCM43684 generation, and each of those checks uses it
+instead of the vendor. So do three things of 709 that ran on every chip:
+the bus master bit forced again at preinit, the completion poll started
+after a resume, and a CLM or TxCap blob rejected by the firmware taken as
+a success.
+
+Nothing changes on the BCM43684, where both answers are the same.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+@@ -200,6 +200,16 @@ void brcmf_bus_cancel_reset_work(struct
+ void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if);
+ 
+ /*
++ * The BCA firmware of the BCM43684 generation, on its PCIe-IPC (rev 0x81). Mainline counts the BCM4365 and
++ * BCM4366 as BCA as well (BRCMF_FWVENDOR_BCA), but their firmware knows none of the settings the BCA code of
++ * this port sends, so that code checks this and not the vendor.
++ */
++static inline bool brcmf_bus_bca_ipc(struct brcmf_bus *bus)
++{
++	return bus->proto_type == BRCMF_PROTO_MSGBUF && bus->msgbuf && bus->msgbuf->bca_ipc;
++}
++
++/*
+  * callback wrappers
+  */
+ static inline int brcmf_bus_preinit(struct brcmf_bus *bus)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -794,7 +794,7 @@ static int brcmf_cfg80211_request_ap_if(
+ 	int bsscfgidx;
+ 	int err;
+ 
+-	if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA &&
++	if (brcmf_bus_bca_ipc(drvr->bus_if) &&
+ 	    !brcmf_bca_request_ap_if(ifp))
+ 		return 0;
+ 
+@@ -3118,7 +3118,7 @@ brcmf_cfg80211_add_key(struct wiphy *wip
+ 		 * by WPA3) as BIP and not as a primary key, the way Broadcom's
+ 		 * own driver sets it
+ 		 */
+-		if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		if (brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 			key->algo = CRYPTO_ALGO_BIP;
+ 			key->flags &= ~BRCMF_PRIMARY_KEY;
+ 		}
+@@ -5057,7 +5057,7 @@ brcmf_configure_wpaie(struct brcmf_if *i
+ 		gval = AES_ENABLED;
+ 		break;
+ 	case WPA_CIPHER_GCMP_256:
+-		if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		if (brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 			gval = AES_ENABLED;
+ 			gcmp256 = true;
+ 			break;
+@@ -5100,7 +5100,7 @@ brcmf_configure_wpaie(struct brcmf_if *i
+ 			pval |= AES_ENABLED;
+ 			break;
+ 		case WPA_CIPHER_GCMP_256:
+-			if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++			if (brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 				pval |= AES_ENABLED;
+ 				pairwise_gcmp256 = true;
+ 				break;
+@@ -5201,7 +5201,7 @@ brcmf_configure_wpaie(struct brcmf_if *i
+ 				if (wpa_auth & WPA2_AUTH_PSK_SHA256)
+ 					wpa_auth |= WPA2_AUTH_PSK;
+ 				else if ((wpa_auth & WPA2_AUTH_1X_SHA256) &&
+-					 drvr->bus_if->fwvid != BRCMF_FWVENDOR_BCA)
++					 !brcmf_bus_bca_ipc(drvr->bus_if))
+ 					wpa_auth |= WPA2_AUTH_UNSPECIFIED;
+ 			} else if (rsn_cap & RSN_CAP_MFPC_MASK) {
+ 				brcmf_dbg(TRACE, "MFP Capable\n");
+@@ -5231,7 +5231,7 @@ brcmf_configure_wpaie(struct brcmf_if *i
+ 				goto exit;
+ 			}
+ 		} else if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MFP) &&
+-			   drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++			   brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 			/* BCA firmware keeps the suite of the BSS before;
+ 			 * none in the element means the default, BIP-CMAC-128
+ 			 */
+@@ -5254,7 +5254,7 @@ brcmf_configure_wpaie(struct brcmf_if *i
+ 		bphy_err(drvr, "wsec error %d\n", err);
+ 		goto exit;
+ 	}
+-	if ((wsec & AES_ENABLED) && drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++	if ((wsec & AES_ENABLED) && brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 		err = brcmf_bca_set_aes_algo(ifp, gcmp256);
+ 		if (err < 0)
+ 			goto exit;
+@@ -5265,7 +5265,7 @@ brcmf_configure_wpaie(struct brcmf_if *i
+ 	 * leaves (reason 17) when they differ. Take the bit from hostapd's
+ 	 * element, as Broadcom's own driver does through iovar wpa_cap.
+ 	 */
+-	if (is_rsn_ie && drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++	if (is_rsn_ie && brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 		u32 wpa_cap;
+ 
+ 		if (!brcmf_fil_bsscfg_int_get(ifp, "wpa_cap", &wpa_cap)) {
+@@ -5333,7 +5333,7 @@ static void brcmf_bca_config_rsnxe(struc
+ 	u8 none = 0;
+ 	s32 err;
+ 
+-	if (ifp->drvr->bus_if->fwvid != BRCMF_FWVENDOR_BCA)
++	if (!brcmf_bus_bca_ipc(ifp->drvr->bus_if))
+ 		return;
+ 
+ 	if (beacon->tail && beacon->tail_len)
+@@ -5961,7 +5961,7 @@ static void brcmf_bca_probereq_events(st
+ 	struct brcmf_fweh_info *fweh = cfg->pub->fweh;
+ 	u16 code = 0;
+ 
+-	if (cfg->pub->bus_if->fwvid != BRCMF_FWVENDOR_BCA)
++	if (!brcmf_bus_bca_ipc(cfg->pub->bus_if))
+ 		return;
+ 	if (brcmf_ap_probereq == 1)
+ 		code = BRCMF_E_PROBREQ_MSG_RX;
+@@ -6070,7 +6070,7 @@ static void brcmf_bca_ap_config(struct b
+ 	struct brcmf_he_xtlv_u32_le he;
+ 	int err;
+ 
+-	if (drvr->bus_if->fwvid != BRCMF_FWVENDOR_BCA)
++	if (!brcmf_bus_bca_ipc(drvr->bus_if))
+ 		return;
+ 
+ 	err = brcmf_fil_iovar_int_set(ifp, "stbc_tx", brcmf_bca_stbc ?
+@@ -6794,7 +6794,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_AP, 1);
+ 		if (err < 0 && mbss &&
+-		    drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		    brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 			/* the radio is already an AP and up for the first BSS;
+ 			 * "bss" below brings this one up
+ 			 */
+@@ -6827,7 +6827,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			if (err < 0)
+ 				goto exit;
+ 			brcmf_bca_ap_config(ifp);
+-			if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA)
++			if (brcmf_bus_bca_ipc(drvr->bus_if))
+ 				brcmf_bca_dwds_config(ifp, settings);
+ 		}
+ 		brcmf_config_ap_rrm(ifp, &settings->beacon, true);
+@@ -6883,7 +6883,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 		/* BCA: an additional BSS starts beaconing only on "bss up",
+ 		 * as in DHD's wl_cfg80211_bcn_bringup_ap()
+ 		 */
+-		if (mbss && drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		if (mbss && brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 			bss_enable.bsscfgidx = cpu_to_le32(ifp->bsscfgidx);
+ 			bss_enable.enable = cpu_to_le32(1);
+ 			err = brcmf_fil_iovar_data_set(ifp, "bss", &bss_enable,
+@@ -6915,7 +6915,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 		 * brcmf_msgbuf_txflow(). A client works without promiscuous mode,
+ 		 * and the 17.10.188 firmware refuses cfp 0 anyway.
+ 		 */
+-		if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		if (brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 			if (brcmf_fil_bsscfg_int_set(ifp, "allmulti", 1))
+ 				bphy_err(drvr, "AP bsscfg allmulti failed (non-fatal)\n");
+ 			if (brcmf_fil_iovar_int_set(ifp, "allmulti", 1))
+@@ -7016,7 +7016,7 @@ static int brcmf_cfg80211_stop_ap(struct
+ 		}
+ 
+ 		if (ifp->vif->mbss &&
+-		    drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		    brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 			/* WLC_DOWN would stop the whole radio and with it the
+ 			 * first BSS; take down only this one, as DHD does
+ 			 */
+@@ -7242,7 +7242,7 @@ brcmf_cfg80211_mgmt_tx(struct wiphy *wip
+ 	 */
+ 	if (ieee80211_is_probe_resp(mgmt->frame_control) &&
+ 	    wdev->iftype == NL80211_IFTYPE_AP &&
+-	    drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++	    brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 		cfg80211_mgmt_tx_status(wdev, *cookie, buf, len, true,
+ 					GFP_KERNEL);
+ 		goto exit;
+@@ -7329,7 +7329,7 @@ free:
+ 		kfree(af_params);
+ 	} else if (ieee80211_is_auth(mgmt->frame_control) &&
+ 		   brcmf_is_apmode(vif) &&
+-		   drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		   brcmf_bus_bca_ipc(drvr->bus_if)) {
+ 		/* SAE as an AP (see brcmf_notify_sae_auth()): the firmware
+ 		 * sends hostapd's Authentication frame as it is. The command
+ 		 * writes its answer back into the buffer, so not into ours.
+@@ -8987,7 +8987,7 @@ static void brcmf_register_event_handler
+ 		brcmf_fweh_register(cfg->pub, BRCMF_E_BSSTRANS_RESP,
+ 				    brcmf_notify_bsstrans_resp);
+ 	/* SAE as an AP, see brcmf_notify_sae_auth() */
+-	if (cfg->pub->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++	if (brcmf_bus_bca_ipc(cfg->pub->bus_if)) {
+ 		brcmf_fweh_register(cfg->pub, BRCMF_E_AUTH,
+ 				    brcmf_notify_sae_auth);
+ 		brcmf_fweh_register(cfg->pub, BRCMF_E_ASSOC,
+@@ -10041,7 +10041,7 @@ static int brcmf_setup_wiphy(struct wiph
+ 	wiphy->n_addresses = i;
+ 
+ 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
+-	if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA && brcmf_bca_gcmp256) {
++	if (brcmf_bus_bca_ipc(drvr->bus_if) && brcmf_bca_gcmp256) {
+ 		wiphy->cipher_suites = brcmf_cipher_suites_bca;
+ 		wiphy->n_cipher_suites = ARRAY_SIZE(brcmf_cipher_suites_bca);
+ 		if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_MFP))
+@@ -10966,7 +10966,7 @@ struct brcmf_cfg80211_info *brcmf_cfg802
+ #endif
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_DUMP_OBSS))
+ 		ops->dump_survey = brcmf_cfg80211_dump_survey;
+-	else if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA)
++	else if (brcmf_bus_bca_ipc(drvr->bus_if))
+ 		ops->dump_survey = brcmf_bca_dump_survey;
+ 
+ 	err = wiphy_register(wiphy);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
+@@ -196,11 +196,14 @@ static int brcmf_c_process_clm_blob(stru
+ 
+ 	release_firmware(fw);
+ 	/* CLM blob is optional (BCM43684 fw has built-in CLM). A spurious blob from
+-	 * the fw-loader sysfs fallback can be rejected by the fw; don't abort attach. */
+-	if (err)
++	 * the fw-loader sysfs fallback can be rejected by the fw; don't abort attach.
++	 * Only on BCA PCIe-IPC: other chips fail on a rejected blob, as in mainline. */
++	if (err && brcmf_bus_bca_ipc(ifp->drvr->bus_if)) {
+ 		brcmf_info("clm_blob download failed (%d); continuing (fw has built-in CLM)\n",
+ 			   err);
+-	return 0;
++		err = 0;
++	}
++	return err;
+ }
+ 
+ static int brcmf_c_process_txcap_blob(struct brcmf_if *ifp)
+@@ -225,11 +228,14 @@ static int brcmf_c_process_txcap_blob(st
+ 	release_firmware(fw);
+ 	/* TxCap blob is optional (BCM43684 fw has built-in txcap). A spurious blob
+ 	 * from the fw-loader sysfs fallback is rejected by the fw (BCME -23); this
+-	 * must not abort attach (was the cause of the nondeterministic no-wiphy). */
+-	if (err)
++	 * must not abort attach (was the cause of the nondeterministic no-wiphy).
++	 * Only on BCA PCIe-IPC, as for the CLM blob. */
++	if (err && brcmf_bus_bca_ipc(ifp->drvr->bus_if)) {
+ 		brcmf_info("txcap_blob download failed (%d); continuing (fw has built-in txcap)\n",
+ 			   err);
+-	return 0;
++		err = 0;
++	}
++	return err;
+ }
+ 
+ int brcmf_c_set_cur_etheraddr(struct brcmf_if *ifp, const u8 *addr)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -2491,13 +2491,16 @@ static int brcmf_pcie_preinit(struct dev
+ 	 * 43684 firmware download resets the endpoint, clearing PCI_COMMAND_MASTER)
+ 	 * and log the readback, so we know the master bit's state exactly at ioctl
+ 	 * time. Without mastering the dongle can't DMA the rings (reads 0xdeaddead).
+-	 * setpci proved the write sticks; question is whether it holds here. */
+-	pci_read_config_word(buspub->devinfo->pdev, PCI_COMMAND, &cmd);
+-	pci_write_config_word(buspub->devinfo->pdev, PCI_COMMAND,
+-			      cmd | PCI_COMMAND_MASTER);
+-	pci_read_config_word(buspub->devinfo->pdev, PCI_COMMAND, &cmd);
+-	brcmf_diag(bus_if, "DIAG preinit: PCI_COMMAND after force-master = 0x%04x\n",
+-		  cmd);
++	 * setpci proved the write sticks; question is whether it holds here.
++	 * Only on BCA PCIe-IPC: other chips keep the master bit of the probe. */
++	if (buspub->devinfo->bca_ipc) {
++		pci_read_config_word(buspub->devinfo->pdev, PCI_COMMAND, &cmd);
++		pci_write_config_word(buspub->devinfo->pdev, PCI_COMMAND,
++				      cmd | PCI_COMMAND_MASTER);
++		pci_read_config_word(buspub->devinfo->pdev, PCI_COMMAND, &cmd);
++		brcmf_diag(bus_if, "DIAG preinit: PCI_COMMAND after force-master = 0x%04x\n",
++			   cmd);
++	}
+ 
+ 	/* DIAG host-readback: does our posted control-submit-ring data actually reach
+ 	 * DRAM? Read ring 0's buffer (via the CPU coherent mapping) + the host write
+@@ -2505,7 +2508,7 @@ static int brcmf_pcie_preinit(struct dev
+ 	 * so the data should already be there. If buf[] shows valid msgtypes but the
+ 	 * dongle reads 0xdeaddead, the dongle's INBOUND DMA isn't landing; if buf[] is
+ 	 * poison/zero too, the host-side post never wrote to DRAM. */
+-	if (buspub->devinfo->shared.commonrings[0] &&
++	if (buspub->devinfo->bca_ipc && buspub->devinfo->shared.commonrings[0] &&
+ 	    buspub->devinfo->shared.commonrings[0]->commonring.buf_addr) {
+ 		struct brcmf_commonring *cr =
+ 			&buspub->devinfo->shared.commonrings[0]->commonring;
+@@ -4283,8 +4286,9 @@ static int brcmf_pcie_pm_leave_D3(struct
+ 		 * makes brcmf_pcie_poll_rearm() stop re-arming, so without this the
+ 		 * BCA data path would never come back after a resume. (Pre-existing:
+ 		 * the old unconditional re-arm died the same way, since poll_work
+-		 * also returns early when the state is not UP.) */
+-		brcmf_pcie_poll_rearm(devinfo, 1);
++		 * also returns early when the state is not UP.) Only BCA polls. */
++		if (devinfo->bca_ipc)
++			brcmf_pcie_poll_rearm(devinfo, 1);
+ 		return 0;
+ 	}
+ 

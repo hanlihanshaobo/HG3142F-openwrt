@@ -1,0 +1,172 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Sep 2026 19:45:00 +0200
+Subject: [PATCH] wifi: brcmfmac: an additional AP BSS on BCA firmware (guest
+ network)
+
+A second AP on the same radio (a guest network) needs three things the
+driver did not do for the BCM43684's BCA firmware:
+
+- interface_create: the generic code tries versions 1 and 2 first, which
+  BCA firmware rejects with BCME_RANGE, then relies on a fragile version
+  query. Ask for version 3 directly, as Broadcom's DHD does, with a free
+  address from the wiphy's pool (the block around the permanent MAC, from
+  which OpenWrt also picks the BSSID) so the firmware's MBSS address check
+  has nothing to object to. The generic path stays as the fallback.
+
+- start_ap: SET_AP on the additional bsscfg is not needed (the radio is
+  already an AP) and its error is no longer fatal there; the BSS starts
+  beaconing on "bss <idx> 1" after SET_SSID, as in DHD's
+  wl_cfg80211_bcn_bringup_ap().
+
+- stop_ap: WLC_DOWN on an additional BSS stopped the whole radio and the
+  first BSS with it. Use "bss <idx> 0" instead and clear the vif's state.
+
+A BSS's client isolation (uci "isolate", what a guest network uses) goes
+to the firmware's ap_isolate through the driver's change_bss, which the
+kernel has now. The 17.10.188.75 firmware accepts the value but reads back
+1 whatever is written: it hands intra-BSS traffic to the host, where the
+bridge's hairpin mode forwards it (netifd turns hairpin off for an
+isolated BSS, which is what isolates guests on this firmware). With one
+BSS per radio only change_bss is reached (hostapd sends the isolation of
+the first BSS too, 0 by default).
+
+Before a guest network goes into use, check that its frames arrive with
+the guest vif's ifidx (they must not show up on the LAN bridge).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -705,6 +705,58 @@ static int brcmf_cfg80211_request_sta_if
+ 	return 0;
+ }
+ 
++/* An address from the wiphy's pool (the block around the permanent MAC)
++ * that no interface of this radio is using yet.
++ */
++static const u8 *brcmf_vif_free_addr(struct brcmf_pub *drvr)
++{
++	int i, j;
++
++	for (i = 1; i < drvr->wiphy->n_addresses; i++) {
++		const u8 *addr = drvr->addresses[i].addr;
++
++		for (j = 0; j < BRCMF_MAX_IFS; j++)
++			if (drvr->iflist[j] &&
++			    ether_addr_equal(drvr->iflist[j]->mac_addr, addr))
++				break;
++		if (j == BRCMF_MAX_IFS)
++			return addr;
++	}
++	return NULL;
++}
++
++/* BCA firmware (BCM43684) knows only version 3 of interface_create for an AP:
++ * versions 1 and 2 fail with BCME_RANGE, and the version query that the
++ * generic code falls back to is fragile. Ask for v3 directly, the way
++ * Broadcom's DHD does, with an address from the same block as the primary so
++ * the firmware's MBSS address check has nothing to object to. hostapd sets
++ * the BSSID it wants right after the interface appears.
++ */
++static int brcmf_bca_request_ap_if(struct brcmf_if *ifp)
++{
++	struct wl_interface_create_v3 iface_v3;
++	const u8 *mac = brcmf_vif_free_addr(ifp->drvr);
++	int err;
++
++	memset(&iface_v3, 0, sizeof(iface_v3));
++	iface_v3.ver = WL_INTERFACE_CREATE_VER_3;
++	iface_v3.iftype = WL_INTERFACE_CREATE_AP;
++	/* DHD puts the type into flags bit 0 as well */
++	iface_v3.flags = WL_INTERFACE_CREATE_AP;
++	if (mac) {
++		iface_v3.flags |= WL_INTERFACE_MAC_USE;
++		memcpy(iface_v3.mac_addr, mac, ETH_ALEN);
++	}
++
++	err = brcmf_fil_iovar_data_get(ifp, "interface_create", &iface_v3,
++				       sizeof(iface_v3));
++	if (err)
++		brcmf_info("interface_create v3 for an AP failed (%d)\n", err);
++	else
++		brcmf_dbg(INFO, "interface created (v3, BCA)\n");
++	return err;
++}
++
+ static int brcmf_cfg80211_request_ap_if(struct brcmf_if *ifp)
+ {
+ 	struct wl_interface_create_v1 iface_v1;
+@@ -716,6 +768,10 @@ static int brcmf_cfg80211_request_ap_if(
+ 	int bsscfgidx;
+ 	int err;
+ 
++	if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA &&
++	    !brcmf_bca_request_ap_if(ifp))
++		return 0;
++
+ 	/* interface_create version 1 */
+ 	memset(&iface_v1, 0, sizeof(iface_v1));
+ 	iface_v1.ver = WL_INTERFACE_CREATE_VER_1;
+@@ -5923,6 +5979,15 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			brcmf_fil_iovar_int_set(ifp, "mbss", 1);
+ 
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_AP, 1);
++		if (err < 0 && mbss &&
++		    drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++			/* the radio is already an AP and up for the first BSS;
++			 * "bss" below brings this one up
++			 */
++			brcmf_dbg(INFO, "SET_AP on bsscfg %d: %d, not needed\n",
++				  ifp->bsscfgidx, err);
++			err = 0;
++		}
+ 		if (err < 0) {
+ 			bphy_err(drvr, "setting AP mode failed %d\n",
+ 				 err);
+@@ -5989,6 +6054,21 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			goto exit;
+ 		}
+ 
++		/* BCA: an additional BSS starts beaconing only on "bss up",
++		 * as in DHD's wl_cfg80211_bcn_bringup_ap()
++		 */
++		if (mbss && drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++			bss_enable.bsscfgidx = cpu_to_le32(ifp->bsscfgidx);
++			bss_enable.enable = cpu_to_le32(1);
++			err = brcmf_fil_iovar_data_set(ifp, "bss", &bss_enable,
++						       sizeof(bss_enable));
++			if (err < 0) {
++				bphy_err(drvr, "bss %d up failed (%d)\n",
++					 ifp->bsscfgidx, err);
++				goto exit;
++			}
++		}
++
+ 		closednet =
+ 			(settings->hidden_ssid != NL80211_HIDDEN_SSID_NOT_IN_USE);
+ 		err = brcmf_fil_iovar_int_set(ifp, "closednet",	closednet);
+@@ -6103,6 +6183,24 @@ static int brcmf_cfg80211_stop_ap(struct
+ 			profile->use_fwauth = BIT(BRCMF_PROFILE_FWAUTH_NONE);
+ 		}
+ 
++		if (ifp->vif->mbss &&
++		    drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++			/* WLC_DOWN would stop the whole radio and with it the
++			 * first BSS; take down only this one, as DHD does
++			 */
++			bss_enable.bsscfgidx = cpu_to_le32(ifp->bsscfgidx);
++			bss_enable.enable = cpu_to_le32(0);
++			err = brcmf_fil_iovar_data_set(ifp, "bss", &bss_enable,
++						       sizeof(bss_enable));
++			if (err < 0)
++				bphy_err(drvr, "bss %d down failed (%d)\n",
++					 ifp->bsscfgidx, err);
++			brcmf_vif_clear_mgmt_ies(ifp->vif);
++			clear_bit(BRCMF_VIF_STATUS_AP_CREATED,
++				  &ifp->vif->sme_state);
++			brcmf_net_setcarrier(ifp, false);
++			return err;
++		}
+ 		if (ifp->vif->mbss) {
+ 			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
+ 			return err;

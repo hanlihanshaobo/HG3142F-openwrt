@@ -1,0 +1,202 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: also speak impl69's shorter BCA v2 scan layout
+
+Patch 723 taught brcmfmac Broadcom BCA's own v2 scan parameters, as used by
+the impl87 firmware (17.10.188.x): the v1 fields, version/length,
+scan_type_2, ssid_type, n_short_ssid, channel list at byte 80. The impl69
+firmware (17.10.157.x, GT-AXE11000, IPC rev 0x83) has an older revision of
+the same struct without ssid_type/n_short_ssid, so its channel list starts at
+byte 72 and sizeof(wl_scan_params_v2_t) is 76 (impl69 wlioctl.h). Both answer
+the "scan_ver" iovar with major version 2 and no minor, so they cannot be
+told apart up front.
+
+Measured 2026-09-25 with impl69: every escan fails with -52 and hostapd
+never brings the 5 GHz AP up - the same symptom 723 fixed for impl87.
+
+Try the long layout first and fall back to the short one on a firmware
+error; remember whichever the firmware accepts in the cfg80211 state and use
+it from then on, also for the WLC_SCAN abort. The short block is produced
+from the long one in place: the first 72 bytes are identical, only the
+channel/SSID tail moves up by two words.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -1103,7 +1103,10 @@ static bool brcmf_scan_v2_is_bca(struct
+ 	       ifp->drvr->bus_if->chip == BRCM_CC_43684_CHIP_ID;
+ }
+ 
+-static void
++/* Returns the size of the channel/SSID tail, which the caller needs to size the
++ * request and, for impl69 firmware, to move it (brcmf_scan_params_bca_shorten).
++ */
++static size_t
+ brcmf_scan_params_v2_to_bca(struct brcmf_scan_params_v2_le *params_v2_le,
+ 			    struct brcmf_scan_params_bca_v2_le *params_bca)
+ {
+@@ -1150,6 +1153,25 @@ brcmf_scan_params_v2_to_bca(struct brcmf
+ 
+ 	memcpy(&params_bca->channel_list[0],
+ 	       &params_v2_le->channel_list[0], params_size);
++	return params_size;
++}
++
++/* Turn a converted block into impl69's shorter layout, in place: the first 72
++ * bytes are identical, only the tail moves up over the two words impl69 does
++ * not have, and the length field names its smaller struct.
++ */
++static void
++brcmf_scan_params_bca_shorten(struct brcmf_scan_params_bca_v2_le *params_bca,
++			      size_t tail)
++{
++	u8 *p = (u8 *)params_bca;
++
++	memmove(p + BRCMF_SCAN_PARAMS_BCA_V2_SHORT_FIXED_SIZE,
++		p + BRCMF_SCAN_PARAMS_BCA_V2_FIXED_SIZE, tail);
++	memset(p + BRCMF_SCAN_PARAMS_BCA_V2_SHORT_FIXED_SIZE + tail, 0,
++	       BRCMF_SCAN_PARAMS_BCA_V2_FIXED_SIZE -
++	       BRCMF_SCAN_PARAMS_BCA_V2_SHORT_FIXED_SIZE);
++	params_bca->length = cpu_to_le16(BRCMF_SCAN_PARAMS_BCA_V2_SHORT_LEN);
+ }
+ 
+ static void brcmf_escan_prep(struct brcmf_cfg80211_info *cfg,
+@@ -1269,12 +1291,19 @@ s32 brcmf_notify_escan_complete(struct b
+ 		/* E-Scan (or anyother type) can be aborted by SCAN */
+ 		if (brcmf_scan_v2_is_bca(ifp)) {
+ 			struct brcmf_scan_params_bca_v2_le params_bca;
++			u32 len = sizeof(params_bca);
++			size_t tail;
+ 
+ 			memset(&params_bca, 0, sizeof(params_bca));
+-			brcmf_scan_params_v2_to_bca(&params_v2_le, &params_bca);
++			tail = brcmf_scan_params_v2_to_bca(&params_v2_le,
++							   &params_bca);
++			if (cfg->bca_scan_fixed ==
++			    BRCMF_SCAN_PARAMS_BCA_V2_SHORT_FIXED_SIZE) {
++				brcmf_scan_params_bca_shorten(&params_bca, tail);
++				len = BRCMF_SCAN_PARAMS_BCA_V2_SHORT_LEN;
++			}
+ 			err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCAN,
+-						     &params_bca,
+-						     sizeof(params_bca));
++						     &params_bca, len);
+ 		} else if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_SCAN_V2)) {
+ 			err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCAN,
+ 						     &params_v2_le,
+@@ -1506,6 +1535,52 @@ done:
+ 	return err;
+ }
+ 
++/* Send an escan to BCA firmware. The long (impl87) and short (impl69) v2
++ * layouts are indistinguishable up front, so the first scan tries the long one
++ * and falls back to the short one on a firmware error; whichever is accepted
++ * is remembered and used from then on (and by the WLC_SCAN abort).
++ * @v2_size is the size of the request as built for the Cypress v2 layout.
++ */
++static s32
++brcmf_run_escan_bca(struct brcmf_cfg80211_info *cfg, struct brcmf_if *ifp,
++		    struct brcmf_scan_params_v2_le *params_v2_le, s32 v2_size)
++{
++	struct brcmf_escan_params_bca_le *params;
++	s32 size = v2_size - BRCMF_SCAN_PARAMS_V2_FIXED_SIZE +
++		   BRCMF_SCAN_PARAMS_BCA_V2_FIXED_SIZE;
++	size_t tail;
++	s32 err = 0;
++
++	params = kzalloc(size, GFP_KERNEL);
++	if (!params)
++		return -ENOMEM;
++
++	params->version = cpu_to_le32(BRCMF_ESCAN_REQ_VERSION_V2);
++	params->action = cpu_to_le16(WL_ESCAN_ACTION_START);
++	params->sync_id = cpu_to_le16(0x1234);
++	tail = brcmf_scan_params_v2_to_bca(params_v2_le, &params->params);
++
++	if (cfg->bca_scan_fixed != BRCMF_SCAN_PARAMS_BCA_V2_SHORT_FIXED_SIZE) {
++		err = brcmf_fil_iovar_data_set(ifp, "escan", params, size);
++		if (!err)
++			cfg->bca_scan_fixed = BRCMF_SCAN_PARAMS_BCA_V2_FIXED_SIZE;
++		if (err != -EBADE || cfg->bca_scan_fixed)
++			goto out;
++	}
++
++	brcmf_scan_params_bca_shorten(&params->params, tail);
++	size -= BRCMF_SCAN_PARAMS_BCA_V2_FIXED_SIZE -
++		BRCMF_SCAN_PARAMS_BCA_V2_SHORT_FIXED_SIZE;
++	err = brcmf_fil_iovar_data_set(ifp, "escan", params, size);
++	if (!err && !cfg->bca_scan_fixed)
++		brcmf_info("firmware takes the 72-byte BCA v2 scan layout\n");
++	if (!err)
++		cfg->bca_scan_fixed = BRCMF_SCAN_PARAMS_BCA_V2_SHORT_FIXED_SIZE;
++out:
++	kfree(params);
++	return err;
++}
++
+ static s32
+ brcmf_run_escan(struct brcmf_cfg80211_info *cfg, struct brcmf_if *ifp,
+ 		struct cfg80211_scan_request *request)
+@@ -1537,21 +1612,9 @@ brcmf_run_escan(struct brcmf_cfg80211_in
+ 	params->version = cpu_to_le32(BRCMF_ESCAN_REQ_VERSION_V2);
+ 
+ 	if (brcmf_scan_v2_is_bca(ifp)) {
+-		struct brcmf_escan_params_bca_le *params_bca;
+-
+-		params_size -= BRCMF_SCAN_PARAMS_V2_FIXED_SIZE;
+-		params_size += BRCMF_SCAN_PARAMS_BCA_V2_FIXED_SIZE;
+-		params_bca = kzalloc(params_size, GFP_KERNEL);
+-		if (!params_bca) {
+-			err = -ENOMEM;
+-			goto exit_params;
+-		}
+-		params_bca->version = cpu_to_le32(BRCMF_ESCAN_REQ_VERSION_V2);
+-		brcmf_scan_params_v2_to_bca(&params->params_v2_le,
+-					    &params_bca->params);
+-		kfree(params);
+-		/* version/action/sync_id sit at the same offsets in both */
+-		params = (struct brcmf_escan_params_le *)params_bca;
++		err = brcmf_run_escan_bca(cfg, ifp, &params->params_v2_le,
++					  params_size);
++		goto report;
+ 	} else if (!brcmf_feat_is_enabled(ifp, BRCMF_FEAT_SCAN_V2)) {
+ 		struct brcmf_escan_params_le *params_v1;
+ 
+@@ -1572,6 +1635,7 @@ brcmf_run_escan(struct brcmf_cfg80211_in
+ 	params->sync_id = cpu_to_le16(0x1234);
+ 
+ 	err = brcmf_fil_iovar_data_set(ifp, "escan", params, params_size);
++report:
+ 	if (err) {
+ 		if (err == -EBUSY)
+ 			brcmf_dbg(INFO, "system busy : escan canceled\n");
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -383,6 +383,10 @@ struct brcmf_cfg80211_info {
+ 	bool pwr_save;
+ 	bool dongle_up;
+ 	bool scan_tried;
++	/* BCA v2 scan layout the firmware accepted (fixed part: 80 or 72 bytes),
++	 * 0 until the first escan finds out - see brcmf_run_escan_bca().
++	 */
++	u8 bca_scan_fixed;
+ 	u8 *dcmd_buf;
+ 	u8 *extra_buf;
+ 	struct dentry *debugfsdir;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil_types.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil_types.h
+@@ -462,6 +462,14 @@ struct brcmf_scan_params_v2_le {
+  */
+ #define BRCMF_SCAN_PARAMS_BCA_V2_FIXED_SIZE	80
+ #define BRCMF_SCAN_PARAMS_BCA_V2_LEN		84
++/* impl69 (IPC rev 0x83, 17.10.157.x) predates ssid_type/n_short_ssid: the
++ * same fields up to scan_type_2, then the channel list at byte 72, and
++ * sizeof(wl_scan_params_v2_t) = 76 (impl69 wlioctl.h). It answers "scan_ver"
++ * with the same major version and no minor, so the driver can only tell the
++ * two apart by which one the firmware accepts.
++ */
++#define BRCMF_SCAN_PARAMS_BCA_V2_SHORT_FIXED_SIZE	72
++#define BRCMF_SCAN_PARAMS_BCA_V2_SHORT_LEN		76
+ 
+ struct brcmf_scan_params_bca_v2_le {
+ 	struct brcmf_ssid_le ssid_le;	/* default: {0, ""} */

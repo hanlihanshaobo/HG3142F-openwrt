@@ -1,0 +1,108 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: dynamic WDS as a parameter, rate-limited invalid ifidx
+
+First step towards a 4-address wireless backhaul between access points:
+module parameter bca_dwds sets the firmware's "dwds" on the radio's first
+BSS, with the radio down before the access point comes up (the firmware
+takes it only then, and keeps it through down/up, so it is written every
+time), and only with encryption: on an open BSS the firmware would create a
+peer's interface at association, before any authorization. The interfaces
+the firmware then creates are logged by the WDS guard of the IF event
+handler; the netdevs for them come in a later step. Off by default.
+
+The later "dwds 0" of the BCA bring-up settings, sent with the radio up, is
+skipped while the parameter is on. A DWDS peer's frames come on an ifidx
+the host does not know yet, one "invalid ifidx" line per frame: rate-limit
+those messages, a printk storm on the 115200 baud console stalls the poll
+worker.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5983,6 +5983,33 @@ module_param_named(bca_pspretend, brcmf_
+ MODULE_PARM_DESC(bca_pspretend,
+ 		 "BCA firmware AP: PS pretend retry limit at the next AP start, 0 = off (-1: firmware default)");
+ 
++/*
++ * Dynamic WDS (a 4-address wireless backhaul to another access point): the
++ * firmware gives each DWDS peer an interface of its own once hostapd has
++ * authorized it. Only the radio's first BSS can have it (the firmware takes
++ * "dwds" with the radio down only) and only with encryption (on an open BSS
++ * the interface would come at association, before any authorization). For
++ * now the interfaces are only logged, see brcmf_fweh_handle_if_event().
++ */
++static bool brcmf_bca_dwds;
++module_param_named(bca_dwds, brcmf_bca_dwds, bool, 0644);
++MODULE_PARM_DESC(bca_dwds,
++		 "BCA firmware AP: dynamic WDS on the radio's first BSS at the next AP start (default: off)");
++
++/* the firmware keeps the value through down/up: write it every time */
++static void brcmf_bca_dwds_config(struct brcmf_if *ifp,
++				  struct cfg80211_ap_settings *settings)
++{
++	bool on = brcmf_bca_dwds && settings->privacy;
++	s32 err;
++
++	err = brcmf_fil_bsscfg_int_set(ifp, "dwds", on);
++	if (err)
++		bphy_err(ifp->drvr, "dwds %d: %d (non-fatal)\n", on, err);
++	else if (on)
++		wiphy_info(ifp->drvr->wiphy, "dynamic WDS on\n");
++}
++
+ #define BRCMF_STBC_TX_AUTO		-1
+ #define BRCMF_STBC_RX_ONE_STREAM	1
+ /* "he" iovar sub-commands (wl_he_cmd_t), "twt" sub-command (wl_twt_cmd) */
+@@ -6781,6 +6808,8 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			if (err < 0)
+ 				goto exit;
+ 			brcmf_bca_ap_config(ifp);
++			if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA)
++				brcmf_bca_dwds_config(ifp, settings);
+ 		}
+ 		brcmf_config_ap_rrm(ifp, &settings->beacon, true);
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+@@ -6876,7 +6905,9 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			(void)brcmf_fil_iovar_int_set(ifp, "ap_isolate", 0);
+ 			(void)brcmf_fil_bsscfg_int_set(ifp, "wmf_bss_enable", 0);
+ 			(void)brcmf_fil_iovar_int_set(ifp, "wet", 0);
+-			(void)brcmf_fil_iovar_int_set(ifp, "dwds", 0);
++			/* set with the radio down, brcmf_bca_dwds_config() */
++			if (!brcmf_bca_dwds)
++				(void)brcmf_fil_iovar_int_set(ifp, "dwds", 0);
+ 		}
+ 
+ 		if (dfs)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -1672,8 +1672,9 @@ static void brcmf_msgbuf_process_event(s
+ 
+ 	ifp = brcmf_get_ifp(msgbuf->drvr, event->msg.ifidx);
+ 	if (!ifp || !ifp->ndev) {
+-		bphy_err(drvr, "Received pkt for invalid ifidx %d\n",
+-			 event->msg.ifidx);
++		wiphy_err_ratelimited(drvr->wiphy,
++				      "Received event for invalid ifidx %d\n",
++				      event->msg.ifidx);
+ 		goto exit;
+ 	}
+ 
+@@ -1760,10 +1761,15 @@ brcmf_msgbuf_process_rx_complete(struct
+ 		return;
+ 	}
+ 
++	/* rate-limited: frames of an interface the host does not know (a
++	 * dynamic WDS peer's, see bca_dwds) come one per frame, and a printk
++	 * storm on the 115200 baud console stalls the poll worker
++	 */
+ 	ifp = brcmf_get_ifp(msgbuf->drvr, ifidx);
+ 	if (!ifp || !ifp->ndev) {
+-		bphy_err(drvr, "Received pkt for invalid ifidx %d\n",
+-			 ifidx);
++		wiphy_err_ratelimited(drvr->wiphy,
++				      "Received pkt for invalid ifidx %d\n",
++				      ifidx);
+ 		brcmu_pkt_buf_free_skb(skb);
+ 		return;
+ 	}

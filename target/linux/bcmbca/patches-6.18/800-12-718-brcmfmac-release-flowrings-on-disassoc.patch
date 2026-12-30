@@ -1,0 +1,90 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Wed, 30 Sep 2026 15:17:17 +0200
+Subject: [PATCH] wifi: brcmfmac: release flow rings on a locally initiated disassociation
+
+After tens of minutes the firmware starts refusing new TX flow rings:
+
+  brcmfmac 0001:01:00.0: Flowring creation failed, code 1
+
+repeated with backoff, after which traffic to newly-arriving stations has
+nowhere to go. A reboot clears it. (Later analysis, task #83: "code 1" is
+BCMPCIE_NOTFOUND, not an out-of-memory code, and the failures followed AP <-> STA
+interface rebuilds, not a leak. The teardown below is still right: nothing else
+releases the rings of a peer this side disassociates.)
+
+Flow rings are allocated per station+TID and released from
+brcmf_notify_connect_status(), but only for DEAUTH, DEAUTH_IND, DISASSOC_IND and
+a link-down E_LINK. BRCMF_E_DISASSOC - the event for a disassociation this side
+starts - has no handler and is not in the fweh registration list, so the firmware
+is never asked to send it. Every departure of that kind leaks a ring set.
+
+The event is real. Logging it before changing any behaviour produced:
+
+  DIAG-FLOWRING: BRCMF_E_DISASSOC (11) ifidx=0 addr=d8:47:32:xx:xx:9e reason=8
+
+with reason 8, "sending STA is leaving the BSS".
+
+Register it and release the peer's rings. Deliberately not routed through
+brcmf_notify_connect_status(): that also reports the disconnect up to cfg80211
+and this event arrives alongside ones it already handles, so the same disconnect
+could be reported twice. Only the missing teardown is done.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -7055,10 +7055,54 @@ static void brcmf_init_conf(struct brcmf
+ 	conf->retry_long = (u32)-1;
+ }
+ 
++/* Release TX flow rings when the AP/local side disassociates a peer (task #83).
++ *
++ * Symptom: after tens of minutes the firmware starts refusing new TX flow rings,
++ *
++ *   brcmfmac 0001:01:00.0: Flowring creation failed, code 1   (repeated, backing off)
++ *
++ * and traffic to newly-arriving stations has nowhere to go.
++ *
++ * Flow rings are allocated per station+TID and released from
++ * brcmf_notify_connect_status(), but only for DEAUTH (5), DEAUTH_IND (6),
++ * DISASSOC_IND (12) and a link-down E_LINK. BRCMF_E_DISASSOC (11) - the event
++ * for a disassociation this side starts - was handled nowhere, and was not in
++ * the fweh registration list either, so the firmware was never asked to deliver
++ * it. Every such departure leaked one ring set.
++ *
++ * The event is real and does arrive; confirmed by logging it before changing
++ * anything:
++ *
++ *   DIAG-FLOWRING: BRCMF_E_DISASSOC (11) ifidx=0 addr=d8:47:32:xx:xx:9e reason=8
++ *
++ * (reason 8 = "sending STA is leaving the BSS").
++ */
++static s32
++brcmf_notify_disassoc(struct brcmf_if *ifp,
++			   const struct brcmf_event_msg *e, void *data)
++{
++	brcmf_dbg(EVENT, "DISASSOC ifidx=%d addr=%pM reason=%d\n",
++		  ifp->ifidx, e->addr, e->reason);
++
++	/* Release the peer's TX flow rings, and nothing else.
++	 *
++	 * Deliberately NOT routed through brcmf_notify_connect_status(): that
++	 * function also reports the disconnect up to cfg80211, and this event
++	 * arrives alongside the ones it already handles, so letting it run would
++	 * risk reporting the same disconnect twice. The only thing missing was
++	 * the ring teardown, so that is the only thing done here.
++	 */
++	brcmf_proto_delete_peer(ifp->drvr, ifp->ifidx, (u8 *)e->addr);
++
++	return 0;
++}
++
+ static void brcmf_register_event_handlers(struct brcmf_cfg80211_info *cfg)
+ {
+ 	brcmf_fweh_register(cfg->pub, BRCMF_E_LINK,
+ 			    brcmf_notify_connect_status);
++	brcmf_fweh_register(cfg->pub, BRCMF_E_DISASSOC,
++			    brcmf_notify_disassoc);
+ 	brcmf_fweh_register(cfg->pub, BRCMF_E_DEAUTH_IND,
+ 			    brcmf_notify_connect_status);
+ 	brcmf_fweh_register(cfg->pub, BRCMF_E_DEAUTH,

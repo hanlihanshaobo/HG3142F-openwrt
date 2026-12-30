@@ -1,0 +1,68 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: do not panic the kernel when the dongle firmware dies
+
+A firmware crash should cost the user WiFi. On this driver it cost the whole
+router: the box entered a reboot loop and only came back because LAN/SSH are up
+for ~40 s per cycle.
+
+Measured 2026-08-24 while testing newer 43684 blobs (task #65). A firmware that
+refuses to start - impl87 rev 0x85 demanding Host Memory Extension - halts right
+after the IPC handshake:
+
+  ieee80211 phy0: brcmf_fw_crashed: Firmware has halted or crashed
+  Unable to handle kernel read from unreadable memory at virtual address 0x80
+  pc : brcmf_proto_msgbuf_rx_trigger+0x2c/0x118
+  lr : brcmf_pcie_poll_work+0x168/0x194
+  Workqueue: events brcmf_pcie_poll_work
+  Kernel panic - not syncing: Oops: Fatal exception
+
+The faulting instruction is `ldr x20, [x0, #128]` with x0 = 0, i.e. proto->pd
+where proto is NULL.
+
+The race: brcmf_fw_crashed() schedules the bus reset *asynchronously*. That path
+reaches brcmf_proto_detach(), which sets drvr->proto = NULL, before the PCIe side
+gets to cancel_delayed_work_sync(&devinfo->poll_work). In that window the poll
+timer fires, poll_work calls rx_trigger unconditionally, and it walks a pointer
+chain that no longer exists.
+
+Fixing the ordering alone would not be enough: cancel_delayed_work_sync() waits
+for a running instance, but the instance may already be past its own entry checks
+by the time the teardown starts. So the test belongs where the dereference is.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -1879,14 +1879,30 @@ again:
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+-	struct brcmf_pub *drvr = bus_if->drvr;
+-	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	struct brcmf_pub *drvr;
++	struct brcmf_msgbuf *msgbuf;
+ 	struct brcmf_commonring *commonring;
+ 	void *buf;
+ 	u32 flowid;
+ 	u32 done = 0;
+ 	int qlen;
+ 
++	/* Survive the teardown race (task #86). This runs from the poll work,
++	 * which the bus reset cancels - but brcmf_fw_crashed() schedules that
++	 * reset asynchronously and brcmf_proto_detach() NULLs drvr->proto on the
++	 * way, so a timer tick can land here after proto is gone. The old code
++	 * dereferenced it in the declarations, turning "the firmware died" into
++	 * "the kernel died", i.e. a reboot loop instead of just losing WiFi.
++	 * Returning 0 tells poll_work there was no work, which is true: with the
++	 * protocol layer detached there are no rings left to drain.
++	 */
++	if (!bus_if)
++		return 0;
++	drvr = bus_if->drvr;
++	if (!drvr || !drvr->proto || !drvr->proto->pd)
++		return 0;
++	msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_RX_COMPLETE];
+ 	done += brcmf_msgbuf_process_rx(msgbuf, buf, BRCMF_D2H_MSGRING_RX_COMPLETE);
+ 	buf = msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE];

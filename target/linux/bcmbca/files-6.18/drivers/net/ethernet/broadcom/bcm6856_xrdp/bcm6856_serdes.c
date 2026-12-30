@@ -16,6 +16,7 @@
 #include <linux/ktime.h>
 #include <linux/mdio.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/phy.h>
 
 #include "bcm6856_xrdp.h"
@@ -137,7 +138,7 @@ static int bcm6856_bpcm_write(struct bcm6856_xrdp_priv *priv, u32 dev,
 	return ret;
 }
 
-int bcm6856_xrdp_bpcm_read(u32 dev, u32 word, u32 *out)
+int bcm6856_do_bpcm_read(u32 dev, u32 word, u32 *out)
 {
 	struct bcm6856_xrdp_priv *priv;
 	unsigned long flags;
@@ -156,9 +157,8 @@ int bcm6856_xrdp_bpcm_read(u32 dev, u32 word, u32 *out)
 	spin_unlock_irqrestore(&bcm6856_xrdp_reg_lock, flags);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(bcm6856_xrdp_bpcm_read);
 
-int bcm6856_xrdp_bpcm_write(u32 dev, u32 word, u32 value)
+int bcm6856_do_bpcm_write(u32 dev, u32 word, u32 value)
 {
 	struct bcm6856_xrdp_priv *priv;
 	unsigned long flags;
@@ -174,9 +174,8 @@ int bcm6856_xrdp_bpcm_write(u32 dev, u32 word, u32 value)
 	spin_unlock_irqrestore(&bcm6856_xrdp_reg_lock, flags);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(bcm6856_xrdp_bpcm_write);
 
-bool bcm6856_xrdp_rnr_is_powered(int core)
+bool bcm6856_do_rnr_is_powered(int core)
 {
 	struct bcm6856_xrdp_priv *priv;
 	unsigned long flags;
@@ -201,7 +200,6 @@ bool bcm6856_xrdp_rnr_is_powered(int core)
 
 	return (ret == 0) && !!(z0 & BIT(26));
 }
-EXPORT_SYMBOL_GPL(bcm6856_xrdp_rnr_is_powered);
 
 static void bcm6856_bpcm_power_on_zone(struct bcm6856_xrdp_priv *priv,
 				       u32 dev, int index)
@@ -811,6 +809,22 @@ static int bcm6856_rtl8221b_apply_board_tuning(struct phy_device *phydev)
 	/* Disable MDIO broadcast address 0 */
 	(void)phy_modify_mmd(phydev, MDIO_MMD_VEND2, RTL8221B_VND2_PHYCR1,
 			     RTL8221B_VND2_PHYCR1_PHYAD0_EN, 0);
+
+	/*
+	 * FiberHome HG5382A3: front-panel LAN1 (2.5G) LED is driven directly by
+	 * RTL8221B LED0. Stock reset mask (0xd032=0x0003) only lights 10M links;
+	 * enable 10M/100M/1G/2.5G link + traffic blink (Mode A, active-low).
+	 */
+	if (of_machine_is_compatible("fiberhome,hg5382a3") ||
+	    of_machine_is_compatible("fh,hg5382a3")) {
+		ret = phy_write_mmd(phydev, MDIO_MMD_VEND2, 0xd032U, 0x00a7U);
+		if (ret < 0)
+			goto out;
+		(void)phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xd040U,
+				     BIT(5), BIT(0));
+		(void)phy_modify_mmd(phydev, MDIO_MMD_VEND2, 0xd044U,
+				     BIT(4) | BIT(0), BIT(4));
+	}
 
 	phydev->rate_matching = RATE_MATCH_NONE;
 

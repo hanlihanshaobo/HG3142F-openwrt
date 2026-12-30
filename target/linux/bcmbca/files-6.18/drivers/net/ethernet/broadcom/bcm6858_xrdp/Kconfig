@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+config BCM6858_XRDP
+	tristate "Broadcom BCM68580 (Sony NSD-G3000T) XRDP / LPORT Ethernet support"
+	depends on OF && (ARCH_BCMBCA || COMPILE_TEST)
+	select BCM685XX_XRDP_CORE
+	select PHYLIB
+	select OF_MDIO
+	select MDIO_DEVICE
+	select FW_LOADER
+	help
+	  Pure open-source Ethernet, LPORT, QEGPHY, Merlin SerDes, BCM84891L
+	  C45 PHY manager, and PMC v2 DQM driver for Broadcom BCM68580 Rev B0
+	  (Sony NSD-G3000T) platforms.
+
+	  Supports four LAN network interfaces (eth0..eth2 1G internal QEGPHY
+	  with zero blobs; eth3 10G/5G/2.5G/1G/100M external BCM84891L B0 with
+	  optional request_firmware() for user-extracted PHY/Merlin firmware)
+	  plus pon0 WAN, 512 KiB SBPM / 64 MiB FPM datapath, EMAC_0 <-> EMAC_4
+	  BBH swap, GIC_SPI 128/129 NAPI RX, 64-bit LPORT MIB statistics, and
+	  shared offload hooks via bcm685xx_xrdp_core.
+
+	  Contains zero proprietary binary blobs.

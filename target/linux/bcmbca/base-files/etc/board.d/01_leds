@@ -13,6 +13,28 @@ ty,tewa-1108v)
 	ucidef_set_led_netdev "lan5" "LAN5 2.5G" "green:lan5" "eth0" "link tx rx"
 	ucidef_set_led_default "power" "POWER" "green:power" "1"
 	;;
+fiberhome,hg5382a3|\
+fh,hg5382a3)
+	# LAN1 (2.5G, eth0) LED is driven by RTL8221B PHY LED0.
+	# LAN2..4 (eth1..eth3) and USB1/USB2 use BCA parallel LEDs + GPIO 55.
+	ucidef_set_led_default "power" "POWER" "green:power" "1"
+	ucidef_set_led_netdev "lan2" "LAN2" "green:lan2" "eth1" "link tx rx"
+	ucidef_set_led_netdev "lan3" "LAN3" "green:lan3" "eth2" "link tx rx"
+	ucidef_set_led_netdev "lan4" "LAN4" "green:lan4" "eth3" "link tx rx"
+	ucidef_set_led_usbport "usb1" "USB1" "green:usb1" "usb1-port1" "usb3-port1" "usb5-port1"
+	ucidef_set_led_usbport "usb2" "USB2" "green:usb2" "usb2-port1" "usb4-port1"
+	ucidef_set_led_default "wan" "INTERNET" "green:wan" "0"
+	ucidef_set_led_default "pon" "PON" "green:pon" "0"
+	ucidef_set_led_default "los" "LOS" "red:los" "0"
+	ucidef_set_led_default "voip" "VOIP" "green:voip" "0"
+	;;
+sony,nsd-g3000t)
+	ucidef_set_led_default "mode_g" "MODE" "green:mode" "1"
+	ucidef_set_led_netdev "wan" "WAN" "green:wan" "pon0" "link tx rx"
+	ucidef_set_led_netdev "lan10g_link" "LAN 10G Link" "green:lan10g" "eth3" "link"
+	ucidef_set_led_netdev "lan10g_act" "LAN 10G Activity" "amber:lan10g" "eth3" "link tx rx"
+	# green:line and red:alarm are managed by bcm6856-pon (pon-leds.uc)
+	;;
 esac
 
 board_config_flush

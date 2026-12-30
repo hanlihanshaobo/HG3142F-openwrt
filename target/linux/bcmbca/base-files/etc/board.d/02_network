@@ -10,10 +10,19 @@ board=$(board_name)
 
 case "$board" in
 tianyi,tewa-1108v|\
-ty,tewa-1108v)
-	# Bridge all 4 RJ45 ports (eth0=2.5G YT8821C, eth1..eth3=1G EGPHY)
+ty,tewa-1108v|\
+fiberhome,hg5382a3|\
+fh,hg5382a3)
+	# Bridge all 4 RJ45 ports (eth0=2.5G PHY, eth1..eth3=1G EGPHY)
 	# into LAN by default so LuCI is reachable from every port.
 	ucidef_set_interface_lan "eth0 eth1 eth2 eth3"
+	;;
+sony,nsd-g3000t)
+	# Bridge all 4 RJ45 ports (eth0..eth2=1G QEGPHY, eth3=10G BCM84891L)
+	# into LAN by default so LuCI is reachable from every port (zero-blob on eth0..eth2),
+	# and bind the 10G PON interface (pon0) as WAN.
+	ucidef_set_interface_lan "eth0 eth1 eth2 eth3"
+	ucidef_set_interface_wan "pon0"
 	;;
 *)
 	echo "Unsupported hardware: $board" >&2

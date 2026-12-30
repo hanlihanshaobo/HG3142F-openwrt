@@ -1,0 +1,77 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: a normal start without error messages
+
+Three messages at error level that a normal start of a BCM43684 prints and
+that are not errors:
+
+- "D2H ring 2/3/4 config refused, status 3": the firmware answers the soft
+  doorbell request for these rings with BCMPCIE_BADOPTION at every start, on
+  both radios and with the 6.12 kernel as well, and interrupts work all the
+  same. That status goes to the debug level; other refusals stay errors.
+- "txcapload (0 byte file) failed (-52)" and "get txcapload_status failed":
+  for an optional blob that is not there, the firmware loader's sysfs
+  fallback can hand over an empty file, which was then sent to the firmware.
+  An empty CLM or TxCap blob now counts as no blob.
+- "DIAG-NVRAM: NULL - NOT loaded/parsed ...": a leftover of bring-up wording
+  for a real error (the radio runs on default calibration); now said so.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -2178,9 +2178,15 @@ brcmf_msgbuf_process_ring_config_respons
+ 	s16 status = (s16)le16_to_cpu(resp->compl_hdr.status);
+ 
+ 	/* One answer per soft-doorbell request of
+-	 * brcmf_msgbuf_config_soft_doorbell(); only a refusal is news.
++	 * brcmf_msgbuf_config_soft_doorbell(); only a refusal is news, and not
++	 * BCMPCIE_BADOPTION (3): the 43684 firmware answers it for rings 2-4 at
++	 * every start, on both radios and on 6.12 as well, with interrupts
++	 * working all the same.
+ 	 */
+-	if (status)
++	if (status == 3)
++		brcmf_dbg(MSGBUF, "D2H ring %u config: not taken for this ring (status 3)\n",
++			  ring_id);
++	else if (status)
+ 		bphy_err(msgbuf->drvr, "D2H ring %u config refused, status %d\n",
+ 			 ring_id, status);
+ 	else
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/common.c
+@@ -185,6 +185,13 @@ static int brcmf_c_process_clm_blob(stru
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+ 	err = brcmf_bus_get_blob(bus, &fw, BRCMF_BLOB_CLM);
++	/* an empty file is what the firmware loader's sysfs fallback can hand
++	 * over for a blob that is not there: no blob
++	 */
++	if (!err && fw && !fw->size) {
++		release_firmware(fw);
++		fw = NULL;
++	}
+ 	if (err || !fw) {
+ 		brcmf_info("no clm_blob available (err=%d), device may have limited channels available\n",
+ 			   err);
+@@ -216,6 +223,10 @@ static int brcmf_c_process_txcap_blob(st
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+ 	err = brcmf_bus_get_blob(bus, &fw, BRCMF_BLOB_TXCAP);
++	if (!err && fw && !fw->size) {	/* as for the CLM blob above */
++		release_firmware(fw);
++		fw = NULL;
++	}
+ 	if (err || !fw) {
+ 		brcmf_info("no txcap_blob available (err=%d)\n", err);
+ 		return 0;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -3306,7 +3306,7 @@ static int brcmf_pcie_download_fw_nvram(
+ 			brcmf_pcie_provide_random_bytes(devinfo, address);
+ 		}
+ 	} else {
+-		dev_err(&devinfo->pdev->dev, "DIAG-NVRAM: NULL - NOT loaded/parsed %s (fw on DEFAULT cal!)\n",
++		dev_err(&devinfo->pdev->dev, "no NVRAM (%s): the radio runs on the firmware's default calibration\n",
+ 			devinfo->nvram_name);
+ 	}
+ 

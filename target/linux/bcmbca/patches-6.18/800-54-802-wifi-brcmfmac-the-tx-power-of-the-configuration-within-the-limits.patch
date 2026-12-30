@@ -1,0 +1,166 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: the TX power of the configuration, within the limits
+
+netifd sets the TX power of a radio, "iw phy ... set txpower", and "auto"
+when the configuration has none, before it brings the interfaces up, and
+brcmf_cfg80211_set_tx_power() refused that with -EIO: each "wifi" logged
+"command failed: I/O error (-5)" for every radio, and "option txpower"
+never reached the firmware. The firmware also takes qtxpower with the
+radio up only: when the interface opens, an access point has not brought
+it up yet (BCME_NOTUP).
+
+For a fixed power it also set WL_TXPWR_OVERRIDE, and with that bit the
+firmware drops its regulatory and board limits.
+
+Keep the power asked for, try it quietly when it is asked for and when an
+interface comes up, and set it when an access point has started and when
+a station connects. Send qtxpower without WL_TXPWR_OVERRIDE: the firmware
+keeps its limits, and the setting can only lower the power.
+
+On an Archer AX6000 (BCM43684, 17.10.188.75) "option txpower '10'" gives
+10.00 dBm in "iw dev ... info" and qtxpower 40, also after "wifi down"
+and "wifi up" of the radio and with a single interface on it, with no
+error in the log, and a client saw the access point at -32 dBm instead
+of -28 dBm.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -2628,6 +2628,37 @@ static void brcmf_bca_dwds_sta(struct br
+ 			   on ? "on" : "off");
+ }
+ 
++/* Without WL_TXPWR_OVERRIDE, which would lift them, the firmware keeps its
++ * regulatory and board limits: the TX power of the configuration can only
++ * lower the power. The firmware takes qtxpower with the radio up only
++ * (BCME_NOTUP), and netifd sets the power before the interfaces are up: it is
++ * tried then quietly, and set again where the radio is up, when an access
++ * point has started and when a station connects.
++ */
++static s32 brcmf_set_txpwr(struct brcmf_cfg80211_info *cfg, bool quiet)
++{
++	struct brcmf_if *ifp = netdev_priv(cfg_to_ndev(cfg));
++	struct brcmf_pub *drvr = cfg->pub;
++	s32 err;
++
++	if (!cfg->txpwr_set)
++		return 0;
++
++	/* Make sure radio is off or on as far as software is concerned */
++	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_RADIO,
++				    WL_RADIO_SW_DISABLE << 16);
++	if (err)
++		bphy_err(drvr, "WLC_SET_RADIO error (%d)\n", err);
++
++	err = brcmf_fil_iovar_int_set(ifp, "qtxpower", cfg->txpwr_qdbm);
++	if (err && quiet)
++		brcmf_dbg(INFO, "qtxpower %u: %d, set again with the radio up\n",
++			  cfg->txpwr_qdbm, err);
++	else if (err)
++		bphy_err(drvr, "qtxpower error (%d)\n", err);
++	return err;
++}
++
+ static s32
+ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
+ 		       struct cfg80211_connect_params *sme)
+@@ -2660,6 +2691,8 @@ brcmf_cfg80211_connect(struct wiphy *wip
+ 	if (brcmf_bus_bca_ipc(drvr->bus_if))
+ 		brcmf_bca_dwds_sta(ifp, ndev->ieee80211_ptr->use_4addr);
+ 
++	brcmf_set_txpwr(cfg, true);
++
+ 	if (sme->channel_hint)
+ 		chan = sme->channel_hint;
+ 
+@@ -2911,13 +2944,9 @@ brcmf_cfg80211_set_tx_power(struct wiphy
+ 	struct net_device *ndev = cfg_to_ndev(cfg);
+ 	struct brcmf_if *ifp = netdev_priv(ndev);
+ 	struct brcmf_pub *drvr = cfg->pub;
+-	s32 err;
+-	s32 disable;
+ 	u32 qdbm = 127;
+ 
+ 	brcmf_dbg(TRACE, "Enter %d %d\n", type, mbm);
+-	if (!check_vif_up(ifp->vif))
+-		return -EIO;
+ 
+ 	switch (type) {
+ 	case NL80211_TX_POWER_AUTOMATIC:
+@@ -2926,32 +2955,22 @@ brcmf_cfg80211_set_tx_power(struct wiphy
+ 	case NL80211_TX_POWER_FIXED:
+ 		if (mbm < 0) {
+ 			bphy_err(drvr, "TX_POWER_FIXED - dbm is negative\n");
+-			err = -EINVAL;
+-			goto done;
++			return -EINVAL;
+ 		}
+ 		qdbm =  MBM_TO_DBM(4 * mbm);
+ 		if (qdbm > 127)
+ 			qdbm = 127;
+-		qdbm |= WL_TXPWR_OVERRIDE;
+ 		break;
+ 	default:
+ 		bphy_err(drvr, "Unsupported type %d\n", type);
+-		err = -EINVAL;
+-		goto done;
++		return -EINVAL;
+ 	}
+-	/* Make sure radio is off or on as far as software is concerned */
+-	disable = WL_RADIO_SW_DISABLE << 16;
+-	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_RADIO, disable);
+-	if (err)
+-		bphy_err(drvr, "WLC_SET_RADIO error (%d)\n", err);
++	cfg->txpwr_qdbm = qdbm;
++	cfg->txpwr_set = true;
+ 
+-	err = brcmf_fil_iovar_int_set(ifp, "qtxpower", qdbm);
+-	if (err)
+-		bphy_err(drvr, "qtxpower error (%d)\n", err);
+-
+-done:
+-	brcmf_dbg(TRACE, "Exit %d (qdbm)\n", qdbm & ~WL_TXPWR_OVERRIDE);
+-	return err;
++	if (check_vif_up(ifp->vif))
++		brcmf_set_txpwr(cfg, true);
++	return 0;
+ }
+ 
+ static s32
+@@ -7002,6 +7021,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 	brcmf_config_ap_mgmt_ie(ifp->vif, &settings->beacon);
+ 	set_bit(BRCMF_VIF_STATUS_AP_CREATED, &ifp->vif->sme_state);
+ 	brcmf_net_setcarrier(ifp, true);
++	brcmf_set_txpwr(cfg, false);
+ 
+ exit:
+ 	if ((err) && (!mbss)) {
+@@ -10241,9 +10261,15 @@ default_conf_out:
+ 
+ static s32 __brcmf_cfg80211_up(struct brcmf_if *ifp)
+ {
++	struct brcmf_cfg80211_info *cfg = ifp->drvr->config;
++	s32 err;
++
+ 	set_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state);
+ 
+-	return brcmf_config_dongle(ifp->drvr->config);
++	err = brcmf_config_dongle(cfg);
++	if (!err)
++		brcmf_set_txpwr(cfg, true);
++	return err;
+ }
+ 
+ static s32 __brcmf_cfg80211_down(struct brcmf_if *ifp)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -400,6 +400,8 @@ struct brcmf_cfg80211_info {
+ 	bool ibss_starter;
+ 	bool pwr_save;
+ 	bool dongle_up;
++	bool txpwr_set;		/* txpwr_qdbm: the TX power of the configuration */
++	u32 txpwr_qdbm;
+ 	bool scan_tried;
+ 	/* BCA v2 scan layout the firmware accepted (fixed part: 80 or 72 bytes),
+ 	 * 0 until the first escan finds out - see brcmf_run_escan_bca().

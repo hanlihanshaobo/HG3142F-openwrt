@@ -1,0 +1,243 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: implement MAC ACL through the firmware filter
+
+brcmfmac never implemented nl80211's MAC ACL, so hostapd's macfilter option
+came back "Not supported" - and that failure was not benign: with a maclist
+configured the AP never started at all (observed on an Archer AX6000,
+"command failed: Not supported (-95)" and the 2.4 GHz interface left without an
+SSID).
+
+The firmware keeps an access list of its own, reachable with WLC_SET_MACLIST
+and WLC_SET_MACMODE without nl80211's involvement. Wire the cfg80211 callback
+to those, so the ordinary uci macfilter/maclist options work as documented.
+
+The list is loaded before the mode is switched on, so the firmware is never
+briefly enforcing a stale or empty list against already-associated clients. An
+empty list disables filtering outright regardless of the requested policy,
+since keeping the mode with nothing listed would either block everyone or do
+nothing, and neither is what userspace asked for.
+
+What this is NOT good for: per-device band selection. The firmware accepts the
+list and disconnects a listed station once, but the same station re-associates
+about half a minute later - the filter is not enforced across association.
+Band pinning is done in hostapd instead (its ubus ban list is consulted from
+hostapd_notif_assoc(), which is the FullMAC association path this driver
+actually drives) and needs nothing from the firmware. This patch is kept
+because it fixes the dead AP above, not because it steers anything.
+
+An earlier version added a debugfs "mac_acl" entry that read the list back out
+of the firmware. It is deliberately gone: reading it hung the kernel and the
+watchdog rebooted the board, twice, and the cause was never established - the
+obvious suspect (a loop counter reused across nested loops) was fixed and
+verified present in the built vmlinux, and the hang still happened. Do not
+reintroduce a read of WLC_GET_MACLIST from that context without first
+understanding why it blocks.
+
+Separately, report the BSS bandwidth alongside the GET_RATE fallback. Without
+it nl80211 assumes 20 MHz and userspace prints "2401.5 Mbit/s, 20 MHz", a rate
+that cannot exist at that width. This is the operating width of the link, not
+a per-frame measurement - the firmware does not offer one - but it beats a
+figure that is plainly wrong.
+
+Sources: WLC_SET_MACLIST, WLC_SET_MACMODE and struct maclist as
+Broadcom's wlioctl_defs.h and wlioctl.h define them (ISC,
+Broadcom-WL-IPTag/Open).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -3382,9 +3382,44 @@ brcmf_cfg80211_get_station(struct wiphy
+ 		u32 rate = 0;
+ 
+ 		if (!brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_RATE, &rate) && rate) {
++			u32 chanspec = 0;
++
+ 			sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+ 			/* firmware reports 500 kbit/s units, nl80211 wants 100 */
+ 			sinfo->txrate.legacy = rate * 5;
++
++			/* Without a bandwidth nl80211 defaults to 20 MHz, and
++			 * userspace then prints things like "2401.5 Mbit/s,
++			 * 20 MHz" - a rate that is physically impossible at that
++			 * width. The rate itself is right, the label beside it is
++			 * not, which is worse than showing nothing.
++			 *
++			 * Report the BSS bandwidth. It is not a per-frame
++			 * measurement - the firmware does not give us one - but
++			 * it is the width the link is actually operating at, so
++			 * it is the honest answer rather than a guess.
++			 */
++			if (!brcmf_fil_iovar_int_get(ifp, "chanspec", &chanspec)) {
++				struct brcmu_chan ch;
++
++				ch.chspec = (u16)chanspec;
++				cfg->d11inf.decchspec(&ch);
++
++				switch (ch.bw) {
++				case BRCMU_CHAN_BW_40:
++					sinfo->txrate.bw = RATE_INFO_BW_40;
++					break;
++				case BRCMU_CHAN_BW_80:
++					sinfo->txrate.bw = RATE_INFO_BW_80;
++					break;
++				case BRCMU_CHAN_BW_160:
++					sinfo->txrate.bw = RATE_INFO_BW_160;
++					break;
++				default:
++					sinfo->txrate.bw = RATE_INFO_BW_20;
++					break;
++				}
++			}
+ 		}
+ 	}
+ done:
+@@ -6138,6 +6173,84 @@ static int brcmf_cfg80211_change_bss(str
+ 	return ret;
+ }
+ 
++/* Hand the access list to the firmware.
++ *
++ * nl80211 MAC ACL was never implemented here, so hostapd's macfilter failed
++ * with -EOPNOTSUPP - and worse, that failure aborted AP setup entirely: with a
++ * maclist configured the radio simply never came up (observed 2026-08-23,
++ * "command failed: Not supported (-95)" and no SSID on the 2.4 GHz interface).
++ *
++ * The firmware keeps its own list, reachable without nl80211's help. Wiring it
++ * up here means the ordinary uci "macfilter"/"maclist" options start working,
++ * which is also what makes per-device band selection possible: deny a station
++ * on one band and it has to use the other.
++ *
++ * Order matters. Load the list first and only then switch the mode on, so the
++ * firmware is never briefly enforcing an empty or stale list against clients
++ * that are already associated.
++ */
++static int brcmf_cfg80211_set_mac_acl(struct wiphy *wiphy,
++				      struct net_device *ndev,
++				      const struct cfg80211_acl_data *params)
++{
++	struct brcmf_if *ifp = netdev_priv(ndev);
++	struct brcmf_pub *drvr = ifp->drvr;
++	struct brcmf_maclist_le *maclist;
++	u32 mode = BRCMF_MACMODE_DISABLED;
++	unsigned int i, n = 0;
++	size_t len;
++	int err;
++
++	if (params) {
++		n = params->n_acl_entries;
++		switch (params->acl_policy) {
++		case NL80211_ACL_POLICY_DENY_UNLESS_LISTED:
++			mode = BRCMF_MACMODE_ALLOW;
++			break;
++		case NL80211_ACL_POLICY_ACCEPT_UNLESS_LISTED:
++			mode = BRCMF_MACMODE_DENY;
++			break;
++		default:
++			return -EINVAL;
++		}
++	}
++
++	/* An empty list means "filtering off" no matter which policy was asked
++	 * for - leaving the mode set with nothing listed would either block
++	 * everyone or be a no-op, depending on the policy, and neither is what
++	 * userspace meant.
++	 */
++	if (!n)
++		mode = BRCMF_MACMODE_DISABLED;
++
++	len = sizeof(*maclist) + n * ETH_ALEN;
++	maclist = kzalloc(len, GFP_KERNEL);
++	if (!maclist)
++		return -ENOMEM;
++
++	maclist->count = cpu_to_le32(n);
++	for (i = 0; i < n; i++)
++		memcpy(maclist->ea[i], params->mac_addrs[i].addr, ETH_ALEN);
++
++	err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SET_MACLIST, maclist, len);
++	kfree(maclist);
++	if (err) {
++		bphy_err(drvr, "SET_MACLIST failed (%d)\n", err);
++		return err;
++	}
++
++	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MACMODE, mode);
++	if (err) {
++		bphy_err(drvr, "SET_MACMODE %u failed (%d)\n", mode, err);
++		return err;
++	}
++
++	brcmf_dbg(TRACE, "MAC ACL: mode %u, %u entries\n", mode, n);
++
++	return 0;
++}
++
++
+ static struct cfg80211_ops brcmf_cfg80211_ops = {
+ 	.add_virtual_intf = brcmf_cfg80211_add_iface,
+ 	.del_virtual_intf = brcmf_cfg80211_del_iface,
+@@ -6167,6 +6280,7 @@ static struct cfg80211_ops brcmf_cfg8021
+ 	.stop_ap = brcmf_cfg80211_stop_ap,
+ 	.change_beacon = brcmf_cfg80211_change_beacon,
+ 	.del_station = brcmf_cfg80211_del_station,
++	.set_mac_acl = brcmf_cfg80211_set_mac_acl,
+ 	.change_station = brcmf_cfg80211_change_station,
+ 	.sched_scan_start = brcmf_cfg80211_sched_scan_start,
+ 	.sched_scan_stop = brcmf_cfg80211_sched_scan_stop,
+@@ -7815,6 +7929,12 @@ static int brcmf_setup_wiphy(struct wiph
+ 	wiphy->max_scan_ssids = WL_NUM_SCAN_MAX;
+ 	wiphy->max_scan_ie_len = BRCMF_SCAN_IE_LEN_MAX;
+ 	wiphy->max_num_pmkids = BRCMF_MAXPMKID;
++	/* Without this cfg80211 refuses to pass an access list down at all, so the
++	 * ACL callback would never be reached. The cap is ours to choose - the
++	 * firmware takes a flat list and 64 is far more than a home AP needs while
++	 * keeping the buffer we allocate for it small.
++	 */
++	wiphy->max_acl_mac_addrs = 64;
+ 
+ 	err = brcmf_setup_ifmodes(wiphy, ifp);
+ 	if (err)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.h
+@@ -65,6 +65,15 @@
+ #define BRCMF_C_GET_BSS_INFO			136
+ #define BRCMF_C_GET_GET_PKTCNTS			137
+ #define BRCMF_C_GET_BANDLIST			140
++/* Firmware-side MAC access list. brcmfmac is FullMAC and nl80211's MAC ACL was
++ * never wired up, so hostapd's macfilter came back "Not supported" and took the
++ * whole AP down with it. The firmware has its own filter reachable through
++ * these two commands, which bypasses nl80211 entirely.
++ */
++#define BRCMF_C_GET_MACLIST			69
++#define BRCMF_C_SET_MACLIST			70
++#define BRCMF_C_GET_MACMODE			105
++#define BRCMF_C_SET_MACMODE			106
+ #define BRCMF_C_SET_SCB_TIMEOUT			158
+ #define BRCMF_C_GET_ASSOCLIST			159
+ #define BRCMF_C_GET_PHYLIST			180
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil_types.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil_types.h
+@@ -599,6 +599,22 @@ struct brcmf_wsec_sae_pwd_le {
+ };
+ 
+ /* Used to get specific STA parameters */
++/* Modes for BRCMF_C_SET_MACMODE. "deny" means the listed addresses are
++ * refused and everything else is let in; "allow" is the inverse.
++ */
++#define BRCMF_MACMODE_DISABLED		0
++#define BRCMF_MACMODE_DENY		1
++#define BRCMF_MACMODE_ALLOW		2
++
++/* Payload for BRCMF_C_SET_MACLIST: a count followed by that many addresses.
++ * Sent as one flat buffer, so the array is declared as a flexible member and
++ * the caller sizes the allocation.
++ */
++struct brcmf_maclist_le {
++	__le32 count;
++	u8 ea[][ETH_ALEN];
++};
++
+ struct brcmf_scb_val_le {
+ 	__le32 val;
+ 	u8 ea[ETH_ALEN];

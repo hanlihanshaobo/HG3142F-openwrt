@@ -1,0 +1,77 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: bcm43684: avoid the TIDs the firmware mishandles
+
+The 43684 firmware moves downlink traffic at line rate for every TID except
+0 and 2, which collapse to ~350 kbit/s. Since TID 0 is what ordinary
+best-effort traffic uses, this capped the whole AP at sub-megabit speeds.
+
+Remap those two values inside their own 802.11 access category (TID 0 -> 3 in
+AC_BE, TID 2 -> 1 in AC_BK), so EDCA parameters and user-visible QoS are
+unchanged. HW-measured on an Archer AX6000 v1: 349 kbit/s -> 288-325 Mbit/s
+with retransmissions dropping from ~60 to 0.
+
+Update (2026-09): the slow TIDs were not the firmware's fault. The driver's
+DHDHDR subframe header was incomplete (fixed by 729); with 729, TID 0 runs
+at 1.26-1.42 Gbit/s without any remap. The remap is kept only for the impl69
+firmware, whose PSM watchdog still trips on TID 0 (730 picks it per firmware).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -817,6 +817,45 @@ static void brcmf_msgbuf_flowring_worker
+ 	}
+ }
+ 
++/* Which TID to stamp into the CWI64 TxPost work item.
++ *
++ * The 43684 firmware moves traffic at line rate for every TID except 0 and 2,
++ * which collapse to ~350 kbit/s. Measured 2026-08-23 on one association
++ * (Galaxy S24, ch149/HE80, iperf3 6 s per run, DSCP-selected TID, shuffled
++ * order with repeats so it is not a warm-up artefact):
++ *
++ *	TID 0 -> 349 kbit/s	TID 4 -> 316 Mbit/s
++ *	TID 1 -> 317 Mbit/s	TID 5 -> 313 Mbit/s
++ *	TID 2 -> 349 kbit/s	TID 6 -> 270 Mbit/s
++ *	TID 3 -> 302 Mbit/s	TID 7 -> 262 Mbit/s
++ *
++ * Everything else was ruled out first: the same link does 14 Mbit/s uplink
++ * while downlink sits at 0.3 Mbit/s, tx_submitted always equals tx_completed
++ * (the host never backlogs or drops), and the ring the frames travel on is
++ * bit-for-bit the same in the fast and slow cases - only this one field
++ * differs. So the stall is in how the firmware treats the TID value itself.
++ *
++ * 802.11-2020 Table 10-1 puts TIDs 0 and 3 in AC_BE and TIDs 1 and 2 in AC_BK,
++ * so swapping within each pair keeps the access category, the EDCA parameters
++ * and therefore the user-visible QoS identical - it only avoids the two values
++ * the firmware mishandles. Frames go out as TID 3 instead of 0; since all BE
++ * traffic is remapped consistently there is no reordering between the two.
++ *
++ * This is a workaround, not an explanation. Why exactly {0,2} are special is
++ * still open - a wrongly encoded field, like item_type was before, is the
++ * likeliest cause.
++ */
++static inline u8 brcmf_msgbuf_cwi_tid(u8 tid)
++{
++	switch (tid) {
++	case 0:
++		return 3;	/* AC_BE, same class */
++	case 2:
++		return 1;	/* AC_BK, same class */
++	default:
++		return tid;
++	}
++}
+ 
+ /* Which priority to pick a flowring by.
+  *
+@@ -1011,7 +1050,8 @@ static void brcmf_msgbuf_txflow(struct b
+ 			struct brcmf_cwi_txpost p = {
+ 				.pktid		= pktid + 1,
+ 				.ifid		= brcmf_flowring_ifidx_get(flow, flowid),
+-				.prio		= skb->priority & 0x07,
++				.prio		= brcmf_msgbuf_cwi_tid(skb->priority &
++								       0x07),
+ 				.flags		= BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3,
+ 				.data_buf_hlen	= skb->len - ETH_HLEN,
+ 				/* physaddr maps from skb->data + dma_offset; the

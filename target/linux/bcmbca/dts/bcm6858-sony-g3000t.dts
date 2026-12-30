@@ -1,0 +1,667 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/*
+ * Sony NSD-G3000T (Broadcom BCM68580 Rev B0 / MARINER / 968580XREF) Device Tree
+ *
+ * Pure-source hardware description verified against stock CFE, Linux 4.1.52
+ * firmware disassembly, and live boot logs:
+ *   - 4x Broadcom Brahma-B53 @ 1500 MHz, spin-table @ 0xfff8
+ *   - 512 MiB DDR3, 256 MiB Winbond W29N02GV SLC NAND (BCH-4, 19 MTD parts)
+ *   - CRITICAL external HW watchdog on GPIO 2 (toggle every <= 4 s) + SoC WDT 0xff802780
+ *   - 4x LAN: eth0..eth2 (1G QEGPHY MDIO 1..3), eth3 (10G BCM84891L MDIO 0x1e,
+ *     Merlin Dual SerDes 0 Lane 1 XFI, GPIO 55 HIGH, MDI pair-swap) + pon0 XGS-PON
+ *   - USB 3.0 xHCI + 2x EHCI/OHCI (internal BCM20703A2 Bluetooth on OHCI0)
+ *   - PCIe Gen2 Rev 3.20 RC0 (x2) & RC2 (x1)
+ */
+
+/dts-v1/;
+/memreserve/ 0x00000000 0x00020000;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/phy/phy.h>
+#include "broadcom/bcmbca/bcm6858.dtsi"
+
+/ {
+	model = "Sony NSD-G3000T (10G)";
+	compatible = "sony,nsd-g3000t", "brcm,bcm96858", "brcm,bcm6858", "brcm,bcmbca";
+
+	/delete-node/ psci;
+
+	aliases {
+		serial0 = &uart0;
+		hsuart0 = &hsuart0;
+		watchdog0 = &gpio_wdt;
+		watchdog1 = &soc_wdt;
+		/*
+		 * Stock Sony NSD-G3000T POW1 is hardwired to the power rail and
+		 * M_G1 (GPIO 13, green:mode) stays steady green from boot without
+		 * blinking; omit led-boot so diag.sh does not blink M_G1.
+		 */
+		led-failsafe = &led_alarm;
+		led-running = &led_mode_g;
+		led-upgrade = &led_line;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		rootdisk = <&ubi_rootdisk>;
+		bootargs = "earlycon=bcm63xx_uart,mmio,0xff800640,115200n8 console=ttyS0,115200n8 ubi.block=0,owrt rootwait";
+	};
+
+	/*
+	 * Fallback 512 MiB; custom U-Boot detects live DRAM size from BCM68580
+	 * MEMC_GLB_GCFG (0x80180004) and updates /memory@0 via fdt_fixup_memory_banks()
+	 * plus PCIe dma-ranges / brcm,scb-sizes via ft_board_setup() so hardware-upgraded
+	 * 1 GiB / 2 GiB boards work with the exact same firmware image.
+	 */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* CFE spin-table release page & early boot scratch (128 KiB) */
+		cfe-stub@0 {
+			reg = <0x0 0x0 0x0 0x20000>;
+			no-map;
+		};
+
+		/* 64 MiB naturally aligned FPM DDR packet pool */
+		rdp_fpm: fpm {
+			size = <0x0 0x04000000>;
+			alignment = <0x0 0x04000000>;
+			alloc-ranges = <0x0 0x10000000 0x0 0x10000000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * CRITICAL: Sony NSD-G3000T external hardware watchdog IC on GPIO 2
+	 * (pinmux func 5). Starvation forces a hard board power-on reset.
+	 * Stock kernel toggles every 4.0 s; hw_margin_ms=4000 pings every 2 s.
+	 */
+	gpio_wdt: gpio-watchdog {
+		compatible = "linux,wdt-gpio";
+		gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+		hw_algo = "toggle";
+		hw_margin_ms = <4000>;
+		always-running;
+	};
+
+	/* BCM68580 TIMER SoftRst register at 0xff80278c (bit 0) */
+	reboot {
+		compatible = "syscon-reboot";
+		regmap = <&reset_ctrl>;
+		offset = <0x4>;
+		mask = <1>;
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		led_line: line {
+			label = "green:line";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WAN_ONLINE;
+			gpios = <&gpio0 12 GPIO_ACTIVE_LOW>;
+		};
+
+		led_alarm: alarm {
+			label = "red:alarm";
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_ALARM;
+			gpios = <&gpio0 15 GPIO_ACTIVE_LOW>;
+		};
+
+		led_wan: wan {
+			label = "green:wan";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WAN;
+			gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
+		};
+
+		led_mode_g: mode-green {
+			label = "green:mode";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
+			default-state = "on";
+		};
+
+		led_mode_r: mode-red {
+			label = "red:mode";
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_FAULT;
+			gpios = <&gpio0 14 GPIO_ACTIVE_LOW>;
+		};
+
+		led_ble: ble {
+			label = "blue:ble";
+			color = <LED_COLOR_ID_BLUE>;
+			function = LED_FUNCTION_BLUETOOTH;
+			gpios = <&gpio0 6 GPIO_ACTIVE_LOW>;
+		};
+
+		led_smarthome: smarthome {
+			label = "green:smarthome";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_INDICATOR;
+			gpios = <&gpio0 7 GPIO_ACTIVE_LOW>;
+		};
+
+		led_wps: wps {
+			label = "green:wps";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_WPS;
+			gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
+		};
+
+		/* 10GBASE-T RJ45 port (eth3) LEDs wired to SoC GPIO 80/81 (active-high) */
+		led_lan10g_g: lan10g-green {
+			label = "green:lan10g";
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_LAN;
+			gpios = <&gpio2 17 GPIO_ACTIVE_HIGH>; /* GPIO 81: left green (Link) */
+			default-state = "off";
+		};
+
+		led_lan10g_a: lan10g-amber {
+			label = "amber:lan10g";
+			color = <LED_COLOR_ID_AMBER>;
+			function = LED_FUNCTION_LAN;
+			gpios = <&gpio2 16 GPIO_ACTIVE_HIGH>; /* GPIO 80: right amber (Link+Act) */
+			default-state = "off";
+		};
+	};
+
+	gpio-keys-polled {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio1 22 GPIO_ACTIVE_LOW>; /* GPIO 54 */
+		};
+
+		wps {
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&gpio1 21 GPIO_ACTIVE_LOW>; /* GPIO 53 */
+		};
+
+		rfkill {
+			label = "rfkill";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio1 8 GPIO_ACTIVE_LOW>; /* GPIO 40 */
+		};
+	};
+
+	xrdp_enet: ethernet@82d00000 {
+		compatible = "brcm,bcm6858-xrdp-enet";
+		reg = <0x0 0x80138000 0x0 0x006000>,  /* lport: XLMAC/MIB/CTRL/SRDS/MDIO/MAB */
+		      <0x0 0x80170000 0x0 0x004000>,  /* wan-bbh: BBH_TX_WAN + BBH_RX_WAN */
+		      <0x0 0x82200000 0x0 0x020000>,  /* rnr-mem0: Core 0 DMEM/IMEM/CNTXT */
+		      <0x0 0x82280000 0x0 0x010000>,  /* rnr-regs0: Quad 0 regs & RNR_QUAD0 */
+		      <0x0 0x82600000 0x0 0x080000>,  /* psram: 512 KiB SBPM PSRAM (Normal-NC) */
+		      <0x0 0x82a00000 0x0 0x001000>,  /* fpm: DDR packet pool allocator */
+		      <0x0 0x82d00000 0x0 0x030000>,  /* xrdp: BBH[0..7]/DSPTCHR/UBUS/XLIF/SBPM/DMA */
+		      <0x0 0xff800500 0x0 0x000060>;  /* gpio: GPIO/pinmux controller */
+		reg-names = "lport", "wan-bbh", "rnr-mem0", "rnr-regs0",
+			    "psram", "fpm", "xrdp", "gpio";
+		memory-region = <&rdp_fpm>;
+		interrupts = <GIC_SPI 128 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 129 IRQ_TYPE_LEVEL_HIGH>;
+		status = "okay";
+
+		mdio {
+			compatible = "brcm,bcm6858-lport-mdio";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			phy_qegphy1: ethernet-phy@1 {
+				reg = <1>;
+			};
+
+			phy_qegphy2: ethernet-phy@2 {
+				reg = <2>;
+			};
+
+			phy_qegphy3: ethernet-phy@3 {
+				reg = <3>;
+			};
+		};
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* LPORT 0 -> BBH 4 (EMAC_0 <-> EMAC_4 swapped!) */
+			port@0 {
+				reg = <0>;
+				label = "eth0";
+				phy-handle = <&phy_qegphy1>;
+				phy-mode = "gmii";
+				nvmem-cells = <&base_mac 0>;
+				nvmem-cell-names = "mac-address";
+			};
+
+			/* LPORT 1 -> BBH 1 */
+			port@1 {
+				reg = <1>;
+				label = "eth1";
+				phy-handle = <&phy_qegphy2>;
+				phy-mode = "gmii";
+				nvmem-cells = <&base_mac 1>;
+				nvmem-cell-names = "mac-address";
+			};
+
+			/* LPORT 2 -> BBH 2 */
+			port@2 {
+				reg = <2>;
+				label = "eth2";
+				phy-handle = <&phy_qegphy3>;
+				phy-mode = "gmii";
+				nvmem-cells = <&base_mac 2>;
+				nvmem-cell-names = "mac-address";
+			};
+
+			/* LPORT 4 -> BBH 0 (SWAPPED!), 10G BCM84891L B0 @ C45 MDIO 0x1e */
+			port@4 {
+				reg = <4>;
+				label = "eth3";
+				phy-mode = "10gbase-r";
+				brcm,mdi-pair-swap;
+				nvmem-cells = <&base_mac 3>;
+				nvmem-cell-names = "mac-address";
+			};
+		};
+	};
+
+	rnr_offload: runner-offload@82e50000 {
+		compatible = "brcm,bcm6858-rnr-offload", "brcm,bcm6858-natc";
+		reg = <0x0 0x82e50000 0x0 0x001000>,  /* natc */
+		      <0x0 0x82100000 0x0 0x020000>,  /* qm */
+		      <0x0 0x82a00000 0x0 0x001000>,  /* fpm */
+		      <0x0 0x82e48000 0x0 0x005000>,  /* cnpl (14 KiB SRAM) */
+		      <0x0 0x82e00000 0x0 0x005000>,  /* tcam (1024x256b, ctrl +0x2000) */
+		      <0x0 0x82e20000 0x0 0x020000>,  /* hash (6144 RAM + 64 CAM) */
+		      <0x0 0x82d2c000 0x0 0x001000>,  /* sbpm */
+		      <0x0 0x82280000 0x0 0x310000>,  /* rnr_regs (4 Quads, 16 cores) */
+		      <0x0 0x82220000 0x0 0x360000>;  /* rnr_workers (Cores 1..15) */
+		reg-names = "natc", "qm", "fpm", "cnpl", "tcam", "hash",
+			    "sbpm", "rnr_regs", "rnr_workers";
+		status = "okay";
+	};
+
+	pon_ctrl: pon@80144000 {
+		compatible = "brcm,bcm6858-pon";
+		reg = <0x0 0x80144000 0x0 0x001000>,  /* wan_top (NGPON_GBOX +0x14, OSR +0xb0) */
+		      <0x0 0x80170000 0x0 0x002000>,  /* bbh_tx_wan */
+		      <0x0 0x80172000 0x0 0x002000>,  /* bbh_rx_wan */
+		      <0x0 0x80148000 0x0 0x008000>,  /* gpon_tx */
+		      <0x0 0x80150000 0x0 0x00a000>,  /* gpon_rx (+0x8000 stride) */
+		      <0x0 0x80160000 0x0 0x00e000>,  /* ngpon (RX +0x0, TX +0x8000) */
+		      <0x0 0x80140000 0x0 0x004000>;  /* epon_top */
+		reg-names = "wan_top", "bbh_tx_wan", "bbh_rx_wan",
+			    "gpon_tx", "gpon_rx", "ngpon", "epon_top";
+		interrupts = <GIC_SPI 98 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 99 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 88 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 87 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 86 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "gpon_tx", "gpon_rx", "ngpon_tx_0",
+				  "ngpon_tx_1", "ngpon_rx";
+		i2c-bus = <&i2c0>;
+		brcm,sfp-mode;
+		brcm,bob-addr = <0x51>;
+		mod-def0-gpios = <&gpio1 25 GPIO_ACTIVE_LOW>;    /* GPIO 57 SFP+ detect */
+		tx-pwr-down-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;  /* GPIO 32 Optical TX PwrDn */
+		tx-power-gpios = <&gpio1 20 GPIO_ACTIVE_LOW>;    /* GPIO 52 PON TX Enable */
+		los-gpios = <&gpio1 17 GPIO_ACTIVE_HIGH>;        /* GPIO 49 WAN SD (0=dark, 1=SD) */
+		brcm,rogue-pin = <56>;
+		brcm,rogue-func = <2>;                           /* GPIO 56 HW Rogue ONU */
+		brcm,lbe-active-low;
+		nvmem-cells = <&epon_mac 0>, <&gpon_sn>, <&device_sn>,
+			      <&board_id>, <&bcm_scratchpad>;
+		nvmem-cell-names = "epon_mac", "gpon_sn", "device_sn",
+				   "board_id", "scratchpad";
+		status = "okay";
+	};
+
+	bcm6858_sys: sys {
+		compatible = "brcm,bcm6858-sys";
+		interrupts = <GIC_SPI 29 IRQ_TYPE_LEVEL_HIGH>;
+		status = "okay";
+	};
+
+	/* USB 3.0 / 2.0 Host Controllers (powered via PMC 0x010a + UBUS4 master 4) */
+	usb_phy: usb-phy@8000c200 {
+		compatible = "brcm,bcm4908-usb-phy";
+		reg = <0x0 0x8000c200 0x0 0x100>,
+		      <0x0 0x8000d940 0x0 0x6c0>;
+		reg-names = "ctrl", "xhci_ec";
+		clocks = <&periph_clk>, <&periph_clk>, <&periph_clk>;
+		clock-names = "sw_usb", "sw_usb3", "usb0_freerun";
+		dr_mode = "host";
+		brcm,ioc = <1>;
+		brcm,ipp = <1>;
+		brcm,has-xhci;
+		brcm,has-eohci;
+		#phy-cells = <1>;
+		status = "okay";
+	};
+
+	ehci0: usb@8000c300 {
+		compatible = "generic-ehci";
+		reg = <0x0 0x8000c300 0x0 0x100>;
+		interrupts = <GIC_SPI 125 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&usb_phy PHY_TYPE_USB2>;
+		status = "okay";
+	};
+
+	ohci0: usb@8000c400 {
+		compatible = "generic-ohci";
+		reg = <0x0 0x8000c400 0x0 0x100>;
+		interrupts = <GIC_SPI 124 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&usb_phy PHY_TYPE_USB2>;
+		status = "okay";
+	};
+
+	ehci1: usb@8000c500 {
+		compatible = "generic-ehci";
+		reg = <0x0 0x8000c500 0x0 0x100>;
+		interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&usb_phy PHY_TYPE_USB2>;
+		status = "okay";
+	};
+
+	ohci1: usb@8000c600 {
+		compatible = "generic-ohci";
+		reg = <0x0 0x8000c600 0x0 0x100>;
+		interrupts = <GIC_SPI 122 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&usb_phy PHY_TYPE_USB2>;
+		status = "okay";
+	};
+
+	xhci: usb@8000d000 {
+		compatible = "generic-xhci";
+		reg = <0x0 0x8000d000 0x0 0x8c8>;
+		interrupts = <GIC_SPI 121 IRQ_TYPE_LEVEL_HIGH>;
+		phys = <&usb_phy PHY_TYPE_USB3>;
+		status = "okay";
+	};
+
+	/* PCIe Gen2 Rev 3.20 RC0 (x2 -> wl0 BCM43684B0 5GHz) & RC2 (x1 -> wl1 BCM43684B0 2.4GHz) */
+	pcie0: pcie@80040000 {
+		compatible = "brcm,bcm6858-pcie";
+		device_type = "pci";
+		reg = <0x0 0x80040000 0x0 0xa000>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		linux,pci-domain = <0>;
+		bus-range = <0x00 0xff>;
+		max-link-speed = <2>;
+		num-lanes = <2>;
+		brcm,clkreq-mode = "safe";
+		msi-controller;
+		msi-parent = <&pcie0>;
+		interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "pcie", "msi";
+		ranges = <0x02000000 0x0 0xc0000000 0x0 0xc0000000 0x0 0x10000000>;
+		dma-ranges = <0x42000000 0x0 0x00000000 0x0 0x00000000 0x0 0x20000000>;
+		brcm,scb-sizes = <0x0 0x20000000>;
+		status = "okay";
+	};
+
+	pcie2: pcie@80060000 {
+		compatible = "brcm,bcm6858-pcie";
+		device_type = "pci";
+		reg = <0x0 0x80060000 0x0 0xa000>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		/* Domain 1 matches stock wl1 (0001:01:00.0) and NVRAM devpath1=pcie/1/1/ */
+		linux,pci-domain = <1>;
+		bus-range = <0x00 0xff>;
+		max-link-speed = <2>;
+		num-lanes = <1>;
+		brcm,clkreq-mode = "safe";
+		msi-controller;
+		msi-parent = <&pcie2>;
+		interrupts = <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "pcie", "msi";
+		ranges = <0x02000000 0x0 0xe0000000 0x0 0xe0000000 0x0 0x10000000>;
+		dma-ranges = <0x42000000 0x0 0x00000000 0x0 0x00000000 0x0 0x20000000>;
+		brcm,scb-sizes = <0x0 0x20000000>;
+		status = "okay";
+	};
+};
+
+/* Override upstream bcm6858.dtsi PSCI -> CFE spin-table @ 0xfff8 */
+&B53_0 {
+	enable-method = "spin-table";
+	cpu-release-addr = <0x0 0xfff8>;
+};
+
+&B53_1 {
+	enable-method = "spin-table";
+	cpu-release-addr = <0x0 0xfff8>;
+};
+
+&B53_2 {
+	enable-method = "spin-table";
+	cpu-release-addr = <0x0 0xfff8>;
+};
+
+&B53_3 {
+	enable-method = "spin-table";
+	cpu-release-addr = <0x0 0xfff8>;
+};
+
+&gic {
+	#address-cells = <0>;
+};
+
+&clocks {
+	refclk50mhz: refclk50mhz {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <50000000>;
+	};
+};
+
+/* Disable inherited BCM4908 timer-mfd@400 and unused PrimeCell PL081 DMA */
+&{/bus@ff800000/timer-mfd@400} {
+	status = "disabled";
+};
+
+&pl081_dma {
+	status = "disabled";
+};
+
+&{/bus@ff800000} {
+	/* High-Speed UART (0xff858400, GIC SPI 93, GPIO 16/17 func 2 -> ZGM130S Z-Wave 700) */
+	hsuart0: serial@58400 {
+		compatible = "brcm,bcm6858-hs-uart";
+		reg = <0x58400 0x200>;
+		interrupts = <GIC_SPI 93 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&refclk50mhz>;
+		reset-gpios = <&gpio0 18 GPIO_ACTIVE_LOW>;
+		status = "okay";
+	};
+
+	/* I2C bus 0 (0xff85a800, GPIO 26 SCL / 25 SDA -> SFP+ 0x50/0x51) */
+	i2c0: i2c@5a800 {
+		compatible = "brcm,brcmper-i2c";
+		reg = <0x5a800 0x58>;
+		clock-frequency = <97500>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+	};
+
+	/* I2C bus 1 (0xff802100, GPIO 23 SCL / 24 SDA) */
+	i2c1: i2c@2100 {
+		compatible = "brcm,brcmper-i2c";
+		reg = <0x2100 0x58>;
+		clock-frequency = <97500>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+	};
+
+	/* SoC MMIO Watchdog (50 MHz periph timer, compatible with bcm7038_wdt) */
+	soc_wdt: watchdog@2780 {
+		compatible = "brcm,bcm7038-wdt";
+		reg = <0x2780 0x8>;
+		clocks = <&refclk50mhz>;
+		status = "okay";
+	};
+
+	/* BCM68580 TIMER reset block (0xff802788 ResetStatus, 0xff80278c SoftRst) */
+	reset_ctrl: syscon@2788 {
+		compatible = "syscon";
+		reg = <0x2788 0x8>;
+	};
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+&gpio1 {
+	status = "okay";
+};
+
+&gpio2 {
+	status = "okay";
+};
+
+&gpio3 {
+	status = "okay";
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&nand_controller {
+	interrupts = <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-names = "nand_ctlrdy";
+	brcm,wp-not-connected;
+	status = "okay";
+
+	nandcs: nand@0 {
+		compatible = "brcm,nandcs";
+		reg = <0>;
+		nand-ecc-mode = "hw";
+		nand-on-flash-bbt;
+		brcm,nand-ecc-use-strap;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/*
+			 * TEWA-1108V-style unified SLC NAND layout (256 MiB stock W29N02GV;
+			 * U-Boot ft_board_setup() dynamically expands 'image' and relocates
+			 * 'reserved_bbt' to the end of flash on 512 MiB / 1 GiB upgrades):
+			 *   mtd0..mtd2 : immutable Stage-1/flash_map/Stage-2 U-Boot chain (7.625 MiB)
+			 *   mtd3       : dedicated read-only "factory" UBI (16 MiB, extracted hardware blobs)
+			 *   mtd4       : unified OpenWrt UBI "image" (218.25 / 474.25 / 986.25 MiB)
+			 *   mtd5       : immutable on-flash NAND BBT (14.125 MiB at end of chip)
+			 */
+			partition@0 {
+				label = "cferom";
+				reg = <0x00000000 0x00200000>;
+				read-only;
+			};
+
+			partition@200000 {
+				label = "flash_map";
+				reg = <0x00200000 0x000a0000>;
+				read-only;
+			};
+
+			partition@2a0000 {
+				label = "cferam1";
+				reg = <0x002a0000 0x00500000>;
+				read-only;
+			};
+
+			partition@7a0000 {
+				label = "factory";
+				reg = <0x007a0000 0x01000000>;
+				read-only;
+			};
+
+			ubi_partition: partition@17a0000 {
+				label = "image";
+				reg = <0x017a0000 0x0da40000>;
+				compatible = "linux,ubi";
+
+				volumes {
+					ubi_rootdisk: ubi-volume-owrt {
+						volname = "owrt";
+					};
+
+					ubi_factory: ubi-volume-factory {
+						volname = "factory";
+
+						nvmem-layout {
+							compatible = "fixed-layout";
+							#address-cells = <1>;
+							#size-cells = <1>;
+
+							factory_header: header@0 {
+								reg = <0x0000 0x0100>;
+							};
+
+							base_mac: mac-address@1000 {
+								compatible = "mac-base";
+								reg = <0x1000 0x0006>;
+								#nvmem-cell-cells = <1>;
+							};
+
+							epon_mac: mac-address@1010 {
+								compatible = "mac-base";
+								reg = <0x1010 0x0006>;
+								#nvmem-cell-cells = <1>;
+							};
+
+							gpon_sn: gpon-serial@1020 {
+								reg = <0x1020 0x0010>;
+							};
+
+							device_sn: device-serial@1030 {
+								reg = <0x1030 0x0020>;
+							};
+
+							board_id: board-id@1070 {
+								reg = <0x1070 0x0020>;
+							};
+
+							bcm_scratchpad: bcm-scratchpad@6000 {
+								reg = <0x6000 0x2000>;
+							};
+						};
+					};
+				};
+			};
+
+			partition@f1e0000 {
+				label = "reserved_bbt";
+				reg = <0x0f1e0000 0x00e20000>;
+				read-only;
+			};
+		};
+	};
+};

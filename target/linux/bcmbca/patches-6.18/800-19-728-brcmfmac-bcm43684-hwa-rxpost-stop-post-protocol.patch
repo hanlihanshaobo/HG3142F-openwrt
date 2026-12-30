@@ -1,0 +1,213 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: follow the HWA RxPost stop/post protocol
+
+With the HWA datapath (patch 725) the firmware drives RxPost through
+WLC_E_HWA_EVENT: STOP_REFILL, STOP, POST and REINIT. Our handler only
+rang the HWA doorbell - wr=0 on STOP, the current write index on
+POST/REINIT - and otherwise left the ring and its buffers alone.
+
+Broadcom's DHD (impl87 dhd_msgbuf.c, dhd_prot_process_hwa_event and
+dhd_prot_rxpost_reclaim) does much more:
+  STOP_REFILL  stop posting new RX buffers;
+  STOP         stop posting, free the buffers of every RxPost item the HWA
+               has not fetched yet, reset the ring (RD = WR = 0, also in the
+               DMA index array) and ring the doorbell with wr = 0 - the
+               buffers the HWA already holds come back as zero-length RX
+               completions;
+  POST/REINIT  post fresh buffers from index 0 and ring the doorbell.
+
+Measured 2026-09-25 with TP-Link's release_airiq firmware in HWA mode:
+TX works (the client gets EAPOL M1), but no received frame reaches the
+host - the RX completions carry packet ids the host does not have in use
+("Invalid packet id N (not in use)", phy0-ap0 rx_packets 0), and the
+dongle console shows the HWA reclaiming its buffers in cycles. After a
+STOP the HWA's ring context is empty; being told "wr = 512" on the next
+POST it fetched the stale items, whose buffers had already come back and
+been freed, and completed received frames into them - frames dropped,
+and DMA into freed memory.
+
+Do what DHD does. The buffer side (stop flag, reclaim, refill) lives in
+msgbuf.c, the ring indices and doorbell in pcie.c.
+
+Any other reason (impl87 adds 4 = WLC_E_HWA_DHD_DUMP) is logged and
+ignored instead of falling through to the POST path.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -242,6 +242,9 @@ struct brcmf_msgbuf_work_item {
+ struct brcmf_msgbuf {
+ 	struct brcmf_pub *drvr;
+ 	bool bca_ipc;			/* BCM43684 BCA PCIE-IPC: CWI64 items + DHDHDR */
++	/* HWA told us to stop posting RX buffers (task #88, see
++	 * brcmf_msgbuf_hwa_rxpost_stop()) */
++	bool rxpost_stop;
+ 
+ 	struct brcmf_commonring **commonrings;
+ 	struct brcmf_commonring **flowrings;
+@@ -552,6 +555,72 @@ struct msgbuf_ring_config_req {
+  * its default and starts delivering. Mirrors stock
+  * dhd_msgbuf_ring_config_d2h_soft_doorbell (impl51 dhd_msgbuf.c l.8335); ring_id
+  * 2/3/4 = D2H CONTROL/TX/RX_COMPLETE (fw global ring numbering, bcmpcie.h). */
++/* HWA RxPost protocol (task #88), as Broadcom's DHD runs it
++ * (dhd_prot_process_hwa_event, dhd_prot_rxpost_reclaim):
++ *  WLC_E_HWA_RX_STOP_REFILL - stop posting, keep what is posted;
++ *  WLC_E_HWA_RX_STOP        - stop posting, take back every RxPost item the
++ *                             HWA has not fetched yet and empty the ring; the
++ *                             buffers the HWA already holds come back as
++ *                             zero-length RX completions;
++ *  WLC_E_HWA_RX_POST/REINIT - post fresh buffers, starting from index 0.
++ * Without it the HWA, whose ring context was reset, was later told "wr=N" and
++ * fetched stale items whose buffers had already been returned and freed: RX
++ * completions then carried pktids we no longer owned (every frame dropped) and
++ * the HWA wrote received frames into freed memory.
++ * The bus layer resets the ring indices in the index array and rings the HWA
++ * doorbell; these two only look after the buffers.
++ */
++static void brcmf_msgbuf_rxbuf_data_fill(struct brcmf_msgbuf *msgbuf);
++
++void brcmf_msgbuf_hwa_rxpost_stop(struct brcmf_pub *drvr, bool reclaim)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++	struct brcmf_commonring *commonring;
++	struct sk_buff *skb;
++	u32 reclaimed = 0;
++	u16 rd, wr;
++
++	msgbuf->rxpost_stop = true;
++	if (!reclaim)
++		return;
++
++	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
++	brcmf_commonring_lock(commonring);
++	if (commonring->cr_update_rptr)
++		commonring->cr_update_rptr(commonring->cr_ctx);
++	rd = commonring->r_ptr;
++	wr = commonring->w_ptr;
++	while (rd != wr) {
++		/* CWI32 RxPost item: word0 = host_pktid */
++		__le32 *item = commonring->buf_addr + rd * commonring->item_len;
++
++		skb = brcmf_msgbuf_get_pktid(drvr->bus_if->dev, msgbuf->rx_pktids,
++					     le32_to_cpu(item[0]));
++		if (skb)
++			brcmu_pkt_buf_free_skb(skb);
++		reclaimed++;
++		if (++rd == commonring->depth)
++			rd = 0;
++	}
++	commonring->r_ptr = 0;
++	commonring->w_ptr = 0;
++	commonring->f_ptr = 0;
++	commonring->was_full = false;
++	brcmf_commonring_unlock(commonring);
++
++	msgbuf->rxbufpost -= min(reclaimed, msgbuf->rxbufpost);
++	brcmf_dbg(MSGBUF, "HWA RxPost stop: reclaimed %u items, %u still posted\n",
++		  reclaimed, msgbuf->rxbufpost);
++}
++
++void brcmf_msgbuf_hwa_rxpost_start(struct brcmf_pub *drvr)
++{
++	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
++
++	msgbuf->rxpost_stop = false;
++	brcmf_msgbuf_rxbuf_data_fill(msgbuf);
++}
++
+ void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr)
+ {
+ 	static const u16 d2h_rings[] = {
+@@ -1376,6 +1445,8 @@ brcmf_msgbuf_rxbuf_data_fill(struct brcm
+ 	u32 fillbufs;
+ 	u32 retcount;
+ 
++	if (msgbuf->rxpost_stop)
++		return;
+ 	if (msgbuf->rxbufpost >= msgbuf->max_rxbufpost)
+ 		return;
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+@@ -30,6 +30,8 @@ struct msgbuf_buf_addr {
+ 
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev);
+ void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr);
++void brcmf_msgbuf_hwa_rxpost_stop(struct brcmf_pub *drvr, bool reclaim);
++void brcmf_msgbuf_hwa_rxpost_start(struct brcmf_pub *drvr);
+ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid);
+ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr);
+ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr);
+@@ -40,6 +42,9 @@ static inline int brcmf_proto_msgbuf_att
+ }
+ static inline void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr) {}
+ static inline void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr) {}
++static inline void brcmf_msgbuf_hwa_rxpost_stop(struct brcmf_pub *drvr,
++						bool reclaim) {}
++static inline void brcmf_msgbuf_hwa_rxpost_start(struct brcmf_pub *drvr) {}
+ #endif
+ 
+ #endif /* BRCMFMAC_MSGBUF_H */
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -2606,9 +2606,11 @@ static int brcmf_pcie_reset(struct devic
+  * the RxPost ring just because we ring the doorbell - it runs a STOP->POST
+  * handshake over WLC_E_HWA_EVENT and only reads RxPost after it has told the
+  * host to (re)post. GPL dhd_msgbuf.c dhd_prot_process_hwa_event l.9062 +
+- * dhd_prot_rxpost_upd l.8883. We keep the initial RX buffers posted and just
+- * replay the DB1_2 doorbell the fw is waiting for: wr=0 on STOP (HWA reset its
+- * ring context), the current write index on POST/REINIT (re-read the buffers).
++ * dhd_prot_rxpost_upd l.8883. On STOP the unfetched RxPost items are taken
++ * back and the ring is emptied, on POST/REINIT fresh buffers are posted from
++ * index 0 (brcmf_msgbuf_hwa_rxpost_stop/start); each step ends with the DB1_2
++ * doorbell the fw is waiting for: wr=0 on STOP, the new write index on
++ * POST/REINIT.
+  * Value = (wr << INDEX_VAL_SHIFT=16) | (DMA_TYPE_HWA_RXPOST=5 << DMA_TYPE_SHIFT=4). */
+ /* 40 * 500 ms = 20 s: covers the whole bring-up window (wl up / hostapd start).
+  * Each try is one control message and a refusal is only logged, so the
+@@ -2684,18 +2686,40 @@ static void brcmf_pcie_hwa_rxpost_event(
+ 	 * The console is a 115200 serial line with "ignore_loglevel" - one printk
+ 	 * blocks the thread for ~17 ms, which at that rate eats all throughput.
+ 	 * Hence dev_*_ratelimited/brcmf_dbg instead of brcmf_err. */
++	/* The protocol is DHD's dhd_prot_process_hwa_event(); the buffer side
++	 * lives in msgbuf.c, see brcmf_msgbuf_hwa_rxpost_stop(). */
+ 	switch (reason) {
+ 	case BRCMF_HWA_RX_STOP_REFILL:
+-		/* Stock only sets prot->rxpost_stop = TRUE here (no doorbell).
+-		 * Ringing DB1_2 with wr=0 told the HWA the ring was empty - wrong. */
+-		dev_warn_ratelimited(dev, "HWA-RXPOST STOP_REFILL (no doorbell)\n");
++		/* Keep what is posted, post nothing new, no doorbell. */
++		brcmf_msgbuf_hwa_rxpost_stop(bus_if->drvr, false);
++		dev_info_ratelimited(dev, "HWA-RXPOST STOP_REFILL\n");
+ 		return;
+ 	case BRCMF_HWA_RX_STOP:
++		/* Take back the items the HWA has not fetched, empty the ring,
++		 * publish RD = WR = 0 in the index array, then tell the HWA
++		 * wr = 0 (DHD dhd_prot_rxpost_reclaim + dhd_prot_rxpost_upd). */
++		brcmf_msgbuf_hwa_rxpost_stop(bus_if->drvr, true);
++		devinfo->write_ptr(devinfo, rxp->w_idx_addr, 0);
++		devinfo->write_ptr(devinfo, rxp->r_idx_addr, 0);
+ 		wr = 0;
++		dev_info_ratelimited(dev, "HWA-RXPOST STOP: ring reclaimed\n");
+ 		break;
+-	default: /* BRCMF_HWA_RX_POST / BRCMF_HWA_RX_REINIT */
++	case BRCMF_HWA_RX_POST:
++	case BRCMF_HWA_RX_REINIT:
++		/* Post fresh buffers from index 0. The fill rings DB1_2 itself;
++		 * ring it again below with the final WR in case nothing was
++		 * posted, as dhd_prot_rxpost_upd() does. */
++		brcmf_msgbuf_hwa_rxpost_start(bus_if->drvr);
+ 		wr = rxp->commonring.w_ptr;
++		dev_info_ratelimited(dev, "HWA-RXPOST %s: wr=%u\n",
++				     reason == BRCMF_HWA_RX_POST ? "POST" : "REINIT",
++				     wr);
+ 		break;
++	default:
++		/* e.g. 4 = WLC_E_HWA_DHD_DUMP (impl87 bcmevent.h), a request to
++		 * dump host state. Not an RxPost transition: leave the ring be. */
++		dev_warn_ratelimited(dev, "HWA event reason %u ignored\n", reason);
++		return;
+ 	}
+ 	brcmf_pcie_write_reg32(devinfo, BRCMF_PCIE_PCIE2REG_H2D_DB1_2,
+ 			       ((u32)wr << 16) | (5 << 4));

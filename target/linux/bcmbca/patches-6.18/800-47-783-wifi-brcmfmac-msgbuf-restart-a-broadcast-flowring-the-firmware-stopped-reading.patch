@@ -1,0 +1,171 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: restart a broadcast flowring the firmware stopped reading
+
+The broadcast flowring of an access point belongs to no station, so no station
+leaving ever deletes it. When the firmware stops reading it, ARP requests and
+every other broadcast of that BSS are lost until a reboot, even with the
+interface no longer stopped by the ring.
+
+With frames out and no TX status for bcmc_stall_ms (5 s by default, 0 is off),
+the ring is deleted the way a station's ring is, and the next broadcast opens a
+new one. At most once a minute per radio. The frames still out are handled as
+those of any deleted flowring.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
+@@ -29,6 +29,8 @@ struct brcmf_flowring_ring {
+ 	bool tail_drop;
+ 	u32 tail_dropped;
+ 	unsigned long last_dequeue;
++	unsigned long tx_progress;
++	bool restart;
+ 	enum ring_status status;
+ 	struct sk_buff_head skblist;
+ 	/* Host-side TX accounting, per ring and therefore per station.
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -95,6 +95,18 @@
+ #define BRCMF_MSGBUF_RECLAIM_QUARANTINE		(5 * 60 * HZ)
+ #define BRCMF_MSGBUF_RECLAIM_INTERVAL		HZ
+ 
++/* The broadcast flowring of an access point belongs to no station, so nothing
++ * ever deletes it. When the firmware stops reading it, every broadcast to that
++ * BSS is lost until a reboot. With frames out and no TX status for this long the
++ * ring is deleted, and the next broadcast opens a new one. 0 = never.
++ */
++static uint brcmf_bcmc_stall_ms = 5000;
++module_param_named(bcmc_stall_ms, brcmf_bcmc_stall_ms, uint, 0644);
++MODULE_PARM_DESC(bcmc_stall_ms,
++		 "Restart a broadcast flowring with frames out and no TX status for this long (ms), 0 = never");
++
++#define BRCMF_MSGBUF_BCMC_RESTART_INTERVAL	(60 * HZ)
++
+ /*
+  * Frames still out when their flowring went away. brcmf_msgbuf_delete_flowring()
+  * waits up to 100 ms for their TX status and then gives up on them; the
+@@ -344,6 +356,9 @@ struct brcmf_msgbuf {
+ 	u64 tx_no_pktid;	/* pktid pool exhausted */
+ 	u64 tx_ring_full;	/* a station's ring did not drain -> frame dropped */
+ 	unsigned long stall_check_next;
++	struct work_struct bcmc_restart_work;
++	unsigned long bcmc_restart_next;
++	u64 bcmc_restarts;
+ 	u64 rx_completed;	/* RxCompletions received */
+ 	/* frames of deleted flowrings, see brcmf_tx_orphan_ms */
+ 	u16 *flowring_gen;	/* bumped when a flowring is deleted */
+@@ -1278,7 +1293,8 @@ static void brcmf_msgbuf_txflow(struct b
+ 			tx_msghdr->metadata_buf_addr.high_addr = 0;
+ 			tx_msghdr->metadata_buf_addr.low_addr = 0;
+ 		}
+-		atomic_inc(&commonring->outstanding_tx);
++		if (atomic_inc_return(&commonring->outstanding_tx) == 1)
++			flow->rings[flowid]->tx_progress = jiffies;
+ 		if (count >= BRCMF_MSGBUF_TX_FLUSH_CNT2) {
+ 			brcmf_commonring_write_complete(commonring);
+ 			count = 0;
+@@ -1499,8 +1515,11 @@ brcmf_msgbuf_process_txstatus(struct brc
+ 
+ 	set_bit(flowid, msgbuf->txstatus_done_map);
+ 	commonring = msgbuf->flowrings[flowid];
+-	if (!late)
++	if (!late) {
+ 		atomic_dec(&commonring->outstanding_tx);
++		if (msgbuf->flow->rings[flowid])
++			msgbuf->flow->rings[flowid]->tx_progress = jiffies;
++	}
+ 
+ 	brcmf_txfinalize(brcmf_get_ifp(msgbuf->drvr, ifidx),
+ 			 skb, true);
+@@ -1511,6 +1530,57 @@ brcmf_msgbuf_process_txstatus(struct brc
+  * processed (rx_trigger), so a completion never races with it; the slot is
+  * then kept out of use for BRCMF_MSGBUF_RECLAIM_QUARANTINE.
+  */
++static void brcmf_msgbuf_bcmc_stall_check(struct brcmf_msgbuf *msgbuf)
++{
++	struct brcmf_flowring *flow = msgbuf->flow;
++	struct brcmf_flowring_ring *ring;
++	struct brcmf_flowring_hash *hash;
++	u32 limit = msecs_to_jiffies(READ_ONCE(brcmf_bcmc_stall_ms));
++	u16 i;
++
++	if (!limit || time_before(jiffies, msgbuf->bcmc_restart_next))
++		return;
++	for (i = 0; i < flow->nrofrings; i++) {
++		ring = flow->rings[i];
++		if (!ring || ring->status != RING_OPEN || ring->restart)
++			continue;
++		hash = &flow->hash[ring->hash_id];
++		if (flow->addr_mode[hash->ifidx] != ADDR_DIRECT ||
++		    !is_broadcast_ether_addr(hash->mac))
++			continue;
++		if ((!ring->tail_drop &&
++		     !atomic_read(&msgbuf->flowrings[i]->outstanding_tx)) ||
++		    time_before(jiffies, ring->tx_progress + limit))
++			continue;
++		wiphy_warn(msgbuf->drvr->wiphy,
++			   "broadcast flowring %u (ifidx %u): %d frames out, %u queued, no TX status for %u ms, restarting it\n",
++			   i, hash->ifidx,
++			   atomic_read(&msgbuf->flowrings[i]->outstanding_tx),
++			   skb_queue_len(&ring->skblist),
++			   jiffies_to_msecs(jiffies - ring->tx_progress));
++		ring->restart = true;
++		msgbuf->bcmc_restarts++;
++		msgbuf->bcmc_restart_next = jiffies + BRCMF_MSGBUF_BCMC_RESTART_INTERVAL;
++		schedule_work(&msgbuf->bcmc_restart_work);
++	}
++}
++
++
++static void brcmf_msgbuf_bcmc_restart_worker(struct work_struct *work)
++{
++	struct brcmf_msgbuf *msgbuf = container_of(work, struct brcmf_msgbuf,
++						   bcmc_restart_work);
++	struct brcmf_flowring *flow = msgbuf->flow;
++	u16 i;
++
++	for (i = 0; i < flow->nrofrings; i++) {
++		if (flow->rings[i] && flow->rings[i]->restart &&
++		    flow->rings[i]->status == RING_OPEN)
++			brcmf_msgbuf_delete_flowring(msgbuf->drvr, i);
++	}
++}
++
++
+ static void brcmf_msgbuf_tx_reclaim(struct brcmf_msgbuf *msgbuf)
+ {
+ 	struct brcmf_msgbuf_pktids *pktids = msgbuf->tx_pktids;
+@@ -2226,6 +2296,7 @@ int brcmf_proto_msgbuf_rx_trigger(struct
+ 	if (time_after_eq(jiffies, msgbuf->stall_check_next)) {
+ 		msgbuf->stall_check_next = jiffies + HZ / 4;
+ 		brcmf_flowring_unblock_stalled(msgbuf->flow);
++		brcmf_msgbuf_bcmc_stall_check(msgbuf);
+ 	}
+ 
+ 	/* Soft-doorbell bring-up diagnostics (task #53) REMOVED 2026-08-09:
+@@ -2386,6 +2457,8 @@ static int brcmf_msgbuf_stats_read(struc
+ 		   msgbuf->tx_no_pktid);
+ 	seq_printf(seq, "tx_ring_full:  %llu   (station's ring not draining -> drop)\n",
+ 		   msgbuf->tx_ring_full);
++	seq_printf(seq, "bcmc_restarts: %llu   (broadcast flowring restarted, bcmc_stall_ms %u)\n",
++		   msgbuf->bcmc_restarts, brcmf_bcmc_stall_ms);
+ 	{
+ 		struct brcmf_msgbuf_pktids *pktids = msgbuf->tx_pktids;
+ 		u32 n, used = 0, orphans = 0;
+@@ -2573,6 +2646,7 @@ int brcmf_proto_msgbuf_attach(struct brc
+ 	brcmf_msgbuf_rxbuf_ioctlresp_post(msgbuf);
+ 
+ 	INIT_WORK(&msgbuf->flowring_work, brcmf_msgbuf_flowring_worker);
++	INIT_WORK(&msgbuf->bcmc_restart_work, brcmf_msgbuf_bcmc_restart_worker);
+ 	spin_lock_init(&msgbuf->flowring_work_lock);
+ 	INIT_LIST_HEAD(&msgbuf->work_queue);
+ 
+@@ -2608,6 +2682,7 @@ void brcmf_proto_msgbuf_detach(struct br
+ 	if (drvr->proto->pd) {
+ 		msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+ 		cancel_work_sync(&msgbuf->flowring_work);
++		cancel_work_sync(&msgbuf->bcmc_restart_work);
+ 		while (!list_empty(&msgbuf->work_queue)) {
+ 			work = list_first_entry(&msgbuf->work_queue,
+ 						struct brcmf_msgbuf_work_item,

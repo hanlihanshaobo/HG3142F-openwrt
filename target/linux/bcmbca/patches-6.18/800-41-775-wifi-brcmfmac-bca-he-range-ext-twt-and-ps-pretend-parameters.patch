@@ -1,0 +1,111 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: HE range extension, TWT and PS pretend as parameters
+
+Three settings where the BCM43684 firmware's default differs from the
+stock firmware or is untested, so far reachable only with the radio down:
+HE range extension ("he" sub-command range_ext; the stock beacon allows HE
+ER SU, ours has "ER SU disable"), target wake time for the AP ("twt"
+sub-command enab; 0 in the stock and in ASUS's defaults) and PS pretend,
+which holds a client's frames while sending to it keeps failing instead of
+dropping them (pspretend_retry_limit; 5 in the stock and in ASUS's
+defaults).
+
+Make them module parameters, set with the radio down before an access
+point comes up, like the HE features: he_range_ext, bca_twt and
+bca_pspretend. -1, the default, leaves the firmware's value, so nothing
+changes until a test asks for it.
+
+Sources: the sub-command IDs from Broadcom's wlioctl.h (ISC:
+WL_HE_CMD_RANGE_EXT, WL_TWT_CMD_ENAB); pspretend_retry_limit as the wl
+utility of the stock firmware names it; the stock values read on the stock
+firmware, ASUS's from the defaults of its firmware.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5959,10 +5959,36 @@ module_param_named(he_features, brcmf_bc
+ MODULE_PARM_DESC(he_features,
+ 		 "BCA firmware AP: HE feature bits for the next AP start (-1: firmware default)");
+ 
++/*
++ * Three more settings where the firmware's default differs from the stock or
++ * is untested, for A/B tests without a new image (-1 leaves the firmware
++ * default, the default): HE range extension (sub-command "range_ext" of "he";
++ * the stock beacon allows HE ER SU, ours has "ER SU disable"), target wake
++ * time for the AP ("twt" sub-command "enab"; stock 0) and PS pretend, which
++ * holds a client's frames when sending to it keeps failing instead of
++ * dropping them ("pspretend_retry_limit"; stock and ASUS 5, 0 = off).
++ */
++static int brcmf_bca_he_range_ext = -1;
++module_param_named(he_range_ext, brcmf_bca_he_range_ext, int, 0644);
++MODULE_PARM_DESC(he_range_ext,
++		 "BCA firmware AP: HE range extension (ER SU) 0/1 at the next AP start (-1: firmware default)");
++
++static int brcmf_bca_twt = -1;
++module_param_named(bca_twt, brcmf_bca_twt, int, 0644);
++MODULE_PARM_DESC(bca_twt,
++		 "BCA firmware AP: target wake time 0/1 at the next AP start (-1: firmware default)");
++
++static int brcmf_bca_pspretend = -1;
++module_param_named(bca_pspretend, brcmf_bca_pspretend, int, 0644);
++MODULE_PARM_DESC(bca_pspretend,
++		 "BCA firmware AP: PS pretend retry limit at the next AP start, 0 = off (-1: firmware default)");
++
+ #define BRCMF_STBC_TX_AUTO		-1
+ #define BRCMF_STBC_RX_ONE_STREAM	1
+-/* "he" iovar sub-command (wl_he_cmd_t) */
++/* "he" iovar sub-commands (wl_he_cmd_t), "twt" sub-command (wl_twt_cmd) */
+ #define BRCMF_HE_CMD_FEATURES		1
++#define BRCMF_HE_CMD_RANGE_EXT		9
++#define BRCMF_TWT_CMD_ENAB		0
+ 
+ struct brcmf_he_xtlv_u32_le {
+ 	__le16 id;
+@@ -5970,6 +5996,28 @@ struct brcmf_he_xtlv_u32_le {
+ 	__le32 val;
+ };
+ 
++/* One u8 sub-command of an XTLV iovar ("he", "twt"): id, length 1, the
++ * value, padded to four bytes as Broadcom's wl packs it.
++ */
++static void brcmf_bca_xtlv_u8(struct brcmf_if *ifp, const char *iovar,
++			      u16 id, int val)
++{
++	struct brcmf_he_xtlv_u32_le x;
++	int err;
++
++	if (val < 0)
++		return;
++	x.id = cpu_to_le16(id);
++	x.len = cpu_to_le16(1);
++	x.val = cpu_to_le32(val & 0xff);
++	err = brcmf_fil_iovar_data_set(ifp, iovar, &x, sizeof(x));
++	if (err)
++		bphy_err(ifp->drvr, "%s %u = %d: %d (non-fatal)\n", iovar, id,
++			 val, err);
++	else
++		wiphy_info(ifp->drvr->wiphy, "%s %u = %d\n", iovar, id, val);
++}
++
+ static void brcmf_bca_ap_config(struct brcmf_if *ifp)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+@@ -5988,6 +6036,17 @@ static void brcmf_bca_ap_config(struct b
+ 		bphy_err(drvr, "STBC %s: %d (non-fatal)\n",
+ 			 brcmf_bca_stbc ? "on" : "off", err);
+ 
++	brcmf_bca_xtlv_u8(ifp, "he", BRCMF_HE_CMD_RANGE_EXT,
++			  brcmf_bca_he_range_ext);
++	brcmf_bca_xtlv_u8(ifp, "twt", BRCMF_TWT_CMD_ENAB, brcmf_bca_twt);
++	if (brcmf_bca_pspretend >= 0) {
++		err = brcmf_fil_bsscfg_int_set(ifp, "pspretend_retry_limit",
++					       brcmf_bca_pspretend);
++		if (err)
++			bphy_err(drvr, "pspretend_retry_limit %d: %d (non-fatal)\n",
++				 brcmf_bca_pspretend, err);
++	}
++
+ 	if (brcmf_bca_he_features < 0)
+ 		return;
+ 	he.id = cpu_to_le16(BRCMF_HE_CMD_FEATURES);

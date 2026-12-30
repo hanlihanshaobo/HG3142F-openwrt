@@ -1,0 +1,154 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: no TX stall checks during a CAC
+
+An access point started on 5660 MHz (channel 132, 40 MHz, no zero-wait DFS
+for a channel that is all radar) sent nothing for the 60 s of its CAC, as
+it must. The frames the bridge had for its broadcast flowring stayed out
+with no TX status all that time, and both checks took that for a stall:
+806 found one after 3 s, and 783 restarted the broadcast flowring after
+5 s. 806 then found the next one, published the read index again 2 s
+later and, 3 s after that, freed the 49 queued frames and dropped new
+ones until the CAC was over. No station can join during a CAC, so nobody
+lost anything, but every start on such a channel left stalls in the log
+and in txcpl_stalls.
+
+Both checks now skip the time cfg80211 has a CAC as running: dfs_cac,
+set by brcmf_dfs_cac_started() and cleared on CAC_FINISHED or
+CAC_ABORTED. 806 treats it like txcpl_stall_ms 0 (no stall, and one in
+progress is over), so its 3 s count from the end of the CAC; 783 does
+not restart a broadcast flowring until bcmc_stall_ms after it, as the
+CAC renews that deadline on every check (never to an earlier time than
+a restart has set). With the
+zero-wait DFS (749) the AP sends on its narrow channel during the
+background CAC and dfs_cac stays false, so both checks keep running
+there. dfs_cac is written with WRITE_ONCE() now, as the checks read it
+from the poll work.
+
+Tested on #1 on 11 Dec 2026: AP on channel 132 again, 2000 broadcasts
+from the LAN during the 60 s CAC, no stall found and no flowring
+restarted; the frames went out after the CAC (2049 TX completions), and
+3000 more after it gave no stall either.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -6035,7 +6035,7 @@ static void brcmf_dfs_cac_started(struct
+ 	 */
+ 	wdev->links[0].cac_start_time = jiffies;
+ 	wdev->links[0].cac_time_ms = 0;
+-	cfg->dfs_cac = true;
++	WRITE_ONCE(cfg->dfs_cac, true);
+ 	cfg->dfs_idle_polls = 0;
+ 	wiphy_info(cfg->wiphy, "DFS: %u MHz: CAC by the firmware\n",
+ 		   cfg->dfs_chandef.chan->center_freq);
+@@ -6348,7 +6348,7 @@ static void brcmf_zwd_start(struct brcmf
+ 	cfg->zwd_state = BRCMF_ZWD_START;
+ 	cfg->zwd_fails = 0;
+ 	cfg->dfs_state = BRCMF_DFS_UNKNOWN;
+-	cfg->dfs_cac = false;
++	WRITE_ONCE(cfg->dfs_cac, false);
+ 	cfg->dfs_radar_reported = false;
+ 	clear_bit(BRCMF_DFS_EVT_RADAR, &cfg->dfs_events);
+ 	clear_bit(BRCMF_DFS_EVT_BW_UPGRADE, &cfg->dfs_events);
+@@ -6455,7 +6455,7 @@ static void brcmf_dfs_stop(struct brcmf_
+ 		brcmf_fil_iovar_int_set(netdev_priv(ndev), "dfs_ap_move",
+ 					BRCMF_DFS_AP_MOVE_ABORT);
+ 	cfg->zwd_state = BRCMF_ZWD_OFF;
+-	cfg->dfs_cac = false;
++	WRITE_ONCE(cfg->dfs_cac, false);
+ 	cfg->dfs_ndev = NULL;
+ }
+ 
+@@ -6519,7 +6519,7 @@ static void brcmf_dfs_work(struct wiphy
+ 			cfg80211_cac_event(ndev, &cfg->dfs_chandef,
+ 					   NL80211_RADAR_CAC_ABORTED,
+ 					   GFP_KERNEL, 0);
+-			cfg->dfs_cac = false;
++			WRITE_ONCE(cfg->dfs_cac, false);
+ 		}
+ 		/* With the zero-wait DFS the firmware falls back to the narrow
+ 		 * channel and keeps the non-occupancy period itself. Reported,
+@@ -6542,7 +6542,7 @@ static void brcmf_dfs_work(struct wiphy
+ 			cfg80211_cac_event(ndev, &cfg->dfs_chandef,
+ 					   NL80211_RADAR_CAC_ABORTED,
+ 					   GFP_KERNEL, 0);
+-			cfg->dfs_cac = false;
++			WRITE_ONCE(cfg->dfs_cac, false);
+ 		}
+ 		cfg->dfs_chandef = now;
+ 		cfg->dfs_radar_reported = false;
+@@ -6594,7 +6594,7 @@ static void brcmf_dfs_work(struct wiphy
+ 				   cfg->dfs_chandef.chan->center_freq);
+ 		cfg80211_cac_event(ndev, &cfg->dfs_chandef,
+ 				   NL80211_RADAR_CAC_FINISHED, GFP_KERNEL, 0);
+-		cfg->dfs_cac = false;
++		WRITE_ONCE(cfg->dfs_cac, false);
+ 	}
+ 
+ again:
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -24,6 +24,7 @@
+ #include "commonring.h"
+ #include "flowring.h"
+ #include "bus.h"
++#include "cfg80211.h"
+ #include "tracepoint.h"
+ 
+ 
+@@ -1620,6 +1621,21 @@ brcmf_msgbuf_process_txstatus(struct brc
+ 			 skb, true);
+ }
+ 
++/* During the CAC of an access point on a radar channel the firmware sends
++ * nothing, and the frames for the broadcast flowring of the AP stay out with
++ * no TX status until the CAC is over: 60 s, 10 min on the weather radar
++ * channels. That is no stall. dfs_cac is set while cfg80211 has the CAC as
++ * running (brcmf_dfs_cac_started() to CAC_FINISHED or CAC_ABORTED); with the
++ * zero-wait DFS the AP sends on its narrow channel during the background CAC
++ * and dfs_cac stays false.
++ */
++static bool brcmf_msgbuf_in_cac(struct brcmf_msgbuf *msgbuf)
++{
++	struct brcmf_cfg80211_info *cfg = msgbuf->drvr->config;
++
++	return cfg && READ_ONCE(cfg->dfs_cac);
++}
++
+ /* Release the frames of deleted flowrings the firmware has not completed
+  * within brcmf_tx_orphan_ms of posting. Runs where TX completions are
+  * processed (rx_trigger), so a completion never races with it; the slot is
+@@ -1633,7 +1649,17 @@ static void brcmf_msgbuf_bcmc_stall_chec
+ 	u32 limit = msecs_to_jiffies(READ_ONCE(brcmf_bcmc_stall_ms));
+ 	u16 i;
+ 
+-	if (!limit || time_before(jiffies, msgbuf->bcmc_restart_next))
++	if (!limit)
++		return;
++	/* No restart until limit after the CAC: renewed on every check, and
++	 * never earlier than a restart has set it
++	 */
++	if (brcmf_msgbuf_in_cac(msgbuf)) {
++		if (time_before(msgbuf->bcmc_restart_next, jiffies + limit))
++			msgbuf->bcmc_restart_next = jiffies + limit;
++		return;
++	}
++	if (time_before(jiffies, msgbuf->bcmc_restart_next))
+ 		return;
+ 	for (i = 0; i < flow->nrofrings; i++) {
+ 		ring = flow->rings[i];
+@@ -2416,8 +2442,11 @@ static void brcmf_msgbuf_txcpl_stall_che
+ 	u32 out, n, freed;
+ 	u16 i;
+ 
+-	if (!limit) {
+-		/* turned off, also in the middle of a stall: send again */
++	if (!limit || brcmf_msgbuf_in_cac(msgbuf)) {
++		/* turned off, also in the middle of a stall: send again; during
++		 * a CAC the AP sends nothing at all, and once it is over
++		 * txcpl_stall_ms counts from there
++		 */
+ 		WRITE_ONCE(msgbuf->txcpl_dead, false);
+ 		msgbuf->txcpl_step = 0;
+ 		msgbuf->txcpl_progress = jiffies;

@@ -1,0 +1,191 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: a stalled flowring does not stop an access point
+
+An access point has a flowring per destination, but when one of them holds more
+than BRCMF_FLOWRING_HIGH frames brcmf_flowring_block() stops the netdev, so every
+station of that interface waits until that ring drains. That is flow control as
+long as it does drain.
+
+Seen on a 2.4 GHz access point with a BCM43684: the firmware stopped reading the
+broadcast ring (out 511, qlen 1025, blocked 1) and did not read it again. At
+about three frames per second the ring filled in seven and a half minutes, and
+from then on nothing left for anyone, for three hours. The qdisc held 1866 frames
+and had dropped 48453, and EAPOL could not leave either, so clients associated,
+got no key and left again after four seconds, some 1600 times each.
+
+A blocking ring of an access point that hands no frame to the firmware for a
+second now lets go of the interface, and drops what does not fit until it drains.
+A ring that does drain keeps blocking as before, and so does a client interface,
+which has one peer. The stall is logged with the peer, and msgbuf_stats counts
+the drops per radio and per flowring.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
+@@ -20,6 +20,7 @@
+ 
+ #define BRCMF_FLOWRING_HIGH		1024
+ #define BRCMF_FLOWRING_LOW		(BRCMF_FLOWRING_HIGH - 256)
++#define BRCMF_FLOWRING_STALL_MS		1000
+ #define BRCMF_FLOWRING_INVALID_IFIDX	0xff
+ 
+ #define BRCMF_FLOWRING_HASH_AP(da, fifo, ifidx) (da[5] * 2 + fifo + ifidx * 16)
+@@ -156,6 +157,7 @@ u32 brcmf_flowring_create(struct brcmf_f
+ 
+ 		ring->hash_id = hash_idx;
+ 		ring->status = RING_CLOSED;
++		ring->last_dequeue = jiffies;
+ 		skb_queue_head_init(&ring->skblist);
+ 		flow->rings[i] = ring;
+ 
+@@ -256,6 +258,50 @@ void brcmf_flowring_delete(struct brcmf_
+ }
+ 
+ 
++/* An access point has a ring per station, but a blocked ring stops the whole
++ * interface. That is right while the ring drains: it is what makes the qdisc do
++ * its work. But with a ring the firmware has stopped reading, one station would
++ * stop all the others, EAPOL included, for as long as it stays associated. No
++ * frame leaving a blocking ring for a second means it is such a ring: it lets go
++ * of the interface, and drops what does not fit until it drains.
++ *
++ * Runs where TX completions are processed.
++ */
++void brcmf_flowring_unblock_stalled(struct brcmf_flowring *flow)
++{
++	struct brcmf_flowring_ring *ring;
++	struct brcmf_flowring_hash *hash;
++	u16 i;
++
++	for (i = 0; i < flow->nrofrings; i++) {
++		ring = flow->rings[i];
++		if (!ring || !ring->blocked)
++			continue;
++		hash = &flow->hash[ring->hash_id];
++		if (flow->addr_mode[hash->ifidx] != ADDR_DIRECT ||
++		    time_before(jiffies, ring->last_dequeue +
++				msecs_to_jiffies(BRCMF_FLOWRING_STALL_MS)))
++			continue;
++		ring->tail_drop = true;
++		dev_warn(flow->dev,
++			 "flowring %u (ifidx %u, %pM) is not draining, %u frames queued: dropping its new frames\n",
++			 i, hash->ifidx, hash->mac, skb_queue_len(&ring->skblist));
++		brcmf_flowring_block(flow, i, false);
++	}
++}
++
++
++bool brcmf_flowring_tail_drop(struct brcmf_flowring *flow, u16 flowid)
++{
++	struct brcmf_flowring_ring *ring = flow->rings[flowid];
++
++	if (!ring->tail_drop || skb_queue_len(&ring->skblist) < BRCMF_FLOWRING_HIGH)
++		return false;
++	ring->tail_dropped++;
++	return true;
++}
++
++
+ u32 brcmf_flowring_enqueue(struct brcmf_flowring *flow, u16 flowid,
+ 			   struct sk_buff *skb)
+ {
+@@ -393,6 +439,7 @@ struct sk_buff *brcmf_flowring_dequeue(s
+ 	if (skb) {
+ 		ring->tx_packets++;
+ 		ring->tx_bytes += skb->len;
++		ring->last_dequeue = jiffies;
+ 	}
+ 
+ 	if (ring->blocked &&
+@@ -401,6 +448,13 @@ struct sk_buff *brcmf_flowring_dequeue(s
+ 		brcmf_dbg(MSGBUF, "Flowcontrol: OPEN for ring %d\n", flowid);
+ 	}
+ 
++	if (ring->tail_drop &&
++	    (skb_queue_len(&ring->skblist) < BRCMF_FLOWRING_LOW)) {
++		ring->tail_drop = false;
++		dev_info(flow->dev, "flowring %u drains again, %u frames dropped so far\n",
++			 flowid, ring->tail_dropped);
++	}
++
+ 	return skb;
+ }
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
+@@ -26,6 +26,9 @@ enum ring_status {
+ struct brcmf_flowring_ring {
+ 	u16 hash_id;
+ 	bool blocked;
++	bool tail_drop;
++	u32 tail_dropped;
++	unsigned long last_dequeue;
+ 	enum ring_status status;
+ 	struct sk_buff_head skblist;
+ 	/* Host-side TX accounting, per ring and therefore per station.
+@@ -78,6 +81,8 @@ u32 brcmf_flowring_create(struct brcmf_f
+ void brcmf_flowring_delete(struct brcmf_flowring *flow, u16 flowid);
+ void brcmf_flowring_open(struct brcmf_flowring *flow, u16 flowid);
+ u8 brcmf_flowring_tid(struct brcmf_flowring *flow, u16 flowid);
++void brcmf_flowring_unblock_stalled(struct brcmf_flowring *flow);
++bool brcmf_flowring_tail_drop(struct brcmf_flowring *flow, u16 flowid);
+ u32 brcmf_flowring_enqueue(struct brcmf_flowring *flow, u16 flowid,
+ 			   struct sk_buff *skb);
+ struct sk_buff *brcmf_flowring_dequeue(struct brcmf_flowring *flow, u16 flowid);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -342,6 +342,8 @@ struct brcmf_msgbuf {
+ 	u64 tx_nonlinear;	/* skb with frags - must be 0, SG is disabled */
+ 	u64 tx_cow_fail;	/* skb_cow_head() failed -> frame dropped */
+ 	u64 tx_no_pktid;	/* pktid pool exhausted */
++	u64 tx_ring_full;	/* a station's ring did not drain -> frame dropped */
++	unsigned long stall_check_next;
+ 	u64 rx_completed;	/* RxCompletions received */
+ 	/* frames of deleted flowrings, see brcmf_tx_orphan_ms */
+ 	u16 *flowring_gen;	/* bumped when a flowring is deleted */
+@@ -1337,6 +1339,10 @@ static int brcmf_msgbuf_tx_queue_data(st
+ 			return 0;
+ 		}
+ 	}
++	if (brcmf_flowring_tail_drop(flow, flowid)) {
++		msgbuf->tx_ring_full++;
++		return -ENOBUFS;
++	}
+ 	queue_count = brcmf_flowring_enqueue(flow, flowid, skb);
+ 	force = ((queue_count % BRCMF_MSGBUF_TRICKLE_TXWORKER_THRS) == 0);
+ 	brcmf_msgbuf_schedule_txdata(msgbuf, flowid, force);
+@@ -2217,6 +2223,10 @@ int brcmf_proto_msgbuf_rx_trigger(struct
+ 	done += brcmf_msgbuf_process_rx(msgbuf, buf,
+ 					BRCMF_D2H_MSGRING_CONTROL_COMPLETE);
+ 	brcmf_msgbuf_tx_reclaim(msgbuf);
++	if (time_after_eq(jiffies, msgbuf->stall_check_next)) {
++		msgbuf->stall_check_next = jiffies + HZ / 4;
++		brcmf_flowring_unblock_stalled(msgbuf->flow);
++	}
+ 
+ 	/* Soft-doorbell bring-up diagnostics (task #53) REMOVED 2026-08-09:
+ 	 * called from rx_trigger, i.e. on EVERY poll cycle, and with `ignore_loglevel`
+@@ -2374,6 +2384,8 @@ static int brcmf_msgbuf_stats_read(struc
+ 		   msgbuf->tx_cow_fail);
+ 	seq_printf(seq, "tx_no_pktid:   %llu   (pktid pool exhausted)\n",
+ 		   msgbuf->tx_no_pktid);
++	seq_printf(seq, "tx_ring_full:  %llu   (station's ring not draining -> drop)\n",
++		   msgbuf->tx_ring_full);
+ 	{
+ 		struct brcmf_msgbuf_pktids *pktids = msgbuf->tx_pktids;
+ 		u32 n, used = 0, orphans = 0;
+@@ -2411,11 +2423,12 @@ static int brcmf_msgbuf_stats_read(struc
+ 			continue;
+ 		commonring = msgbuf->flowrings[i];
+ 		hash = &msgbuf->flow->hash[ring->hash_id];
+-		seq_printf(seq, "id %3u: rp %4u, wp %4u, qlen %4u, blocked %u, out %d\n"
++		seq_printf(seq, "id %3u: rp %4u, wp %4u, qlen %4u, blocked %u, out %d, dropped %u\n"
+ 				"        ifidx %u, fifo %u, da %pM\n",
+ 				i, commonring->r_ptr, commonring->w_ptr,
+ 				skb_queue_len(&ring->skblist), ring->blocked,
+ 				atomic_read(&commonring->outstanding_tx),
++				ring->tail_dropped,
+ 				hash->ifidx, hash->fifo, hash->mac);
+ 	}
+ 
