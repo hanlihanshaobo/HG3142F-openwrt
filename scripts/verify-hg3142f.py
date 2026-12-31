@@ -46,12 +46,19 @@ def main(folder):
     root = image.read_bytes()
     fit = (VENDOR / "bootfs1-vendor.fit").read_bytes()
     require(fit.startswith(b"\xd0\x0d\xfe\xed"), "Invalid FIT")
-    require(root.startswith(b"hsqs") and struct.unpack_from("<H", root, 20)[0] == 4,
-            "Expected SquashFS/XZ")
+    require(len(root) >= 96 and root.startswith(b"hsqs") and
+            struct.unpack_from("<H", root, 20)[0] == 4 and
+            struct.unpack_from("<I", root, 12)[0] == 131072,
+            "Expected SquashFS/XZ with 128 KiB blocks")
+    require(not struct.unpack_from("<H", root, 24)[0] & (1 << 10),
+            "Expected default XZ options without BCJ; rebuild tools/squashfskit4")
     check_pkg(folder / "hg3142f-slot1-full.pkg", [(3, fit), (4, root)])
     check_pkg(folder / "hg3142f-rootfs.pkg", [(4, root)])
     names = listing(image)
     required = {
+        "dev/console", "sbin/init", "sbin/procd", "sbin/insmod", "sbin/kmodloader",
+        "sbin/fw3", "usr/sbin/iptables", "usr/sbin/ip6tables", "etc/rc.d/S19firewall",
+        "etc/rc.d/S20network", "etc/rc.d/S50uhttpd", "etc/opkg/distfeeds.conf",
         "sbin/mount_root", "lib/libfstools.so", "sbin/rpcd", "usr/sbin/uhttpd",
         "www/cgi-bin/luci", "usr/lib/lua/luci/i18n/base.zh-cn.lmo",
         "www/luci-static/resources/view/network/pon.js", "usr/sbin/hg3142f-cfgstore",
@@ -62,6 +69,12 @@ def main(folder):
     }
     require(not required - names, f"Missing: {sorted(required - names)}")
     require("usr/lib/uhttpd_lua.so" not in names, "Expected CGI-only uhttpd")
+    require("etc/config/network" not in names, "Static network file overrides board defaults")
+    require(b"DISTRIB_TARGET='bcmbca/generic'" in extract(image, "etc/openwrt_release"),
+            "Unexpected target")
+    feeds = extract(image, "etc/opkg/distfeeds.conf")
+    require(b"/targets/" not in feeds and b"/packages/arm_cortex-a7/base" in feeds,
+            "Unexpected opkg feed for vendor kernel")
     require(b"option enabled '0'" in extract(image, "etc/config/pon"), "PON must default off")
     require(b'"lan0 lan1 lan2 lan3" "gpondef"' in extract(image, "etc/board.d/02_network"),
             "Unexpected LAN/WAN configuration")

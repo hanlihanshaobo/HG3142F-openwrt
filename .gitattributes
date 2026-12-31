@@ -5,6 +5,7 @@
 *.ko binary
 *.pkg binary
 /target/linux/bcmbca/** text eol=lf
+/tools/squashfskit4/patches/0020-omit-default-xz-options.patch text eol=lf whitespace=-space-before-tab
 /vendor/pon/*.sh text eol=lf
 /vendor/SHA256SUMS text eol=lf
 /files/etc/** text eol=lf
