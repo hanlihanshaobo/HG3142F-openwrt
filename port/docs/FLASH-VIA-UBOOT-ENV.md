@@ -42,7 +42,7 @@ reboot -f                                 # once=run rz_rec → 进 recovery
 
 > 坑：`flash_erase /dev/mtd0 2 1` 里的 `2` 是**字节偏移**不是块号，会擦掉块 0
 > （loader 的 SPL，`0x0..0x1ffff`）。实测中已发生并用本机
-> `firmware_backup/HG3142F_SN071604000686503_20261028/mtd0_fullflash.bin`
+> `firmware_backup/<backup-dir>/mtd0_fullflash.bin`
 > 前 128 KiB 恢复（`sha256 fa866838…`），`flash_erase /dev/mtd0 0 1` +
 > `nandwrite -p -s 0 /dev/mtd0 /tmp/b0.bin`。
 
