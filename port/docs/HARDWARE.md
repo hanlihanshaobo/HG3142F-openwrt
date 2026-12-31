@@ -1,16 +1,16 @@
 # 硬件事实（HG3142F）
 
-> 全部来自实机全量备份（`firmware_backup/HG3142F_SN071604000590814_20261025/`）与 root 权限下采集的 `device_info_root.txt`，非推测。
+> 全部来自实机全量备份（`firmware_backup/<backup-dir>/`）与 root 权限下采集的 `device_info_root.txt`，非推测。
 
 ## 基本信息
 
 | 项目 | 值 | 证据来源 |
 |---|---|---|
 | 厂商/型号 | FiberHome **HG3142F** | `/fh_tool` GetDevInfo |
-| SN | `071604000590814` | GetDevInfo |
+| SN | 以本机铭牌为准 | `factory` |
 | 硬件版本 | `WEK2.094.493` | GetDevInfo |
 | 软件版本 | `RP05C0`（2024-11-12 构建） | GetDevInfo |
-| LAN MAC | `68:E9:05:6D:A5:C0` | `ifconfig br0` |
+| LAN MAC | 以本机出厂配置为准 | `ifconfig br0` |
 | SoC | Broadcom **BCM6855x**（`brcm,bcm96855`） | kernel 构建主机名 + U-Boot 字符串 |
 | CPU | 3 × ARMv7 Cortex-A7（part 0xc07 rev 5），NEON/VFPv4 | `/proc/cpuinfo` |
 | 内存 | 512 MiB（MemTotal 507,928 kB） | `/proc/meminfo` |
