@@ -2,7 +2,7 @@
  * hg3142f-cfgstore — 读取 FiberHome factory(cfgstore) 分区里的出厂身份
  *
  * 分区布局：
- *   记录头 20 字节：85 19 <type> E0 | u32 len | u32 crc | u32 id | u32 ver
+ *   记录头 20 字节：85 19 <01 E0/02 E0/04 20> | u32 len | u32 crc | u32 id | u32 ver
  *   type=2 数据记录：+0x1c u32 usize，payload 从 +0x44 开始
  *   payload 以 0x78 开头 → zlib(deflate)，否则明文
  *   解压后是 UCI 文本：config key 'X' / option value 'Y'
@@ -20,17 +20,23 @@
 #include "puff.h"
 
 #define MAX_DEST (4u << 20)
-#define MAX_KV 256
 #define KEY_LEN 64
 #define VAL_LEN 256
 
 struct kv {
-	char key[KEY_LEN];
+	const char *key;
 	char val[VAL_LEN];
+	unsigned int fields;
+	uint32_t version;
+	uint32_t object;
 };
 
-static struct kv g_kv[MAX_KV];
-static int g_n;
+static struct kv identity[] = {
+	{ .key = "SerialNumber" }, { .key = "brmac" }, { .key = "GponSN" },
+	{ .key = "GPONPassWord" }, { .key = "pon_flag" }, { .key = "pon_mode" },
+	{ .key = "Apei" }, { .key = "ManufacturerOUI" }
+};
+#define FIELD_COUNT (sizeof(identity) / sizeof(identity[0]))
 
 static uint32_t rd32(const unsigned char *p)
 {
@@ -40,34 +46,69 @@ static uint32_t rd32(const unsigned char *p)
 
 static const char *kv_get(const char *key)
 {
-	int i;
+	size_t i;
 
-	for (i = 0; i < g_n; i++)
-		if (!strcmp(g_kv[i].key, key))
-			return g_kv[i].val;
+	for (i = 0; i < FIELD_COUNT; i++)
+		if (!strcmp(identity[i].key, key) && identity[i].fields)
+			return identity[i].val;
 	return NULL;
 }
 
-static void kv_set(const char *key, const char *val)
-{
-	int i;
+struct object_name {
+	uint32_t id, version;
+	int factory;
+};
 
-	for (i = 0; i < g_n; i++) {
-		if (!strcmp(g_kv[i].key, key)) {
-			snprintf(g_kv[i].val, VAL_LEN, "%s", val);
-			return;
-		}
-	}
-	if (g_n >= MAX_KV)
-		return;
-	snprintf(g_kv[g_n].key, KEY_LEN, "%s", key);
-	snprintf(g_kv[g_n].val, VAL_LEN, "%s", val);
-	g_n++;
+static int by_id(const void *a, const void *b)
+{
+	const struct object_name *x = a, *y = b;
+	return (x->id > y->id) - (x->id < y->id);
 }
 
-static void parse_uci(const char *t)
+static int by_name_version(const void *a, const void *b)
+{
+	const struct object_name *x = a, *y = b;
+	int cmp = by_id(a, b);
+	return cmp ? cmp : (x->version < y->version) - (x->version > y->version);
+}
+
+/* 命名记录可以出现在数据之后。每个对象仅保留最新名称。 */
+static size_t index_names(const unsigned char *buf, long start, long end,
+			  struct object_name *names)
+{
+	size_t count = 0, unique = 0, i;
+	long off;
+
+	for (off = start; off + 20 <= end;) {
+		const unsigned char *r = buf + off;
+		uint32_t len = rd32(r + 4), version = rd32(r + 16);
+
+		if (r[2] == 1 && len >= 40) {
+			size_t n = r[28];
+			struct object_name *entry = &names[count++];
+			entry->id = rd32(r + 20);
+			entry->version = version;
+			if (n <= len - 40) {
+				while (n && (!r[39 + n] || r[39 + n] == ' '))
+					n--;
+				entry->factory = n == 12 && !memcmp(r + 40, "factory_conf", 12);
+			}
+		}
+		off += (len + 3) & ~3u;
+	}
+	qsort(names, count, sizeof(*names), by_name_version);
+	for (i = 0; i < count; i++)
+		if (!unique || names[unique - 1].id != names[i].id)
+			names[unique++] = names[i];
+	return unique;
+}
+
+static void parse_uci(const char *t, uint32_t version, uint32_t object)
 {
 	const char *p = t;
+	char values[FIELD_COUNT][VAL_LEN] = {{0}};
+	unsigned int count = 0;
+	size_t k;
 
 	while ((p = strstr(p, "config key '")) != NULL) {
 		char key[KEY_LEN];
@@ -78,7 +119,7 @@ static void parse_uci(const char *t)
 		while (*p && *p != '\'' && i < KEY_LEN - 1)
 			key[i++] = *p++;
 		key[i] = 0;
-		if (!key[0])
+		if (!key[0] || *p != '\'')
 			continue;
 
 		end = strstr(p, "config key '");
@@ -88,11 +129,32 @@ static void parse_uci(const char *t)
 			int j = 0;
 
 			v += 14;
-			while (*v && *v != '\'' && j < VAL_LEN - 1)
+			while (*v && *v != '\'' && *v != '\r' && *v != '\n' && j < VAL_LEN - 1)
 				val[j++] = *v++;
+			if (*v != '\'')
+				continue;
 			val[j] = 0;
-			kv_set(key, val);
+			count++;
+			for (k = 0; k < FIELD_COUNT; k++)
+				if (!strcmp(key, identity[k].key))
+					strcpy(values[k], val);
 		}
+	}
+
+	/* 完整记录优先；同样完整时取新版，缺失字段由其它版本补齐。 */
+	if (!strstr(t, "config key 'brmac'"))
+		return;
+	for (k = 0; k < FIELD_COUNT; k++) {
+		struct kv *field = &identity[k];
+		if (!values[k][0] || count < field->fields)
+			continue;
+		if (count == field->fields && (version < field->version ||
+		    (version == field->version && object >= field->object)))
+			continue;
+		field->fields = count;
+		field->version = version;
+		field->object = object;
+		strcpy(field->val, values[k]);
 	}
 }
 
@@ -189,7 +251,10 @@ static long walk_chain(const unsigned char *buf, long sz, long start, int *count
 	while (p + 20 <= sz) {
 		uint32_t len;
 
-		if (buf[p] != 0x85 || buf[p + 1] != 0x19 || buf[p + 3] != 0xE0)
+		if (buf[p] != 0x85 || buf[p + 1] != 0x19)
+			break;
+		if (!(((buf[p + 2] == 1 || buf[p + 2] == 2) && buf[p + 3] == 0xe0) ||
+		      (buf[p + 2] == 4 && buf[p + 3] == 0x20)))
 			break;
 		len = rd32(buf + p + 4);
 		if (len < 20 || len > 0x40000 || p + (long)len > sz)
@@ -207,8 +272,10 @@ int main(int argc, char **argv)
 	const char *path = NULL;
 	int json = 0, i, found;
 	FILE *f;
-	long sz, off;
+	long sz, off, start, end;
 	unsigned char *buf, *dest;
+	struct object_name *names;
+	size_t name_count;
 	int records = 0, decoded = 0;
 
 	for (i = 1; i < argc; i++) {
@@ -286,23 +353,33 @@ int main(int argc, char **argv)
 			free(dest);
 			return 2;
 		}
-		off = best;
+		start = best;
+		end = walk_chain(buf, sz, start, &records);
 	}
 
-	for (; off + 20 < sz;) {
+	names = calloc(records, sizeof(*names));
+	if (!names) {
+		free(buf);
+		free(dest);
+		if (json)
+			print_json("memory", path);
+		return 1;
+	}
+	name_count = index_names(buf, start, end, names);
+	for (off = start; off + 20 <= end;) {
 		unsigned char type;
-		uint32_t len, usize;
+		uint32_t len, usize, id, version;
+		const struct object_name *name;
 		long plen;
 
-		if (buf[off] != 0x85 || buf[off + 1] != 0x19 || buf[off + 3] != 0xE0)
-			break;
 		type = buf[off + 2];
 		len = rd32(buf + off + 4);
-		if (len < 20 || len > 0x40000 || off + (long)len > sz)
-			break;
+		id = rd32(buf + off + 12);
+		version = rd32(buf + off + 16);
 
-		records++;
-		if (type == 2 && len > 0x44) {
+		name = bsearch(&(struct object_name){ .id = id }, names, name_count,
+			       sizeof(*names), by_id);
+		if (type == 2 && len > 0x44 && name && name->factory) {
 			unsigned char *pl = buf + off + 0x44;
 
 			usize = rd32(buf + off + 0x1c);
@@ -313,23 +390,23 @@ int main(int argc, char **argv)
 
 				if (puff(dest, &dlen, pl + 2, &slen) == 0) {
 					dest[dlen] = 0;
-					parse_uci((char *)dest);
+					parse_uci((char *)dest, version, id);
 					decoded++;
 				}
 			} else {
 				memcpy(dest, pl, plen);
 				dest[plen] = 0;
-				parse_uci((char *)dest);
+				parse_uci((char *)dest, version, id);
 				decoded++;
 			}
 		}
 		off += (long)((len + 3) & ~3u);
 	}
 
+	free(names);
 	found = kv_get("SerialNumber") || kv_get("brmac") || kv_get("GponSN");
 	if (!json) {
-		printf("分区: %s  记录: %d  解出文本: %d  字段: %d\n",
-		       path, records, decoded, g_n);
+		printf("分区: %s  记录: %d  出厂配置: %d\n", path, records, decoded);
 		const char *keys[] = {"SerialNumber", "brmac", "GponSN", "pon_flag", "pon_mode", NULL};
 		for (i = 0; keys[i]; i++)
 			if (kv_get(keys[i]))

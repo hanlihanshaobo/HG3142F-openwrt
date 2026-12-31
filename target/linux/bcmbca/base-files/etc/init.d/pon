@@ -23,16 +23,25 @@ start() {
 	[ "$mode" = gpon ] || { logger -t pon "unsupported PON mode"; return 1; }
 	[ ! -d /sys/class/net/gpondef ] || return 0
 	umask 077
-	/root/pon/pon50-up.sh --check > "$LOG" 2>&1 || return 1
+	# A volatile counter would permit an endless boot loop after a reset.
+	grep -q ' /overlay ubifs rw[, ]' /proc/mounts || {
+		logger -t pon "skip: no persistent overlay"
+		return 1
+	}
+	mkdir /var/run/hg3142f-pon.lock || return 1
+	trap 'rmdir /var/run/hg3142f-pon.lock' EXIT
 
 	n=0
 	[ -f "$CNT" ] && n=$(cat "$CNT" 2>/dev/null)
-	case "$n" in ''|*[!0-9]*) n=0 ;; esac
-	if [ "$n" -ge 2 ]; then
+	case "$n" in
+	0|1) ;;
+	*)
 		logger -t pon "skip: previous failures $n"
 		return 1
-	fi
-	echo $((n + 1)) > "$CNT"
+		;;
+	esac
+	/root/pon/pon50-up.sh --check > "$LOG" 2>&1 || return 1
+	echo $((n + 1)) > "$CNT.tmp" && mv "$CNT.tmp" "$CNT" || return 1
 	sync
 
 	if /root/pon/pon50-up.sh > "$LOG" 2>&1 && ip link show gpondef > /dev/null 2>&1; then

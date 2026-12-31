@@ -7,6 +7,7 @@ jobs=${JOBS:-$(nproc)}
 case "$jobs" in ''|0*|*[!0-9]*) echo "Invalid JOBS: $jobs" >&2; exit 1;; esac
 
 (cd vendor && sha256sum -c SHA256SUMS)
+python3 scripts/test-hg3142f-cfgstore.py
 cp configs/fiberhome-hg3142f.config .config
 make defconfig
 for symbol in TARGET_bcmbca_generic_DEVICE_fiberhome_hg3142f LINUX_4_19 \

@@ -5,7 +5,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-hg3142f-pon
 PKG_VERSION:=1.0
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -14,7 +14,7 @@ define Package/luci-app-hg3142f-pon
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=PON management for HG3142F
-  DEPENDS:=+luci-base +luci-mod-status +hg3142f-cfgstore
+  DEPENDS:=+luci-base +luci-mod-status +hg3142f-cfgstore +jshn +rpcd-mod-file
   PKGARCH:=all
 endef
 

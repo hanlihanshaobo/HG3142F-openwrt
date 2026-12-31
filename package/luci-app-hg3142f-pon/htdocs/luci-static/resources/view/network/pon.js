@@ -38,7 +38,6 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.load('pon'),
-			uci.load('network'),
 			this.readFactory(),
 			this.readStatus()
 		]);
@@ -69,9 +68,10 @@ return view.extend({
 	},
 
 	render: function(data) {
-		var f = data[2] || {};
-		var st = data[3] || {};
+		var f = data[1] || {};
+		var st = data[2] || {};
 		var up = st.gpondef === 'up';
+		var writable = L.hasViewPermission() === true;
 
 		/* ---------- 顶部状态卡 ---------- */
 		var statusCard = E('div', { 'class': 'cbi-section' }, [
@@ -86,19 +86,34 @@ return view.extend({
 				E('table', { 'class': 'table' }, [
 					row(_('数据口'), st.gpondef || 'absent', true),
 					row(_('开机自启'), st.enabled === '1' ? _('开启') : _('关闭'), false),
-					row(_('内核'), st.kernel || '—', true)
+					row(_('内核'), st.kernel || '—', true),
+					row(_('连续失败次数'), st.failures >= 2 ? _('已停止重试，请检查串口日志') : st.failures, false)
 				]),
 				st.log ? E('pre', { 'style': 'white-space:pre-wrap;max-height:12em;overflow:auto;margin-top:.6em;font-size:90%' }, [ st.log ]) : '',
 				E('button', {
+					'class': 'btn cbi-button',
+					'disabled': writable ? null : 'disabled',
+					'style': 'margin-right:.6em',
+					'click': ui.createHandlerFn(this, function() {
+						return fs.exec('/root/pon/pon50-up.sh', [ '--check' ]).then(function(res) {
+							var message = res.code === 0
+								? _('槽 2 运行文件检查通过，未加载驱动。')
+								: _('检查失败：%s').format(res.stderr || _('请检查槽 2 和内核版本。'));
+							ui.addNotification(null, E('p', {}, [ message ]), res.code === 0 ? 'info' : 'error');
+						});
+					})
+				}, _('检查运行环境')),
+				E('button', {
 					'class': 'btn cbi-button cbi-button-action',
+					'disabled': writable && st.failures < 2 && st.kernel === '4.19.235' ? null : 'disabled',
 					'style': 'margin-top:.6em',
 					'click': ui.createHandlerFn(this, function() {
 						if (!confirm(_('注意：当前厂商 PON 栈拉起时会导致设备复位。确认继续？')))
 							return;
 						return fs.exec('/etc/init.d/pon', [ 'start' ]).then(function(res) {
-							ui.addNotification(null,
-								E('p', {}, _('已触发 PON 启动（退出码 %s），3 秒后刷新。').format(res.code)),
-								'info');
+							ui.addNotification(null, E('p', {}, [ res.code === 0
+								? _('启动命令已完成，3 秒后刷新。')
+								: _('启动失败，请检查运行环境及串口日志。') ]), res.code === 0 ? 'info' : 'error');
 							window.setTimeout(function() { location.reload(); }, 3000);
 						});
 					})
