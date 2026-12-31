@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the slot, volume map, kernel, rootfs and drivers before publishing."""
 import hashlib
+import json
 from pathlib import Path
 import struct
 import subprocess
@@ -87,6 +88,21 @@ def main(folder):
         require(extract(image, path) == extract(vendor_image, path), f"Changed module: {path}")
     require(extract(image, "root/pon/fhdrv_gpon_drv.ko") ==
             (VENDOR / "pon/fhdrv_gpon_drv.ko").read_bytes(), "Changed PON module")
+    require(extract(image, "root/pon/pon50-up.sh") ==
+            (VENDOR / "pon/pon50-up.sh").read_bytes(), "Changed PON startup script")
+    app = VENDOR.parent / "package/luci-app-hg3142f-pon"
+    menu = "usr/share/luci/menu.d/luci-app-hg3142f-pon.json"
+    view = "luci-static/resources/view/network/pon.js"
+    for target, source in [
+        ("www/" + view, "htdocs/" + view), (menu, "root/" + menu),
+        ("usr/sbin/hg3142f-pon-status", "root/usr/sbin/hg3142f-pon-status"),
+    ]:
+        require(extract(image, target) == (app / source).read_bytes(), f"Stale {target}")
+    routes = json.loads(extract(image, menu))
+    for page in ("status", "hardware", "config", "diagnostics"):
+        entry = routes["admin/onu/" + page]
+        require(entry["action"] == {"type": "view", "path": "network/pon"} and
+                entry["depends"]["acl"] == ["luci-app-hg3142f-pon"], f"Unexpected ONU route: {page}")
     print(f"HGUP slot 1: FIT and both rootfs payloads verified, {len(drivers)} vendor modules")
 
 

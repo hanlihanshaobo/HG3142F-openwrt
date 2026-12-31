@@ -4,173 +4,159 @@
 'require uci';
 'require fs';
 'require ui';
+'require poll';
 
-/*
- * HG3142F PON 管理页
- *
- * 结构参考 PonWRT-TYFZA1 的 luci-app-tyfza1-pon：
- *   顶部状态卡（链路 / 模式 / 驱动 / WAN）+ 分页表单（光链路 / 运营商认证）
- * 本机差异：PON 协议栈是厂商 fhdrv + bcm_pondrv，认证参数由 factory 分区
- * （cfgstore）在出厂时写入，页面上只读展示。
- */
+function text(value) {
+	return document.createTextNode(value == null || value === '' ? '—' : String(value));
+}
 
-function row(label, value, mono) {
-	var shown = (value === 0 || value) ? String(value) : '—';
-	return E('tr', { 'class': 'tr' }, [
-		E('td', { 'class': 'td left', 'width': '34%' }, [ label ]),
-		E('td', { 'class': 'td left' }, [
-			E('span', { 'style': mono ? 'font-family:monospace' : '' }, [ shown ])
+function section(title, rows) {
+	return E('div', { 'class': 'cbi-section' }, [
+		E('h3', {}, [ text(title) ]),
+		E('table', { 'class': 'table' }, rows.map(function(pair) {
+			return E('tr', { 'class': 'tr' }, [
+				E('td', { 'class': 'td left', 'width': '34%' }, [ text(pair[0]) ]),
+				E('td', { 'class': 'td left' }, [ text(pair[1]) ])
+			]);
+		}))
+	]);
+}
+
+function readJSON(path, args) {
+	return fs.exec(path, args).then(function(res) {
+		if (res.code !== 0)
+			return null;
+		return JSON.parse(res.stdout);
+	}).catch(function() { return null; });
+}
+
+function readStatus() {
+	return readJSON('/usr/sbin/hg3142f-pon-status', []);
+}
+
+function status(st) {
+	if (!st)
+		return E('p', {}, [ _('无法读取 PON 状态。') ]);
+	var port = { absent: _('未创建'), up: _('已启用'), down: _('已停用') };
+	var wan = { up: _('已连接'), pending: _('正在连接'), down: _('未连接') };
+	return E('div', {}, [
+		section(_('光口状态'), [
+			[ _('线路协议'), (st.mode || '').toUpperCase() ],
+			[ _('数据口 gpondef'), port[st.gpondef] || st.gpondef ],
+			[ _('OLT 注册'), _('未知，数据口启用不代表光线路已注册') ],
+			[ _('WAN 设备'), st.wan_device ],
+			[ _('WAN 协议'), (st.wan_proto || '').toUpperCase() ],
+			[ _('WAN 状态'), wan[st.wan_state] || _('未知') ],
+			[ _('WAN6 设备'), st.wan6_device ]
+		]),
+		section(_('数据口统计'), [
+			[ _('接收包数'), st.rx_packets ], [ _('发送包数'), st.tx_packets ],
+			[ _('接收错误'), st.rx_errors ], [ _('发送错误'), st.tx_errors ]
 		])
 	]);
 }
 
-function badge(label, value, ok) {
-	var shown = (value === 0 || value) ? String(value) : '—';
-	return E('div', { 'class': 'ifacebox', 'style': 'min-width:9em;margin-right:.6em' }, [
-		E('div', { 'class': 'ifacebox-head center ' + (ok ? 'active' : '') }, [ label ]),
-		E('div', { 'class': 'ifacebox-body center' }, [
-			E('strong', {}, [ shown ])
-		])
+function hardware(st, f) {
+	return E('div', {}, [
+		section(_('硬件'), [
+			[ _('内核'), st.kernel ], [ _('FPGA 位流'), st.fpga ],
+			[ _('FPGA 编号'), st.fpga_id ], [ _('已加载的关键 PON 模块'), st.modules ]
+		]),
+		f && f.status === 'ok' ? section(_('出厂信息'), [
+			[ _('设备序列号'), f.sn ], [ _('基座 MAC'), f.mac ],
+			[ _('GPON SN'), f.gpon_sn ], [ _('GPON SN（十六进制）'), f.gpon_sn_hex ],
+			[ _('认证密码（PLOAM）'), f.has_gpon_password ? _('已配置') : _('未读取到') ],
+			[ _('出厂模式'), f.pon_flag ], [ _('厂商 OUI'), f.oui ],
+			[ _('运营商资产码'), f.apei ]
+		]) : E('p', {}, [ _('未能从 factory 读取出厂信息。') ])
+	]);
+}
+
+function notify(message, ok) {
+	ui.addNotification(null, E('p', {}, [ text(message) ]), ok ? 'info' : 'error');
+}
+
+function diagnostics(st) {
+	var writable = L.hasViewPermission() === true && !st.running;
+	var ready = writable && st.overlay && st.kernel === '4.19.235' &&
+		st.gpondef === 'absent' && st.failures < 2;
+	return E('div', {}, [
+		section(_('启动诊断'), [
+			[ _('开机自启'), st.enabled === '1' ? _('开启') : _('关闭') ],
+			[ _('可写 UBIFS overlay'), st.overlay ? _('已挂载') : _('未挂载') ],
+			[ _('厂商初始化文件'), st.scratchpad ? _('已存在') : _('未创建') ],
+			[ _('连续未完成次数'), st.failures ],
+			[ _('当前任务'), st.running ? _('正在启动') : _('空闲') ]
+		]),
+		st.log ? E('div', {}, [
+			E('h4', {}, [ _('上次启动阶段') ]),
+			E('pre', {}, [ text(st.log) ])
+		]) : '',
+		E('p', {}, [ st.failures >= 2
+			? _('已停止重试。请通过串口检查启动日志，排除故障后再清除计数。')
+			: _('首次初始化可能写入 /data/scratchpad 并重启。手动启动时，重启后请检查上次启动阶段和计数。') ]),
+		E('button', {
+			'class': 'btn cbi-button', 'disabled': writable ? null : 'disabled',
+			'click': ui.createHandlerFn(this, function() {
+				return fs.exec('/root/pon/pon50-up.sh', [ '--check' ]).then(function(res) {
+					notify(res.code === 0 ? _('槽 2 文件检查通过，未加载驱动。')
+						: res.stderr || _('检查失败，请核对内核和槽 2。'), res.code === 0);
+				});
+			})
+		}, _('检查运行环境')), ' ',
+		E('button', {
+			'class': 'btn cbi-button cbi-button-action', 'disabled': ready ? null : 'disabled',
+			'click': ui.createHandlerFn(this, function() {
+				if (!confirm(_('启动厂商 GPON 驱动可能导致设备重启。确定继续？')))
+					return;
+				return fs.exec('/etc/init.d/pon', [ 'start' ]).then(function(res) {
+					notify(res.code === 0 ? _('驱动启动完成，请查看光口状态。')
+						: _('启动未完成，请检查串口日志。'), res.code === 0);
+					window.setTimeout(function() { location.reload(); }, 3000);
+				}).catch(function() {
+					notify(_('连接中断，设备可能正在重启。请稍后刷新并核对启动阶段。'), false);
+				});
+			})
+		}, _('立即启动 PON'))
 	]);
 }
 
 return view.extend({
 	load: function() {
-		return Promise.all([
-			uci.load('pon'),
-			this.readFactory(),
-			this.readStatus()
-		]);
-	},
+		this.page = L.env.dispatchpath.slice(-1)[0];
+		if (this.page === 'config' || this.page === 'pon')
+			return uci.load('pon');
 
-	readFactory: function() {
-		return fs.exec('/usr/sbin/hg3142f-cfgstore', [ '--json' ]).then(function(res) {
-			try {
-				return JSON.parse((res.stdout || '').trim());
-			} catch (e) {
-				return { status: 'error' };
-			}
-		}).catch(function() {
-			return { status: 'error' };
-		});
-	},
-
-	readStatus: function() {
-		return fs.exec('/usr/sbin/hg3142f-pon-status', []).then(function(res) {
-			try {
-				return JSON.parse((res.stdout || '').trim());
-			} catch (e) {
-				return {};
-			}
-		}).catch(function() {
-			return {};
-		});
+		this.handleSave = this.handleSaveApply = this.handleReset = null;
+		if (this.page === 'hardware')
+			return Promise.all([ readStatus(), readJSON('/usr/sbin/hg3142f-cfgstore', [ '--json' ]) ]);
+		return readStatus();
 	},
 
 	render: function(data) {
-		var f = data[1] || {};
-		var st = data[2] || {};
-		var up = st.gpondef === 'up';
-		var writable = L.hasViewPermission() === true;
+		if (this.page === 'hardware')
+			return hardware(data[0] || {}, data[1]);
+		if (this.page === 'diagnostics')
+			return data ? diagnostics.call(this, data) : status(null);
+		if (this.page !== 'config' && this.page !== 'pon') {
+			var box = E('div', {}, [ status(data) ]);
+			poll.add(function() {
+				return readStatus().then(function(st) { box.replaceChild(status(st), box.firstChild); });
+			}, 10);
+			return box;
+		}
 
-		/* ---------- 顶部状态卡 ---------- */
-		var statusCard = E('div', { 'class': 'cbi-section' }, [
-			E('h3', {}, [ _('PON 状态') ]),
-			E('div', { 'class': 'cbi-section-node' }, [
-				E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:.6em;margin-bottom:.8em' }, [
-					badge(_('数据口状态'), st.gpondef === 'absent' ? _('未创建') : st.gpondef, up),
-					badge(_('线路协议'), (st.mode || 'gpon').toUpperCase(), up),
-					badge(_('驱动模块'), st.modules, parseInt(st.modules) > 0),
-					badge(_('WAN 绑定'), st.wan_device, !!st.wan_device)
-				]),
-				E('table', { 'class': 'table' }, [
-					row(_('数据口'), st.gpondef || 'absent', true),
-					row(_('开机自启'), st.enabled === '1' ? _('开启') : _('关闭'), false),
-					row(_('内核'), st.kernel || '—', true),
-					row(_('连续失败次数'), st.failures >= 2 ? _('已停止重试，请检查串口日志') : st.failures, false)
-				]),
-				st.log ? E('pre', { 'style': 'white-space:pre-wrap;max-height:12em;overflow:auto;margin-top:.6em;font-size:90%' }, [ st.log ]) : '',
-				E('button', {
-					'class': 'btn cbi-button',
-					'disabled': writable ? null : 'disabled',
-					'style': 'margin-right:.6em',
-					'click': ui.createHandlerFn(this, function() {
-						return fs.exec('/root/pon/pon50-up.sh', [ '--check' ]).then(function(res) {
-							var message = res.code === 0
-								? _('槽 2 运行文件检查通过，未加载驱动。')
-								: _('检查失败：%s').format(res.stderr || _('请检查槽 2 和内核版本。'));
-							ui.addNotification(null, E('p', {}, [ message ]), res.code === 0 ? 'info' : 'error');
-						});
-					})
-				}, _('检查运行环境')),
-				E('button', {
-					'class': 'btn cbi-button cbi-button-action',
-					'disabled': writable && st.failures < 2 && st.kernel === '4.19.235' ? null : 'disabled',
-					'style': 'margin-top:.6em',
-					'click': ui.createHandlerFn(this, function() {
-						if (!confirm(_('注意：当前厂商 PON 栈拉起时会导致设备复位。确认继续？')))
-							return;
-						return fs.exec('/etc/init.d/pon', [ 'start' ]).then(function(res) {
-							ui.addNotification(null, E('p', {}, [ res.code === 0
-								? _('启动命令已完成，3 秒后刷新。')
-								: _('启动失败，请检查运行环境及串口日志。') ]), res.code === 0 ? 'info' : 'error');
-							window.setTimeout(function() { location.reload(); }, 3000);
-						});
-					})
-				}, _('立即启动 PON'))
-			])
-		]);
-
-		/* ---------- 配置表单 ---------- */
-		var m = new form.Map('pon', _('PON 管理'),
-			_('光链路与运营商认证。认证参数由 factory 分区（cfgstore）出厂写入，本页只读展示。'));
-
-		var s = m.section(form.NamedSection, 'pon', 'pon', _('光链路与认证'));
-		s.tab('link', _('光链路'));
-		s.tab('identity', _('运营商认证'));
-
-		var o = s.taboption('link', form.Flag, 'enabled', _('启用 PON 光链路'));
+		var m = new form.Map('pon', _('PON 设置'),
+			_('需要槽 2 原厂系统。首次初始化可能重启，连续两次未完成后停止尝试。'));
+		var s = m.section(form.NamedSection, 'pon', 'pon', _('光链路'));
+		var o = s.option(form.Flag, 'enabled', _('开机自动启动 PON'));
 		o.rmempty = false;
 		o.default = '0';
-		o.description = _('实验功能，依赖槽 2 原厂系统。启用后可能导致设备复位，默认关闭。');
-
-		o = s.taboption('link', form.ListValue, 'mode', _('线路协议'));
-		o.value('gpon', 'GPON · 下行 2.5G / 上行 1.25G（ITU-T G.984）');
+		o.description = _('关闭自启不会卸载当前运行的驱动。单次启动请前往 ONU → 诊断。');
+		o = s.option(form.ListValue, 'mode', _('线路协议'));
+		o.value('gpon', 'GPON (ITU-T G.984)');
 		o.default = 'gpon';
 		o.rmempty = false;
-		o.description = _('当前厂商启动脚本仅支持 GPON。数据口状态无法确认光线路注册结果。');
-
-		o = s.taboption('identity', form.DummyValue, '_sn', _('ONU 序列号（SN）'));
-		o.cfgvalue = function() { return f.sn || '—'; };
-
-		o = s.taboption('identity', form.DummyValue, '_gponsn', _('GPON SN'));
-		o.cfgvalue = function() {
-			if (!f.gpon_sn)
-				return '—';
-			return f.gpon_sn_hex ? (f.gpon_sn + '  (' + f.gpon_sn_hex + ')') : f.gpon_sn;
-		};
-
-		o = s.taboption('identity', form.DummyValue, '_ploam', _('GPON 认证密码（PLOAM）'));
-		o.cfgvalue = function() { return f.has_gpon_password ? _('已配置') : _('未读取到'); };
-
-		o = s.taboption('identity', form.DummyValue, '_mac', _('基座 MAC'));
-		o.cfgvalue = function() { return f.mac || '—'; };
-
-		o = s.taboption('identity', form.DummyValue, '_vendor', _('出厂模式 / 厂商 OUI'));
-		o.cfgvalue = function() {
-			return (f.pon_flag || '—') + ' · ' + (f.oui || '—');
-		};
-
-		o = s.taboption('identity', form.DummyValue, '_apei', _('运营商资产码（Apei）'));
-		o.cfgvalue = function() { return f.apei || '—'; };
-
-		o = s.taboption('identity', form.DummyValue, '_note', '');
-		o.cfgvalue = function() {
-			return _('以上参数从 factory 分区自动读取，本页仅显示认证密码的配置状态。');
-		};
-
-		return m.render().then(function(formNode) {
-			return E('div', {}, [ statusCard, formNode ]);
-		});
+		return m.render();
 	}
 });

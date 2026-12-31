@@ -42,6 +42,7 @@ for name in fhdrv_kdrv_board fhdrv_kdrv_board_impl fhdrv_kdrv_board_impl2 \
 	[ -s "$FHLIB/$name.ko" ] || fail "missing $name.ko"
 done
 for path in "$V/lib/ld-linux.so.3" "$FHROM/bin/fhdrv_xpon_init" \
+	"$V/lib/modules/4.19.235/kernel/drivers/usb/storage/usb-storage.ko" \
 	"$FHROM/fpga/fttr_top_pango_50h.bin" "$FHROM/fpga/fttr_top_pango_100h.bin" \
 	/root/pon/fhdrv_gpon_drv.ko; do
 	[ -s "$path" ] || fail "missing $path"
@@ -67,7 +68,9 @@ ln -sf fttr_top_pango_100h.bin /tmp/fpga/fttr_top_pango_100h_484.bin
 mount --bind /tmp/fpga $FHROM/fpga
 
 # 4. board/GPIO：impl 必须先于 impl2/impl3
-load $V/lib/modules/4.19.235/kernel/drivers/usb/storage/usb-storage.ko 2>/dev/null || :
+if [ ! -d /sys/module/usb_storage ]; then
+	load "$V/lib/modules/4.19.235/kernel/drivers/usb/storage/usb-storage.ko"
+fi
 load $FHLIB/fhdrv_kdrv_board.ko
 load $FHLIB/fhdrv_kdrv_board_impl.ko
 load $FHLIB/fhdrv_kdrv_board_impl2.ko
@@ -92,6 +95,9 @@ fi
 
 # 8. vendor xpon init
 stage fhdrv_xpon_init
+# The first call can restart the board while setting RdpaWanType. Persist
+# the last stage and the /data directory before entering the vendor stack.
+sync
 $V/lib/ld-linux.so.3 --library-path $V/lib:$FHROM/lib $FHROM/bin/fhdrv_xpon_init GPON
 
 # 9. device node + ethernet driver

@@ -10,8 +10,8 @@
 保留原有内核和设备树，编译 ARMv7 用户态、LuCI 和设备工具。
 目标目录和设备命名参考 [crysister/bcm685xx-immortalwrt](https://github.com/crysister/bcm685xx-immortalwrt)。
 
-> **适配中。** 旧版 4.19 镜像已实测 LAN、DHCP 和 LuCI。新版独立 target 需要重新验证启动和网络。
-> GPON 实验驱动曾引起设备复位，默认关闭。当前不能依赖光口直接上网。
+> **适配中。** 独立 target 已在 HG3142F 实机启动，验证了 UBIFS overlay、LAN2 千兆链路、DHCP、LuCI 和出厂 MAC。
+> GPON 默认关闭。实机已创建 `gpondef`，WAN 尚未获得租约，未验证 OLT 注册、OMCI 业务下发或光口上网。
 
 ## 硬件和分支
 
@@ -100,12 +100,26 @@ python3 scripts/verify-hg3142f.py out
 工具按对象名筛选 `factory_conf`，优先使用字段完整的版本，完整度相同时优先使用新版本，缺失字段由其他版本补齐。
 可用 `python3 scripts/test-hg3142f-cfgstore.py` 在编译机上运行合成样本测试。
 首次启动使用出厂基座 MAC 配置 `br-lan`，保留已有 MAC 和手动指定的 WAN 设备。
-LuCI **网络 → PON** 可查看出厂身份、认证参数是否已配置、内核版本及数据口状态。
+## ONU 管理
 
-GPON 试验功能运行时依赖槽 2 的原厂 `rootfs2`。可在 LuCI 点击“检查运行环境”，或在厂商内核上执行
-`/root/pon/pon50-up.sh --check`，只读挂载并检查所需文件，不加载驱动。
-手动启动或启用自动启动都可能触发复位。服务要求挂载可写的 UBIFS overlay 来保存尝试次数，连续两次失败后会停止尝试并保留上次日志。
-`gpondef` 出现只代表数据口已创建，不能据此判断 ONU 注册成功。
+LuCI 顶层 **ONU** 菜单提供以下页面，旧地址 `/cgi-bin/luci/admin/network/pon` 仍可进入设置。
+
+| 页面 | 内容 |
+| --- | --- |
+| 光口状态 | 每 10 秒更新 `gpondef`、收发统计和 netifd 的 WAN 状态，OLT 注册状态单独显示为未知 |
+| 硬件与出厂信息 | FPGA 位流、模块数量、SN、GPON SN、MAC；认证密码仅显示有无配置 |
+| PON 设置 | 控制 GPON 开机自启。关闭自启不会卸载已加载的驱动 |
+| 诊断 | 检查槽 2 依赖、查看启动阶段、尝试次数和持久化状态，手动启动一次 |
+
+GPON 运行时依赖槽 2 原厂 `rootfs2`。先在诊断页检查环境，或执行 `/root/pon/pon50-up.sh --check`。
+该检查只读挂载槽 2 并核对文件，不加载驱动。启动前请接好串口并保存工作。
+
+1. 在诊断页点击“立即启动 PON”，或运行 `/etc/init.d/pon start`。服务要求可写 UBIFS overlay。
+2. 实测首次调用 `fhdrv_xpon_init` 时，串口在 `serdes initialization: Done` 后出现 `start reboot system`，系统重启并保留 `/data/scratchpad`。若为手动启动，先检查文件、串口记录和尝试次数；确认无内核异常后再启动一次。
+3. 实测第二次启动加载 `pango_50h`，约 4 秒后 `gpondef` 为 `up`，IPv4 和 IPv6 防火墙均将其划入 WAN 区。`ifstatus wan` 仍显示 `pending`，数据口状态不能证明注册成功。
+
+连续两次启动未完成后服务停止尝试。先查看 `/root/pon-up.log` 和串口记录，确认故障已排除后再手动清除 `/etc/pon-autostart.count`。
+厂商 `gponctl getState` 在实机调试中曾伴随设备复位，原因未确认。管理页不调用它，也不创建 PLOAM 设备节点。
 
 ## 代码入口
 

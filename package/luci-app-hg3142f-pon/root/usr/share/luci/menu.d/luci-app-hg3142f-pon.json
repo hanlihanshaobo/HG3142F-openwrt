@@ -1,13 +1,36 @@
 {
+	"admin/onu": {
+		"title": "ONU",
+		"order": 45,
+		"action": { "type": "firstchild", "preferred": "status", "recurse": true },
+		"depends": { "acl": [ "luci-app-hg3142f-pon" ] }
+	},
+	"admin/onu/status": {
+		"title": "光口状态",
+		"order": 10,
+		"action": { "type": "view", "path": "network/pon" },
+		"depends": { "acl": [ "luci-app-hg3142f-pon" ] }
+	},
+	"admin/onu/hardware": {
+		"title": "硬件与出厂信息",
+		"order": 20,
+		"action": { "type": "view", "path": "network/pon" },
+		"depends": { "acl": [ "luci-app-hg3142f-pon" ] }
+	},
+	"admin/onu/config": {
+		"title": "PON 设置",
+		"order": 30,
+		"action": { "type": "view", "path": "network/pon" },
+		"depends": { "acl": [ "luci-app-hg3142f-pon" ] }
+	},
+	"admin/onu/diagnostics": {
+		"title": "诊断",
+		"order": 40,
+		"action": { "type": "view", "path": "network/pon" },
+		"depends": { "acl": [ "luci-app-hg3142f-pon" ] }
+	},
 	"admin/network/pon": {
-		"title": "PON",
-		"order": 25,
-		"action": {
-			"type": "view",
-			"path": "network/pon"
-		},
-		"depends": {
-			"acl": [ "luci-app-hg3142f-pon" ]
-		}
+		"action": { "type": "alias", "path": "admin/onu/config" },
+		"depends": { "acl": [ "luci-app-hg3142f-pon" ] }
 	}
 }
