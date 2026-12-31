@@ -12,8 +12,9 @@
  *       eth1 (LAN2, port 2): 1G internal QEGPHY (MDIO 3, BCA LED bit 7 / pin 52)
  *       eth2 (LAN3, port 1): 1G internal QEGPHY (MDIO 2, BCA LED bit 5 / pin 50)
  *       eth3 (LAN4, port 0): 1G internal QEGPHY (MDIO 1, BCA LED bit 3 / pin 48)
- *   - FTTH PON WAN: WAN_TOP @ 0x82db2000, RX_LOS=GPIO 8, TX_POWER=GPIO 9,
- *     LBE=GPIO 22 (active-high, pon_lbe_p), ROGUE=GPIO 10, I2C0 BOSA @ 0x50/0x51
+ *   - FTTH PON WAN: WAN_TOP @ 0x82db2000, TX_FAULT=GPIO 4, RX_LOS=GPIO 8,
+ *     TX_POWER=GPIO 9 (active-low TX_DIS), LBE=GPIO 22 (active-high, pon_lbe_p),
+ *     I2C0 BOSA @ 0x50/0x51
  *     (FiberHome binary BOSA calibration parsed at runtime from ubi_factory)
  *   - USB 3.0 xHCI + 2x EHCI + 2x OHCI (BPCM usb30 0x0004, USB1/USB2 LEDs)
  *   - BCA parallel LED controller (leds-bcm63138 @ 0xff800800) + GPIO LEDs (51, 55)
@@ -319,7 +320,8 @@
 		interrupt-names = "gpon_tx", "gpon_rx", "ngpon_tx_0",
 				  "ngpon_tx_1", "ngpon_rx";
 		los-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
-		tx-power-gpios = <&gpio0 9 GPIO_ACTIVE_HIGH>;
+		tx-power-gpios = <&gpio0 9 GPIO_ACTIVE_LOW>;
+		tx-fault-gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
 		brcm,lbe-pin = <22>;
 		brcm,lbe-func = <1>;
 		/*
@@ -328,8 +330,6 @@
 		 * MISC_3.laser_invert=0, FORCE_LBE_CTRL=0x1 LOW when OFF).
 		 */
 		brcm,lbe-active-high;
-		brcm,rogue-pin = <10>;
-		brcm,rogue-func = <2>;
 		i2c-bus = <&i2c0>;
 		brcm,bob-addr = <0x51>;
 		nvmem-cells = <&epon_mac 0>, <&gpon_sn>, <&device_sn>,
