@@ -60,12 +60,18 @@ struct bcm6858_ubus4_master_cfg {
 
 static const struct bcm6858_ubus4_master_cfg bcm6858_ubus4_masters[] = {
 	/*
-	 * USB30 (MST4) and PCIe0/2 (MST8/MST9) are non-coherent in DT
-	 * (no dma-coherent property); keep win0=0 (direct non-coherent MEMC
-	 * slave 1) to avoid ARM64 Normal-NC vs CCI-400 cacheable mismatch.
+	 * USB30 (MST4), SPU2/PDC (MST6), and PCIe0/2 (MST8/MST9) are
+	 * non-coherent in DT (no dma-coherent property); keep win0=0 (direct
+	 * non-coherent MEMC slave 1) to avoid ARM64 Normal-NC vs CCI-400
+	 * cacheable mismatch.
 	 */
 	{
 		.master_id = 4, .phys = 0x83038000UL, .remap_ddr = false,
+		.num_credits = 1, .credits = { { 1, 4 } },
+	},
+	/* SPU2 / PDC (MST6 @ 0x83030000): verified pmc_spu_power_up credits (1,4) -> MEMC */
+	{
+		.master_id = 6, .phys = 0x83030000UL, .remap_ddr = false,
 		.num_credits = 1, .credits = { { 1, 4 } },
 	},
 	{
@@ -850,6 +856,32 @@ int bcm6858_pmc_pcie_init(u32 core, bool dual_lane)
 	return bcm6858_pmc_ubus4_init(master_id);
 }
 
+/*
+ * Verified pmc_spu_power_up (Broadcom pmc_spu.c):
+ * PowerOnDevice(PMB_ADDR_CRYPTO = 0x0106) + UBUS4 master 6 (0x83030000)
+ * direct non-coherent MEMC credits (1, 4) for SPU-M/PDC DMA.
+ */
+int bcm6858_pmc_spu_init(void)
+{
+	int ret;
+
+	ret = bcm6858_pmc_ensure_mapped();
+	if (ret)
+		return ret;
+
+	/* Ensure UBUS4_SYS (0x83000000) is awake before programming MST_SPU (0x83030000) */
+	if (g_ubus4_sys && readl_relaxed(g_ubus4_sys) == 0U)
+		(void)bcm6858_pmc_wan_init();
+
+	bcm6858_wdt_gpio_kick();
+	ret = bcm6858_pmc_power_on_device(BCM6858_BPCM_DEV_SPU, BIT(24));
+	if (ret)
+		return ret;
+	usleep_range(1000, 1500);
+
+	return bcm6858_pmc_ubus4_init(6U);
+}
+
 int bcm6858_gpio_set_pinmux(u32 pin, u32 func)
 {
 	unsigned long flags;
@@ -1107,6 +1139,18 @@ static int __init bcm6858_pmc_early_init(void)
 		ret = bcm6858_pmc_pcie_init(core, dual);
 		pr_info("bcm6858_pmc: PCIe core %u (x%u) power-up %s (%d)\n",
 			core, dual ? 2U : 1U, ret ? "failed" : "OK", ret);
+	}
+
+	/* Power on SPU-M Hardware Crypto Engine (BPCM 0x0106 + UBUS4 master 6) */
+	for_each_compatible_node(np, NULL, "brcm,spum-crypto") {
+		if (of_device_is_available(np)) {
+			pr_info("bcm6858_pmc: powering SPU-M (0x0106)...\n");
+			ret = bcm6858_pmc_spu_init();
+			pr_info("bcm6858_pmc: SPU-M (0x0106) power-up %s (%d)\n",
+				ret ? "failed" : "OK", ret);
+			of_node_put(np);
+			break;
+		}
 	}
 
 	pr_info("bcm6858_pmc: PMC v2 DQM & UBUS4 early init complete\n");

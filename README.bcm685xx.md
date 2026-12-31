@@ -1,4 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
+> 🌐 Language: **English** | [简体中文](README.bcm685xx.zh-CN.md)
+
 # bcm685xx-immortalwrt — Broadcom BCM685xx Mainline Linux 6.18 ImmortalWrt Tree
 
 Pure-source ImmortalWrt buildroot tree targeting **Broadcom BCM685xx**
@@ -11,7 +13,8 @@ Pure-source ImmortalWrt buildroot tree targeting **Broadcom BCM685xx**
 
 - `target/linux/bcmbca/`: Broadcom BCMBCA target support (shared Linux 6.18 kernel
   config, FIT sysupgrade & initramfs recovery image builders, board LED/network
-  defaults, `bcm6856-tianyi-tewa-1108v.dts`, and `bcm6858-sony-g3000t.dts`).
+  defaults, `bcm6856-tianyi-tewa-1108v.dts`, `bcm6856-fiberhome-hg5382a3.dts`,
+  and `bcm6858-sony-g3000t.dts`).
 - `target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm685xx_xrdp_core.c`:
   Shared multi-SoC XRDP offload, PON WAN, and PMC dispatch core
   (`<linux/bcm6856_xrdp_offload.h>`), allowing `CONFIG_BCM6856_XRDP=y` and
@@ -31,6 +34,8 @@ Pure-source ImmortalWrt buildroot tree targeting **Broadcom BCM685xx**
   - `703-net-phy-realtek-fix-rtl8221b-null-priv-deref.patch`
   - `704-net-ethernet-broadcom-add-bcm6858-xrdp.patch`
   - `705-pci-brcmstb-add-bcm6858-support.patch` (Rev 3.20 PERST# & UBUS4 BAR1/BAR2 remap)
+  - `711-crypto-bcm-spu-enable-bcmbca.patch` (iProc PDC mailbox + SPU-M hardware crypto offload)
+  - `800-77-brcmfmac-bca-wfo-ops.patch` & `800-78-brcmfmac-bca-wfo-tc-offload.patch` (BCM43684 BCA-IPC Wi-Fi 6 WFO & TC flowtable hooks)
 - `configs/bcm685xx.config`: Tianyi TEWA-1108V (`BCM68560_B1`) baseline config.
 - `configs/fiberhome-hg5382a3.config`: FiberHome HG5382A3 (`BCM68560_B1`) baseline config (USB 3.0/2.0 + Runner + PON + Sys + LuCI; excludes FXS).
 - `configs/sony-g3000t.config`: Sony NSD-G3000T (`BCM68580_B0`) baseline config
@@ -52,7 +57,12 @@ cp configs/bcm685xx.config .config
 make defconfig
 make -j$(nproc)
 
-# 2b. Build Sony NSD-G3000T (BCM68580_B0)
+# 2b. Build FiberHome HG5382A3 (BCM68560_B1)
+cp configs/fiberhome-hg5382a3.config .config
+make defconfig
+make -j$(nproc)
+
+# 2c. Build Sony NSD-G3000T (BCM68580_B0)
 cp configs/sony-g3000t.config .config
 make defconfig
 make -j$(nproc)

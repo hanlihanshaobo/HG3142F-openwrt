@@ -13,8 +13,8 @@
  *       eth2 (LAN3, port 1): 1G internal QEGPHY (MDIO 2, BCA LED bit 5 / pin 50)
  *       eth3 (LAN4, port 0): 1G internal QEGPHY (MDIO 1, BCA LED bit 3 / pin 48)
  *   - FTTH PON WAN: WAN_TOP @ 0x82db2000, RX_LOS=GPIO 8, TX_POWER=GPIO 9,
- *     LBE=GPIO 22 (active-low), ROGUE=GPIO 10, I2C0 BOSA @ 0x50/0x51
- *     (UX3361 BOSA calibration parser in bcm6856-pon is developed in Phase 2)
+ *     LBE=GPIO 22 (active-high, pon_lbe_p), ROGUE=GPIO 10, I2C0 BOSA @ 0x50/0x51
+ *     (FiberHome binary BOSA calibration parsed at runtime from ubi_factory)
  *   - USB 3.0 xHCI + 2x EHCI + 2x OHCI (BPCM usb30 0x0004, USB1/USB2 LEDs)
  *   - BCA parallel LED controller (leds-bcm63138 @ 0xff800800) + GPIO LEDs (51, 55)
  *   - Reset button: GPIO 82 (gpio2 18, active-low)
@@ -44,7 +44,7 @@
 	chosen {
 		stdout-path = "serial0:115200n8";
 		rootdisk = <&ubi_rootdisk>;
-		bootargs = "earlycon=bcm63xx_uart,mmio,0xff800640,115200n8 console=ttyS0,115200n8 ubi.mtd=image ubi.block=0,owrt rootwait";
+		bootargs = "earlycon=bcm63xx_uart,mmio,0xff800640,115200n8 console=ttyS0,115200n8 ubi.block=0,owrt rootwait";
 	};
 
 	/*
@@ -322,8 +322,12 @@
 		tx-power-gpios = <&gpio0 9 GPIO_ACTIVE_HIGH>;
 		brcm,lbe-pin = <22>;
 		brcm,lbe-func = <1>;
-		/* HG5382A3 OEM lbe_polarity = 0 (active-low pon_lbe_n on GPIO 22) */
-		brcm,lbe-active-low;
+		/*
+		 * Verified against OEM fdt_968560REF (pon_lbe_p_pinmux on GPIO 22) +
+		 * OEM 4.19 opticaldet_detect() (lbe_polarity=1, tx_sd_polarity=1 ->
+		 * MISC_3.laser_invert=0, FORCE_LBE_CTRL=0x1 LOW when OFF).
+		 */
+		brcm,lbe-active-high;
 		brcm,rogue-pin = <10>;
 		brcm,rogue-func = <2>;
 		i2c-bus = <&i2c0>;

@@ -1,0 +1,125 @@
+From: BCM68580 XRDP WFO Bring-Up <dev@localhost>
+Subject: [PATCH] brcmfmac: expose WFO netdev ownership and TC_SETUP_FT offload hook
+
+Enable bidirectional BCM68580 NATC <-> Wi-Fi 6 WFO flowtable offload on
+BCM43684 BCA-IPC radios:
+  - Expose brcmf_netdev_belongs_to_drvr() / ops.owns_netdev so bcm6856_natc
+    can identify wlan0/wlan1 ingress & egress netdevs by radio_id (0=5G, 1=2.4G).
+  - Forward ndo_setup_tc(TC_SETUP_FT / TC_SETUP_CLSFLOWER) to
+    bcm6858_wfo_setup_tc() and advertise NETIF_F_HW_TC under
+    CONFIG_BCM685XX_XRDP_CORE.
+  - Zero effect when CONFIG_BCM685XX_XRDP_CORE is disabled.
+
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h	2026-12-31 14:01:42.809613155 +0800
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h	2026-12-31 14:01:42.828196681 +0800
+@@ -232,6 +232,10 @@
+ void brcmf_net_detach(struct net_device *ndev, bool locked);
+ int brcmf_net_mon_attach(struct brcmf_if *ifp);
+ void brcmf_net_setcarrier(struct brcmf_if *ifp, bool on);
++#if IS_ENABLED(CONFIG_BCM685XX_XRDP_CORE)
++bool brcmf_netdev_belongs_to_drvr(struct net_device *ndev,
++				  struct brcmf_pub *drvr);
++#endif
+ int __init brcmf_core_init(void);
+ void __exit brcmf_core_exit(void);
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c	2026-12-31 14:01:42.811592659 +0800
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c	2026-12-31 14:01:42.828393407 +0800
+@@ -15,6 +15,9 @@
+ #include <net/ipv6.h>
+ #include <brcmu_utils.h>
+ #include <brcmu_wifi.h>
++#if IS_ENABLED(CONFIG_BCM685XX_XRDP_CORE)
++#include <linux/bcm6856_xrdp_offload.h>
++#endif
+ 
+ #include "core.h"
+ #include "bus.h"
+@@ -647,14 +650,42 @@
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_BCM685XX_XRDP_CORE)
++static int brcmf_netdev_setup_tc(struct net_device *ndev,
++				 enum tc_setup_type type, void *type_data)
++{
++	u32 radio_id;
++
++	if (bcm6858_wfo_netdev_radio_id(ndev, &radio_id))
++		return -EOPNOTSUPP;
++	return bcm6858_wfo_setup_tc(radio_id, ndev, type, type_data);
++}
++#endif
++
+ static const struct net_device_ops brcmf_netdev_ops_pri = {
+ 	.ndo_open = brcmf_netdev_open,
+ 	.ndo_stop = brcmf_netdev_stop,
+ 	.ndo_start_xmit = brcmf_netdev_start_xmit,
+ 	.ndo_set_mac_address = brcmf_netdev_set_mac_address,
+-	.ndo_set_rx_mode = brcmf_netdev_set_multicast_list
++	.ndo_set_rx_mode = brcmf_netdev_set_multicast_list,
++#if IS_ENABLED(CONFIG_BCM685XX_XRDP_CORE)
++	.ndo_setup_tc = brcmf_netdev_setup_tc,
++#endif
+ };
+ 
++#if IS_ENABLED(CONFIG_BCM685XX_XRDP_CORE)
++bool brcmf_netdev_belongs_to_drvr(struct net_device *ndev,
++				  struct brcmf_pub *drvr)
++{
++	struct brcmf_if *ifp;
++
++	if (!ndev || !drvr || ndev->netdev_ops != &brcmf_netdev_ops_pri)
++		return false;
++	ifp = netdev_priv(ndev);
++	return ifp && ifp->drvr == drvr;
++}
++#endif
++
+ /* a dynamic WDS peer's interface (wds.c): no firmware state of its own */
+ static int brcmf_wds_open(struct net_device *ndev)
+ {
+@@ -686,6 +717,10 @@
+ 
+ 	/* set appropriate operations */
+ 	ndev->netdev_ops = &brcmf_netdev_ops_pri;
++#if IS_ENABLED(CONFIG_BCM685XX_XRDP_CORE)
++	ndev->hw_features |= NETIF_F_HW_TC;
++	ndev->features |= NETIF_F_HW_TC;
++#endif
+ 
+ 	ndev->needed_headroom += drvr->hdrlen;
+ 	ndev->ethtool_ops = &brcmf_ethtool_ops;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c	2026-12-31 14:01:42.813479010 +0800
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c	2026-12-31 14:01:42.829045074 +0800
+@@ -2709,6 +2709,21 @@
+ 	return brcmf_msgbuf_wfo_rx_deliver_fpm(bus_if->drvr, ifid, data, len);
+ }
+ 
++static bool brcmf_pcie_wfo_owns_netdev(void *priv, struct net_device *ndev)
++{
++	struct brcmf_pciedev_info *devinfo = priv;
++	struct brcmf_bus *bus_if;
++
++	if (!devinfo || devinfo->state != BRCMFMAC_PCIE_STATE_UP || !ndev)
++		return false;
++
++	bus_if = dev_get_drvdata(&devinfo->pdev->dev);
++	if (!bus_if || !bus_if->drvr)
++		return false;
++
++	return brcmf_netdev_belongs_to_drvr(ndev, bus_if->drvr);
++}
++
+ static void brcmf_pcie_wfo_register(struct brcmf_pciedev_info *devinfo)
+ {
+ 	struct bcm6858_wfo_radio_ops ops = {};
+@@ -2780,6 +2795,7 @@
+ 	ops.get_flowring_info = brcmf_pcie_wfo_get_flowring_info;
+ 	ops.set_wfo_datapath = brcmf_pcie_wfo_set_datapath;
+ 	ops.rx_deliver_fpm = brcmf_pcie_wfo_rx_deliver_fpm;
++	ops.owns_netdev = brcmf_pcie_wfo_owns_netdev;
+ 
+ 	if (!bcm6858_wfo_register_radio(&ops)) {
+ 		devinfo->wfo_registered = true;

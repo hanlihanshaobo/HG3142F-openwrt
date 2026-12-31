@@ -38,6 +38,9 @@
 #define BCM6858_WAN_BBH_ID		8U
 #define BCM6858_RNR_NUM_CORES		16
 #define BCM6858_RNR_NUM_QUADS		4
+#define BCM6858_RX_NUM_QUADS		4U
+#define BCM6858_RX_RSS_QUADS		3U	/* Q1=Core 7, Q2=Core 11, Q3=Core 15 */
+#define BCM6858_RX_IRQ_MASK_ALL		GENMASK(BCM6858_RX_NUM_QUADS - 1U, 0)
 #define BCM6858_PON_MAX_TCONTS		40U
 #define BCM6858_PON_MAX_FLOWS		256U
 #define BCM6858_PON_MAX_MTU		2000U
@@ -364,13 +367,17 @@
 #define BCM6858_SBPM_GL_TRSH		0x04cU
 #define BCM6858_SBPM_UG0_TRSH		0x050U
 #define BCM6858_SBPM_UG1_TRSH		0x054U
+#define BCM6858_SBPM_UG0_BAC		0x078U
+#define BCM6858_SBPM_UG1_BAC		0x07cU
 #define BCM6858_SBPM_GL_BAC		0x098U
 #define BCM6858_SBPM_UG0_EXCL_HIGH_TRSH	0x09cU
 #define BCM6858_SBPM_UG1_EXCL_HIGH_TRSH	0x100U
 #define BCM6858_SBPM_UG0_EXCL_LOW_TRSH	0x104U
 #define BCM6858_SBPM_UG1_EXCL_LOW_TRSH	0x108U
+#define BCM6858_SBPM_UG_STATUS		0x11cU
 #define BCM6858_SBPM_UG_MAP_LOW		0x18cU
 #define BCM6858_SBPM_UG_MAP_HIGH	0x190U
+#define BCM6858_SBPM_UG_BAC_MAX		0x1acU
 #define BCM6858_SBPM_ISR		0x200U
 #define BCM6858_SBPM_MAX_BNS		4092U	/* 0..4091 (0xffb) in 512 KiB PSRAM */
 #define BCM6858_SBPM_BLK_SIZE		128U
@@ -434,7 +441,17 @@
 #define BCM6858_BBH_TX_TXRSTCMD		0x0b0U
 #define BCM6858_BBH_TX_WAN_PDBASE	0x100U
 #define BCM6858_BBH_TX_WAN_PDSIZE	0x150U
+#define BCM6858_BBH_TX_WAN_PDWKUPH	0x200U
+#define BCM6858_BBH_TX_WAN_PD_BYTE_TH	0x250U
+#define BCM6858_BBH_TX_WAN_PD_BYTE_TH_EN 0x300U
+#define BCM6858_BBH_TX_WAN_PDEMPTY	0x304U
+#define BCM6858_BBH_TX_WAN_STSRNRCFG_1(i) (0x310U + ((i) * 4U))
+#define BCM6858_BBH_TX_WAN_STSRNRCFG_2(i) (0x320U + ((i) * 4U))
+#define BCM6858_BBH_TX_WAN_MSGRNRCFG_1(i) (0x330U + ((i) * 4U))
+#define BCM6858_BBH_TX_WAN_MSGRNRCFG_2(i) (0x340U + ((i) * 4U))
+#define BCM6858_BBH_TX_WAN_EPNCFG	0x350U
 #define BCM6858_BBH_TX_WAN_FLOW2PORT	0x354U
+#define BCM6858_BBH_TX_WAN_TS		0x358U
 #define BCM6858_BBH_TX_LAN_PDBASE	0x400U
 #define BCM6858_BBH_TX_LAN_PDSIZE	0x450U
 #define BCM6858_BBH_TX_LAN_PDEMPTY	0x604U
@@ -442,10 +459,17 @@
 #define BCM6858_BBH_TX_DBG_SRAMPD	0x700U
 #define BCM6858_BBH_TX_DBG_DDRPD	0x704U
 #define BCM6858_BBH_TX_DBG_PDDROP	0x708U
+#define BCM6858_BBH_TX_DBG_STSCNT	0x710U
+#define BCM6858_BBH_TX_DBG_STSDROP	0x714U
+#define BCM6858_BBH_TX_DBG_MSGCNT	0x718U
+#define BCM6858_BBH_TX_DBG_MSGDROP	0x71cU
+#define BCM6858_BBH_TX_DBG_GETNEXTNULL	0x720U
 #define BCM6858_BBH_TX_DBG_FLUSHPKTS	0x724U
 #define BCM6858_BBH_TX_DBG_LENERR	0x728U
 #define BCM6858_BBH_TX_DBG_SRAMPKT	0x730U
 #define BCM6858_BBH_TX_DBG_DDRPKT	0x734U
+#define BCM6858_BBH_TX_DBG_SRAMBYTE	0x738U
+#define BCM6858_BBH_TX_DBG_DDRBYTE	0x73cU
 
 #define BCM6858_BBH_RX_BBCFG		0x000U
 #define BCM6858_BBH_RX_DISPVIQ		0x004U
@@ -547,6 +571,13 @@
 #define BCM6858_BBH_TAP_C6_TAIL		0x1090U
 #define BCM6858_BBH_TAP_C7_TAIL		0x1140U
 #define BCM6858_BBH_RX_IRQ1_ITR_VAL	0x1148U
+#define BCM6858_BBH_TAP_C11_TAIL	0x1b60U
+#define BCM6858_BBH_TAP_C15_TAIL	0x1b64U
+#define BCM6858_BBH_TAP_C10_TAIL	0x1b68U
+#define BCM6858_BBH_RX_IRQ2_ITR_VAL	0x1b70U
+#define BCM6858_BBH_RX_IRQ3_ITR_VAL	0x1b78U
+#define BCM6858_BBH_FP_IPC_DDR_PA	0x1bc0U /* BE32: 48 KiB Coherent DDR IPC Arena PA */
+#define BCM6858_BBH_FP_C1_DB_SEQ	0x1bc8U /* BE32: Core 0 -> Core 1 FP TX enqueue seq */
 #define BCM6858_BBH_FP_TCAM_VERDICT_W2	0x11e0U
 #define BCM6858_BBH_FP_STAT_TCAM_HITS	0x11e8U
 #define BCM6858_BBH_FP_STAT_TCAM_DROP	0x11ecU
@@ -567,7 +598,27 @@
 #define BCM6858_RX_META_FLOW_MASK	0xffU
 #define BCM6858_RX_META_EXC		BIT(0)
 #define BCM6858_TCAM_SKB_PRIO_MAGIC	0x5c000000U
+#define BCM6858_TCAM_SKB_PRIO_MASK	0xff000000U
 #define BCM6858_MAX_FRAME		0x7ffU
+#define BCM6858_RX_DMA_MAX_FRAME	2046U
+#define BCM6858_TX_C1_NUM_QUEUES	8U
+#define BCM6858_C1_WAN_SEQ		0x0300U
+#define BCM6858_C1_WAN_SEQ_QWORD	0x0060U /* 0x0300 / 8 for BBH_TX_WAN RNRCFG_2(1) */
+#define BCM6858_C1_PON_CFG		0x0330U
+#define BCM6858_C1_WAN_HOST_CNT		0x0340U
+#define BCM6858_C1_WAN_FP_CNT		0x0370U
+#define BCM6858_C1_LAN_SEQ		0x03b0U /* 64B: 8B-strided BBH_TX[bbh] seq in Core 1 */
+#define BCM6858_C1_LAN_SEQ_QWORD	0x0076U /* 0x03b0 / 8 for BBH_TX_LAN RNRCFG_2(1) */
+#define BCM6858_C1_RNRCFG1_SCRATCH	0x007f007eU /* Core 1 0x03f0/0x03f8 scratch */
+/* Dedicated EPON STS/MSG Runner egress-counter scratch qwords (zero collision) */
+#define BCM6858_C0_WAN_STS_PTR_QWORD	0x03c0U /* Core 0 0x1e00..0x1e3f (64B) */
+#define BCM6858_C0_WAN_STS_TCONT_QWORD	0x03d0U /* Core 0 0x1e80 */
+#define BCM6858_C0_WAN_MSG_TCONT_QWORD	0x03d2U /* Core 0 0x1e90 */
+#define BCM6858_C0_WAN_MSG_PTR_QWORD	0x03d4U /* Core 0 0x1ea0 */
+#define BCM6858_C1_WAN_STS_PTR_QWORD	0x00a0U /* Core 1 0x0500..0x053f (64B) */
+#define BCM6858_C1_WAN_STS_TCONT_QWORD	0x00b0U /* Core 1 0x0580 */
+#define BCM6858_C1_WAN_MSG_TCONT_QWORD	0x00b2U /* Core 1 0x0590 */
+#define BCM6858_C1_WAN_MSG_PTR_QWORD	0x00b4U /* Core 1 0x05a0 */
 #define BCM6858_MAX_RX_BLOCKS		32U
 
 /* Firmware filenames (pure-source Runner + user-extracted optional PHY/Merlin) */
@@ -661,6 +712,31 @@ struct bcm6858_port_stats {
 	u64_stats_t errors;
 } ____cacheline_aligned;
 
+struct bcm6858_fdb_cache {
+	u8 smac[ETH_ALEN];
+	u16 vid;
+	unsigned long jiffies;
+	bool valid;
+} ____cacheline_aligned;
+
+struct bcm6858_rx_rss_quad {
+	struct bcm6858_xrdp_priv *priv;
+	struct net_device *napi_dev;
+	struct napi_struct napi;
+	void __iomem *core_mem;		/* Core 7/11/15 private 16 KiB SRAM */
+	void __iomem *wakeup_reg;	/* Core 7/11/15 CFG_CPU_WAKEUP MMIO */
+	struct device *dma_dev;
+	void *ddr_va;
+	dma_addr_t ddr_pa;
+	u32 cons_idx;
+	u64 pkts;
+	u64 irq_count;
+	int irq;
+	u8 q_idx;			/* 1=Core 7, 2=Core 11, 3=Core 15 */
+	u8 core_id;			/* 7, 11, 15 */
+	bool active;
+} ____cacheline_aligned;
+
 struct bcm6858_port {
 	struct bcm6858_xrdp_priv *priv;
 	struct net_device *ndev;
@@ -679,10 +755,14 @@ struct bcm6858_port {
 	int speed;
 	int duplex;
 	struct bcm6858_port_stats rx_stats;
+	struct bcm6858_port_stats rx_rss_stats[BCM6858_RX_RSS_QUADS];
 	struct bcm6858_port_stats tx_stats;
 	struct bcm6858_port_stats pon_offload_rx_stats;
 	spinlock_t mib_lock;
 	struct bcm6858_mib_shadow mib;
+
+	/* Lockless per-RX-queue FDB tap dedup cache (avoids redundant Core 4 MMIO) */
+	struct bcm6858_fdb_cache fdb_cache[BCM6858_RX_NUM_QUADS];
 };
 
 struct bcm6858_xrdp_priv {
@@ -724,18 +804,39 @@ struct bcm6858_xrdp_priv {
 	bool tx_ring_active;
 	bool tx_pktgen_quiesced;
 	u32 tx_ring_prod;
+	u32 tx_doorbell_pending;
+	u64 fpm_tx_pkts;
+	u64 fpm_tx_alloc_fail;
+	u64 sbpm_tx_pkts;
 	u8 tx_seq[BCM6858_MAX_PORTS];
 	u8 rx_idx;
 	bool rx_synced;
+	bool sbpm_free_pending;
+	u16 sbpm_free_bn;
 
-	/* Shared NAPI Q0 (GIC_SPI 128) + RSS Q1 (GIC_SPI 129) */
+	/* Dedicated Core 1 (tx_qos_engine) 8-queue Host TX + Fastpath Pacer state */
+	bool tx_core1_active;
+	void __iomem *tx_c1_mem;
+	void __iomem *tx_c1_wakeup;
+	u32 tx_c1_prod[BCM6858_TX_C1_NUM_QUEUES];
+	u32 tx_c1_red_cons;
+
+	/* Dedicated Core 3 (rx_dma_engine) 128-slot Cacheable DDR RX DMA state */
+	bool rx_c3_active;
+	void __iomem *rx_c3_mem;
+	struct device *rx_c3_dma_dev;
+	void *rx_c3_ddr_va;
+	dma_addr_t rx_c3_ddr_pa;
+	u32 rx_c3_cons;
+	u64 rx_c3_pkts;
+
+	/* Shared NAPI Q0 (GIC_SPI 128 -> CPU 0) + 3 Symmetric RSS Quads (129..131 -> CPU 1..3) */
 	struct net_device *napi_dev;
 	struct napi_struct rx_napi;
-	struct net_device *napi_dev1;
-	struct napi_struct rx_napi1;
+	struct bcm6858_rx_rss_quad rx_rss[BCM6858_RX_RSS_QUADS];
 	struct hrtimer rx_timer;
 	int rx_irq;
-	int rx_irq1;
+	u64 rx_irq_count;
 	bool use_rx_irq;
 
 	/* Ports indexed by logical port_id (0, 1, 2, 4 LAN; 6 pon0) */
@@ -766,6 +867,36 @@ struct bcm6858_xrdp_priv {
 	void __iomem *fdb_c4_mem;
 	void __iomem *fdb_c4_wakeup;
 	u32 fdb_c4_tail;
+
+	/* Core 10 (fp_10g_dual: eth3 LPORT 4/BBH 0 + pon0 WAN BBH 8) fastpath tap state */
+	spinlock_t fp10g_lock;
+	bool fp10g_en;
+	void __iomem *c10_mem;
+	void __iomem *c10_wakeup;
+
+	/* Core 13 (hw_netflow_filter) live NetFlow + DNS/SNI drop-filter tap state */
+	spinlock_t nf_lock;
+	bool nf_c13_active;
+	void __iomem *nf_c13_mem;
+	void __iomem *nf_c13_wakeup;
+	u32 nf_c13_prod;
+	u32 nf_drop_cnt;
+	u8 nf_drop_lens[16];
+	char nf_drop_pats[16][56];
+
+	/* Core 14 (hw_tap_burst) live 240B PCAP tap + 1ms microburst telemetry state */
+	spinlock_t tap_lock;
+	bool tap_c14_active;
+	void __iomem *tap_c14_mem;
+	void __iomem *tap_c14_wakeup;
+	u32 tap_c14_cfg1;
+	u32 tap_c14_prod;
+	u32 tap_c14_pending;
+	u32 tap_c14_last_ms;
+
+	/* 48 KiB Coherent DDR IPC Arena (BCM68580 inter-Runner ring transport) */
+	void *ipc_ddr_va;
+	dma_addr_t ipc_ddr_pa;
 	u8 smac_tbl[BCM6858_BBH_SMAC_SLOTS][ETH_ALEN];
 	u8 smac_valid_mask;
 	u32 smac_refcnt[BCM6858_BBH_SMAC_SLOTS];
@@ -801,6 +932,7 @@ int bcm6858_pmc_lport_init(void);
 int bcm6858_pmc_xrdp_init(void);
 int bcm6858_pmc_usb_init(void);
 int bcm6858_pmc_pcie_init(u32 core, bool dual_lane);
+int bcm6858_pmc_spu_init(void);
 int bcm6858_gpio_set_pinmux(u32 pin, u32 func);
 void bcm6858_gpio_set_output(u32 pin, bool high);
 void bcm6858_wdt_gpio_kick(void);

@@ -34,7 +34,7 @@
 	chosen {
 		stdout-path = "serial0:115200n8";
 		rootdisk = <&ubi_rootdisk>;
-		bootargs = "earlycon=bcm63xx_uart,mmio,0xff800640,115200n8 console=ttyS0,115200n8 ubi.mtd=image ubi.block=0,owrt rootwait";
+		bootargs = "earlycon=bcm63xx_uart,mmio,0xff800640,115200n8 console=ttyS0,115200n8 ubi.block=0,owrt rootwait";
 	};
 
 	/*
@@ -260,14 +260,21 @@
 		interrupt-names = "gpon_tx", "gpon_rx", "ngpon_tx_0",
 				  "ngpon_tx_1", "ngpon_rx";
 		los-gpios = <&gpio0 8 GPIO_ACTIVE_HIGH>;
+		/*
+		 * Hardware-verified on TEWA-1108V Semtech GN28L97B BOSA:
+		 *   - GPIO 8 is active-HIGH RX Signal Detect (1=light, 0=dark)
+		 *   - A2h[0x6E] bit 1 is active-HIGH RX Signal Detect (0x42=light, 0x40=dark)
+		 */
+		brcm,los-gpio-is-sd;
+		brcm,i2c-rx-los-is-sd;
 		tx-power-gpios = <&gpio0 12 GPIO_ACTIVE_HIGH>;
 		brcm,lbe-pin = <22>;
 		brcm,lbe-func = <1>;
 		/*
-		 * LASER SAFETY: TEWA-1108V Semtech GN28L97B has verified
-		 * lbe_polarity = 1 (ACTIVE-HIGH pon_lbe_p on GPIO22); do NOT
-		 * set brcm,lbe-active-low!
+		 * LASER SAFETY: TEWA-1108V OEM vmlinux trx_usr[0] (GN28L97B) uses
+		 * lbe_polarity = 0 (ACTIVE-LOW pon_lbe_n on GPIO22), tx_sd_polarity = 1.
 		 */
+		brcm,lbe-active-low;
 		brcm,rogue-pin = <10>;
 		brcm,rogue-func = <2>;
 		i2c-bus = <&i2c0>;

@@ -1,0 +1,36 @@
+From: BCM68580 OpenWrt Contributors <dev@openwrt.org>
+Subject: [PATCH] crypto/mailbox: bcm: enable BCM_PDC_MBOX and CRYPTO_DEV_BCM_SPU on ARCH_BCMBCA
+
+Broadcom BCM68580 (bcmbca) integrates an iProc PDC mailbox at 0x8001c000
+(GIC SPI 118) paired with an SPU-M symmetric crypto/hash offload engine at
+0x8001d000 (powered via PMC BPCM 0x0106 and UBUS4 master 6 @ 0x83030000).
+Allow selecting BCM_PDC_MBOX and CRYPTO_DEV_BCM_SPU on ARCH_BCMBCA.
+
+Signed-off-by: BCM68580 OpenWrt Contributors <dev@openwrt.org>
+---
+ drivers/crypto/Kconfig  | 2 +-
+ drivers/mailbox/Kconfig | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -763,7 +763,7 @@ config CRYPTO_DEV_ROCKCHIP
+ 
+ config CRYPTO_DEV_BCM_SPU
+ 	tristate "Broadcom symmetric crypto/hash acceleration support"
+-	depends on ARCH_BCM_IPROC
++	depends on ARCH_BCM_IPROC || ARCH_BCMBCA
+ 	depends on MAILBOX
+ 	default m
+ 	select CRYPTO_AUTHENC
+--- a/drivers/mailbox/Kconfig
++++ b/drivers/mailbox/Kconfig
+@@ -250,7 +250,7 @@ config BCM2835_MBOX
+ 
+ config BCM_PDC_MBOX
+ 	tristate "Broadcom FlexSparx DMA Mailbox"
+-	depends on ARCH_BCM_IPROC || COMPILE_TEST
++	depends on ARCH_BCM_IPROC || ARCH_BCMBCA || COMPILE_TEST
+ 	help
+ 	  Mailbox implementation for the Broadcom FlexSparx DMA ring manager,
+ 	  which provides access to various offload engines on Broadcom

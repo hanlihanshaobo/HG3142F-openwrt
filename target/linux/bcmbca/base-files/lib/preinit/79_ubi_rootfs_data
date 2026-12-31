@@ -42,6 +42,20 @@ do_ensure_ubi_rootfs_data() {
 
 	read -r avail < /sys/class/ubi/ubi0/avail_eraseblocks 2>/dev/null || return 0
 
+	# HG5382A3 belt-and-suspenders anti-brick guard: if UBI spans > 1312 PEBs
+	# (> 164 MiB), verify loader PEB 2 uEnv actually holds the expanded 3-part
+	# 253 MiB mtdparts before creating/expanding rootfs_data past 1312 PEBs.
+	if grep -q "fiberhome,hg5382a3" /proc/device-tree/compatible 2>/dev/null; then
+		local total_ebs=0
+		read -r total_ebs < /sys/class/ubi/ubi0/total_eraseblocks 2>/dev/null || total_ebs=0
+		if [ "$total_ebs" -gt 1312 ] 2>/dev/null && [ -r /dev/mtd0 ]; then
+			if ! dd if=/dev/mtd0 bs=4096 skip=64 count=5 2>/dev/null | grep -aEq "[0-9]{9,}@2097152\(image\),[0-9]+@[0-9]+\(rsvd\)"; then
+				echo "bcm685xx: HG5382A3 loader still has 164 MiB mtdparts; skipping >164M rootfs_data expansion to prevent OEM U-Boot vtbl_check brick" > /dev/kmsg 2>/dev/null || true
+				return 0
+			fi
+		fi
+	fi
+
 	if [ ! -c /dev/ubi0 ] && [ -r /sys/class/ubi/ubi0/dev ]; then
 		local majmin
 		read -r majmin < /sys/class/ubi/ubi0/dev 2>/dev/null || true

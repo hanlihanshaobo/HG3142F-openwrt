@@ -37,7 +37,7 @@ define Device/fiberhome_hg5382a3
   SUPPORTED_DEVICES := fiberhome,hg5382a3 fh,hg5382a3
   DEVICE_DTS := bcm6856-fiberhome-hg5382a3
   DEVICE_PACKAGES := kmod-i2c-core i2c-tools ethtool uboot-envtools \
-	kmod-input-gpio-keys-polled kmod-usb3 kmod-usb2 kmod-usb-ohci \
+	kmod-usb3 kmod-usb2 kmod-usb-ohci \
 	kmod-usb-storage kmod-usb-storage-uas kmod-usb-ledtrig-usbport
 endef
 TARGET_DEVICES += fiberhome_hg5382a3

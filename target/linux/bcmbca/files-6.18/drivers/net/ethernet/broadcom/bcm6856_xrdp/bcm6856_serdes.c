@@ -830,11 +830,11 @@ static int bcm6856_rtl8221b_apply_board_tuning(struct phy_device *phydev)
 
 out:
 	if (ret)
-		phydev_warn(phydev, "TEWA-1108V RTL8221B tuning failed: %d\n",
+		phydev_warn(phydev, "BCM6856 RTL8221B tuning failed: %d\n",
 			    ret);
 	else
 		phydev_info(phydev,
-			    "TEWA-1108V RTL8221B SerDes tuning applied (2500BASE-X/SGMII, inband AN off, c45=%d)\n",
+			    "BCM6856 RTL8221B SerDes tuning applied (2500BASE-X/SGMII, inband AN off, c45=%d)\n",
 			    phydev->is_c45 ? 1 : 0);
 
 	return ret;

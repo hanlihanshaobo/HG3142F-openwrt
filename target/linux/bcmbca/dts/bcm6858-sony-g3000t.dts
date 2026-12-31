@@ -216,7 +216,10 @@
 			    "psram", "fpm", "xrdp", "gpio";
 		memory-region = <&rdp_fpm>;
 		interrupts = <GIC_SPI 128 IRQ_TYPE_LEVEL_HIGH>,
-			     <GIC_SPI 129 IRQ_TYPE_LEVEL_HIGH>;
+			     <GIC_SPI 129 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 130 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 131 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "rx-q0", "rx-q1", "rx-q2", "rx-q3";
 		status = "okay";
 
 		mdio {
@@ -324,6 +327,8 @@
 		tx-pwr-down-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;  /* GPIO 32 Optical TX PwrDn */
 		tx-power-gpios = <&gpio1 20 GPIO_ACTIVE_LOW>;    /* GPIO 52 PON TX Enable */
 		los-gpios = <&gpio1 17 GPIO_ACTIVE_HIGH>;        /* GPIO 49 WAN SD (0=dark, 1=SD) */
+		brcm,los-gpio-is-sd;
+		brcm,i2c-rx-los-is-sd;                           /* Sercomm 10G_EPON A2h[0x6E] bit 1 = SD */
 		brcm,rogue-pin = <56>;
 		brcm,rogue-func = <2>;                           /* GPIO 56 HW Rogue ONU */
 		brcm,lbe-active-low;
@@ -337,6 +342,24 @@
 	bcm6858_sys: sys {
 		compatible = "brcm,bcm6858-sys";
 		interrupts = <GIC_SPI 29 IRQ_TYPE_LEVEL_HIGH>;
+		status = "okay";
+	};
+
+	/* SPU-M Hardware Crypto Engine + PDC DMA Mailbox (PMC BPCM 0x0106 + UBUS4 MST 6) */
+	spu_pdc: mailbox@8001c000 {
+		compatible = "brcm,iproc-pdc-mbox";
+		reg = <0x0 0x8001c000 0x0 0x448>;
+		interrupts = <GIC_SPI 118 IRQ_TYPE_LEVEL_HIGH>;
+		#mbox-cells = <1>;
+		brcm,rx-status-len = <32>;
+		brcm,use-bcm-hdr;
+		status = "okay";
+	};
+
+	spu_crypto: crypto@8001d000 {
+		compatible = "brcm,spum-crypto";
+		reg = <0x0 0x8001d000 0x0 0x64>;
+		mboxes = <&spu_pdc 0>;
 		status = "okay";
 	};
 
