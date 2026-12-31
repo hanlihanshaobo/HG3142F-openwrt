@@ -56,13 +56,15 @@ def main(folder):
         "www/cgi-bin/luci", "usr/lib/lua/luci/i18n/base.zh-cn.lmo",
         "www/luci-static/resources/view/network/pon.js", "usr/sbin/hg3142f-cfgstore",
         "usr/sbin/hg3142f-pon-status", "etc/rc.d/S19bcm-vendor", "etc/rc.d/S99pon",
-        "etc/config/network", "etc/config/pon", "lib/preinit/03_hg3142f",
+        "etc/board.d/02_network", "etc/config/pon", "lib/preinit/03_hg3142f",
         "etc/uci-defaults/89-hg3142f-factory-mac", "etc/uci-defaults/90-hg3142f-pon-wan",
         "root/pon/pon50-up.sh", "root/pon/fhdrv_gpon_drv.ko",
     }
     require(not required - names, f"Missing: {sorted(required - names)}")
     require("usr/lib/uhttpd_lua.so" not in names, "Expected CGI-only uhttpd")
     require(b"option enabled '0'" in extract(image, "etc/config/pon"), "PON must default off")
+    require(b'"lan0 lan1 lan2 lan3" "gpondef"' in extract(image, "etc/board.d/02_network"),
+            "Unexpected LAN/WAN configuration")
     vendor_image = VENDOR / "rootfs-vendor.squashfs"
     drivers = {p for p in listing(vendor_image) if p.startswith(MODULES) and p.endswith(".ko")}
     installed = {p for p in names if p.startswith("lib/modules/") and p.endswith(".ko")}

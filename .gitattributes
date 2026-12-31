@@ -6,6 +6,8 @@
 *.pkg binary
 /target/linux/bcmbca/** text eol=lf
 /vendor/pon/*.sh text eol=lf
+/vendor/SHA256SUMS text eol=lf
+/files/etc/** text eol=lf
 /scripts/build.sh text eol=lf
 /scripts/*hg3142f* text eol=lf
 /configs/*.config text eol=lf

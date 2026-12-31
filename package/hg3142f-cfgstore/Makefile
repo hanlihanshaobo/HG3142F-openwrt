@@ -5,7 +5,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=hg3142f-cfgstore
 PKG_VERSION:=1.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
@@ -20,7 +20,7 @@ endef
 
 define Package/hg3142f-cfgstore/description
   Reads the FiberHome cfgstore in the factory MTD partition and prints
-  device SN, base MAC, GPON SN/password and other factory identity fields.
+  device SN, base MAC, GPON SN and credential presence.
 endef
 
 define Build/Prepare

@@ -1,10 +1,19 @@
 #!/bin/sh
 # 首次启动：用 factory 分区（cfgstore）里的基座 MAC 设置 br-lan。
 # /proc/nvram/BaseMacAddr 在这批板子上是 Broadcom 默认值，不是出厂 MAC。
-MAC=$(/usr/sbin/hg3142f-cfgstore --json 2>/dev/null | sed -n 's/.*"mac":"\([^"]*\)".*/\1/p')
-[ -n "$MAC" ] || exit 0
-[ -n "$(uci -q get network.brlan.macaddr)" ] && exit 0
-uci set network.brlan.macaddr="$MAC"
-uci commit network
-logger -t hg3142f "factory MAC $MAC applied to br-lan"
+mac=$(/usr/sbin/hg3142f-cfgstore --json | jsonfilter -e '@.mac')
+echo "$mac" | grep -Eq '^[[:xdigit:]][02468aAcCeE](:[[:xdigit:]]{2}){5}$' || exit 0
+[ "$mac" != '00:00:00:00:00:00' ] || exit 0
+
+# config_generate creates an anonymous device. Also accept older named bridges.
+i=0
+while uci -q get "network.@device[$i]" >/dev/null; do
+	dev="network.@device[$i]"
+	if [ "$(uci -q get "$dev.name")" = br-lan ]; then
+		[ -z "$(uci -q get "$dev.macaddr")" ] || exit 0
+		uci set "$dev.macaddr=$mac" && uci commit network
+		break
+	fi
+	i=$((i + 1))
+done
 exit 0

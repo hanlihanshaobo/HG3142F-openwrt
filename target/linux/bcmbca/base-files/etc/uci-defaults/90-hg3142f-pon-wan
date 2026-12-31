@@ -7,11 +7,15 @@ case "$(uci -q get network.wan.device || uci -q get network.wan.ifname)" in
 	[ -n "$(uci -q get network.wan.proto)" ] || uci set network.wan.proto='dhcp'
 	;;
 esac
+case "$(uci -q get network.wan.device)" in
+gpondef) ;;
+*) exit 0 ;;
+esac
 case "$(uci -q get network.wan6.device || uci -q get network.wan6.ifname)" in
 ''|none|gpondef)
 	uci set network.wan6='interface'
 	uci set network.wan6.device='@wan'
-	uci set network.wan6.proto='dhcpv6'
+	[ -n "$(uci -q get network.wan6.proto)" ] || uci set network.wan6.proto='dhcpv6'
 	;;
 esac
 [ -n "$(uci -q get network.wan.ipv6)" ] || uci set network.wan.ipv6=1

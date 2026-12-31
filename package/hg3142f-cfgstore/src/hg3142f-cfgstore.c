@@ -1,16 +1,16 @@
 /*
  * hg3142f-cfgstore — 读取 FiberHome factory(cfgstore) 分区里的出厂身份
  *
- * 分区布局（见 docs/FACTORY-CFGSTORE.md）：
+ * 分区布局：
  *   记录头 20 字节：85 19 <type> E0 | u32 len | u32 crc | u32 id | u32 ver
- *   type=2 数据记录：+0x08 u32 usize，payload 从 +0x30 开始
+ *   type=2 数据记录：+0x1c u32 usize，payload 从 +0x44 开始
  *   payload 以 0x78 开头 → zlib(deflate)，否则明文
  *   解压后是 UCI 文本：config key 'X' / option value 'Y'
  *
  * 用法：
  *   hg3142f-cfgstore             # 人类可读
  *   hg3142f-cfgstore --json      # LuCI 用
- *   hg3142f-cfgstore <file>      # 读指定镜像而不是 /dev/mtd4
+ *   hg3142f-cfgstore <file>      # 离线解析指定镜像
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,13 +96,13 @@ static void parse_uci(const char *t)
 	}
 }
 
-/* "4638355454C1501099" → 前 4 字节 ASCII + 后 4 字节 hex */
+/* 前 4 字节 ASCII + 后 4 字节 hex */
 static void decode_gpon_sn(const char *hex, char *out, size_t outlen)
 {
 	unsigned char raw[8];
 	size_t n = strlen(hex), i;
 
-	if (n < 16)
+	if (n != 16 || strspn(hex, "0123456789abcdefABCDEF") != n)
 		goto copy;
 	for (i = 0; i < 8; i++) {
 		unsigned int b;
@@ -117,6 +117,22 @@ copy:
 	snprintf(out, outlen, "%s", hex);
 }
 
+static void json_string(const char *s)
+{
+	putchar('"');
+	while (s && *s) {
+		unsigned char c = (unsigned char)*s++;
+		if (c < 0x20 || c >= 0x7f)
+			printf("\\u%04x", (unsigned)c);
+		else {
+			if (c == '"' || c == '\\')
+				putchar('\\');
+			putchar(c);
+		}
+	}
+	putchar('"');
+}
+
 static void print_json(const char *err, const char *src)
 {
 	const char *sn = kv_get("SerialNumber");
@@ -128,36 +144,40 @@ static void print_json(const char *err, const char *src)
 	const char *apei = kv_get("Apei");
 	const char *oui = kv_get("ManufacturerOUI");
 	char gsn_txt[VAL_LEN] = "";
-	char gpw_txt[VAL_LEN] = "";
 
 	if (gsn)
 		decode_gpon_sn(gsn, gsn_txt, sizeof(gsn_txt));
-	if (gpw) {
-		size_t n = strlen(gpw), i;
-		int ok = (n >= 10 && n % 2 == 0);
-		for (i = 0; ok && i < n; i += 2) {
-			unsigned int b;
-			if (sscanf(gpw + i, "%2x", &b) != 1 || b < 0x20 || b > 0x7e)
-				ok = 0;
-			else
-				gpw_txt[i / 2] = (char)b;
-		}
-		if (ok)
-			gpw_txt[n / 2] = 0;
-		else
-			gpw_txt[0] = 0;
-	}
+	printf("{\"status\":\"%s\",\"source\":", err ? "error" : "ok");
+	json_string(src);
+	printf(",\"sn\":"); json_string(sn);
+	printf(",\"mac\":"); json_string(mac);
+	printf(",\"gpon_sn\":"); json_string(gsn_txt);
+	printf(",\"gpon_sn_hex\":"); json_string(gsn);
+	printf(",\"has_gpon_password\":%s", gpw && *gpw ? "true" : "false");
+	printf(",\"pon_flag\":"); json_string(pflag);
+	printf(",\"pon_mode\":"); json_string(pmode);
+	printf(",\"apei\":"); json_string(apei);
+	printf(",\"oui\":"); json_string(oui);
+	puts("}");
+}
 
-	printf("{\"status\":\"%s\",\"source\":\"%s\",", err ? "error" : "ok", src);
-	printf("\"sn\":\"%s\",", sn ? sn : "");
-	printf("\"mac\":\"%s\",", mac ? mac : "");
-	printf("\"gpon_sn\":\"%s\",", gsn_txt);
-	printf("\"gpon_sn_hex\":\"%s\",", gsn ? gsn : "");
-	printf("\"gpon_password\":\"%s\",", gpw_txt);
-	printf("\"pon_flag\":\"%s\",", pflag ? pflag : "");
-	printf("\"pon_mode\":\"%s\",", pmode ? pmode : "");
-	printf("\"apei\":\"%s\",", apei ? apei : "");
-	printf("\"oui\":\"%s\"}\n", oui ? oui : "");
+static int factory_device(char *path, size_t size)
+{
+	FILE *mtd = fopen("/proc/mtd", "r");
+	char line[256], name[128];
+	unsigned int index;
+	if (!mtd)
+		return 0;
+	while (fgets(line, sizeof(line), mtd)) {
+		if (sscanf(line, "mtd%u: %*x %*x \"%127[^\"]\"", &index, name) == 2 &&
+		    !strcmp(name, "factory")) {
+			snprintf(path, size, "/dev/mtd%u", index);
+			fclose(mtd);
+			return 1;
+		}
+	}
+	fclose(mtd);
+	return 0;
 }
 
 /* 从 start 严格走记录链，返回链尾偏移，count 输出记录数 */
@@ -183,8 +203,9 @@ static long walk_chain(const unsigned char *buf, long sz, long start, int *count
 
 int main(int argc, char **argv)
 {
-	const char *path = "/dev/mtd4";
-	int json = 0, dump = 0, i;
+	char device[32];
+	const char *path = NULL;
+	int json = 0, i, found;
 	FILE *f;
 	long sz, off;
 	unsigned char *buf, *dest;
@@ -193,12 +214,22 @@ int main(int argc, char **argv)
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--json"))
 			json = 1;
-		else if (!strcmp(argv[i], "--dump"))
-			dump = 1;
-		else if (argv[i][0] != '-')
+		else if (argv[i][0] != '-' && !path)
 			path = argv[i];
+		else
+			return 1;
 	}
 
+	if (!path) {
+		if (!factory_device(device, sizeof(device))) {
+			if (json)
+				print_json("factory", "");
+			else
+				fprintf(stderr, "找不到 factory 分区\n");
+			return 1;
+		}
+		path = device;
+	}
 	f = fopen(path, "rb");
 	if (!f) {
 		if (json)
@@ -219,9 +250,11 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	buf = malloc((size_t)sz);
-	dest = malloc(MAX_DEST);
+	dest = malloc(MAX_DEST + 1);
 	if (!buf || !dest || fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
 		fclose(f);
+		free(buf);
+		free(dest);
 		if (json)
 			print_json("read", path);
 		else
@@ -279,40 +312,33 @@ int main(int argc, char **argv)
 				unsigned long slen = (unsigned long)plen - 6;
 
 				if (puff(dest, &dlen, pl + 2, &slen) == 0) {
-					dest[dlen < MAX_DEST ? dlen : MAX_DEST - 1] = 0;
-					if (dump && decoded < 3) {
-						printf("---- payload %d (usize=%u dlen=%lu) ----\n",
-						       decoded, usize, dlen);
-						fwrite(dest, 1, dlen > 400 ? 400 : dlen, stdout);
-						printf("\n");
-					}
+					dest[dlen] = 0;
 					parse_uci((char *)dest);
 					decoded++;
 				}
 			} else {
-				pl[plen < MAX_DEST ? plen : MAX_DEST - 1] = 0;
-				if (dump && decoded < 3) {
-					printf("---- plain %d (plen=%ld) ----\n", decoded, plen);
-					fwrite(pl, 1, plen > 400 ? 400 : (size_t)plen, stdout);
-					printf("\n");
-				}
-				parse_uci((char *)pl);
+				memcpy(dest, pl, plen);
+				dest[plen] = 0;
+				parse_uci((char *)dest);
 				decoded++;
 			}
 		}
 		off += (long)((len + 3) & ~3u);
 	}
 
+	found = kv_get("SerialNumber") || kv_get("brmac") || kv_get("GponSN");
 	if (!json) {
 		printf("分区: %s  记录: %d  解出文本: %d  字段: %d\n",
 		       path, records, decoded, g_n);
-		for (i = 0; i < g_n; i++)
-			printf("  %-20s = %s\n", g_kv[i].key, g_kv[i].val);
+		const char *keys[] = {"SerialNumber", "brmac", "GponSN", "pon_flag", "pon_mode", NULL};
+		for (i = 0; keys[i]; i++)
+			if (kv_get(keys[i]))
+				printf("  %-20s = %s\n", keys[i], kv_get(keys[i]));
 	} else {
-		print_json(NULL, path);
+		print_json(found ? NULL : "identity", path);
 	}
 
 	free(buf);
 	free(dest);
-	return 0;
+	return found ? 0 : 2;
 }

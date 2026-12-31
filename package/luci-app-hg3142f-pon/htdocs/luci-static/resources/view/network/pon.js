@@ -71,14 +71,14 @@ return view.extend({
 	render: function(data) {
 		var f = data[2] || {};
 		var st = data[3] || {};
-		var up = (st.gpondef && st.gpondef !== 'absent' && st.gpondef !== 'down');
+		var up = st.gpondef === 'up';
 
 		/* ---------- 顶部状态卡 ---------- */
 		var statusCard = E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, [ _('PON 状态') ]),
 			E('div', { 'class': 'cbi-section-node' }, [
 				E('div', { 'style': 'display:flex;flex-wrap:wrap;gap:.6em;margin-bottom:.8em' }, [
-					badge(_('光链路'), up ? _('已就绪') : (st.enabled === '1' ? _('启动失败') : _('未启动')), up),
+					badge(_('数据口状态'), st.gpondef === 'absent' ? _('未创建') : st.gpondef, up),
 					badge(_('线路协议'), (st.mode || 'gpon').toUpperCase(), up),
 					badge(_('驱动模块'), st.modules, parseInt(st.modules) > 0),
 					badge(_('WAN 绑定'), st.wan_device, !!st.wan_device)
@@ -117,14 +117,13 @@ return view.extend({
 		var o = s.taboption('link', form.Flag, 'enabled', _('启用 PON 光链路'));
 		o.rmempty = false;
 		o.default = '0';
-		o.description = _('开启后开机自动拉起厂商 PON 协议栈（fhdrv + bcm_pondrv），生成 gpondef 数据口。');
+		o.description = _('实验功能，依赖槽 2 原厂系统。启用后可能导致设备复位，默认关闭。');
 
 		o = s.taboption('link', form.ListValue, 'mode', _('线路协议'));
 		o.value('gpon', 'GPON · 下行 2.5G / 上行 1.25G（ITU-T G.984）');
-		o.value('epon', 'EPON · 1.25G 对称（IEEE 802.3ah）');
 		o.default = 'gpon';
 		o.rmempty = false;
-		o.description = _('按运营商上联制式选择，保存后下次启动生效。');
+		o.description = _('当前厂商启动脚本仅支持 GPON。数据口状态无法确认光线路注册结果。');
 
 		o = s.taboption('identity', form.DummyValue, '_sn', _('ONU 序列号（SN）'));
 		o.cfgvalue = function() { return f.sn || '—'; };
@@ -137,7 +136,7 @@ return view.extend({
 		};
 
 		o = s.taboption('identity', form.DummyValue, '_ploam', _('GPON 认证密码（PLOAM）'));
-		o.cfgvalue = function() { return f.gpon_password || '—'; };
+		o.cfgvalue = function() { return f.has_gpon_password ? _('已配置') : _('未读取到'); };
 
 		o = s.taboption('identity', form.DummyValue, '_mac', _('基座 MAC'));
 		o.cfgvalue = function() { return f.mac || '—'; };
@@ -152,7 +151,7 @@ return view.extend({
 
 		o = s.taboption('identity', form.DummyValue, '_note', '');
 		o.cfgvalue = function() {
-			return _('以上参数从 /dev/mtd4（factory/cfgstore）自动读取；更换需由运营商写卡，本页不提供修改。');
+			return _('以上参数从 factory 分区自动读取，本页仅显示认证密码的配置状态。');
 		};
 
 		return m.render().then(function(formNode) {

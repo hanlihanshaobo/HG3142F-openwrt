@@ -29,12 +29,10 @@ define Build/Compile
 endef
 
 define Package/hg3142f-vendor/install
-	$(INSTALL_DIR) $(1)/lib/modules/$(PKG_VERSION) $(1)/root/pon
+	$(INSTALL_DIR) $(1)/lib/modules/$(PKG_VERSION)
 	$(CP) $(PKG_BUILD_DIR)/root/lib/modules/$(PKG_VERSION)/extra \
 		$(PKG_BUILD_DIR)/root/lib/modules/$(PKG_VERSION)/netfilter \
 		$(1)/lib/modules/$(PKG_VERSION)/
-	$(INSTALL_BIN) $(TOPDIR)/vendor/pon/pon50-up.sh $(1)/root/pon/
-	$(INSTALL_DATA) $(TOPDIR)/vendor/pon/fhdrv_gpon_drv.ko $(1)/root/pon/
 endef
 
 $(eval $(call BuildPackage,hg3142f-vendor))

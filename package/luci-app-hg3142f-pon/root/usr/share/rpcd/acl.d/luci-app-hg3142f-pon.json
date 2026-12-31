@@ -5,8 +5,7 @@
 			"uci": [ "pon", "network" ],
 			"file": {
 				"/usr/sbin/hg3142f-cfgstore": [ "exec" ],
-				"/usr/sbin/hg3142f-pon-status": [ "exec" ],
-				"/root/pon-up.log": [ "read" ]
+				"/usr/sbin/hg3142f-pon-status": [ "exec" ]
 			}
 		},
 		"write": {

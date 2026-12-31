@@ -18,7 +18,7 @@ wandev=$(uci -q get network.wan.device)
 [ -n "$wandev" ] || wandev=""
 
 kernel=$(uname -r 2>/dev/null)
-log=$(tail -4 /root/pon-up.log 2>/dev/null | esc)
+log=$(grep '^PON: ' /root/pon-up.log 2>/dev/null | tail -4 | esc)
 [ -n "$log" ] || log=""
 
 printf '{"gpondef":"%s","modules":%s,"enabled":"%s","mode":"%s","wan_device":"%s","kernel":"%s","log":"%s"}\n' \
