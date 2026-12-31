@@ -4,11 +4,6 @@ name: build
 # 产物：rootfs1-419.squashfs、hg3142f-slot1-full.pkg（bootfs1+rootfs1）、SHA256SUMS
 on:
   workflow_dispatch:
-    inputs:
-      openwrt_ref:
-        description: 'OpenWrt tag（默认 v21.02.7）'
-        required: false
-        default: 'v21.02.7'
   push:
     tags:
       - 'v*'
@@ -37,21 +32,20 @@ jobs:
           ls -l vendor vendor/pon
           ( cd vendor && sha256sum -c SHA256SUMS )
 
-      - name: Build
-        env:
-          OPENWRT_REF: ${{ inputs.openwrt_ref || 'v21.02.7' }}
+      - name: Build bcmbca/generic (FiberHome HG3142F)
         run: |
           sh scripts/build.sh
 
       - name: Show artifacts
         run: |
           ls -l out/
-          cat out/SHA256SUMS
+          (cd out && sha256sum -c SHA256SUMS)
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: hg3142f-firmware
+          if-no-files-found: error
           path: |
             out/rootfs1-419.squashfs
             out/hg3142f-slot1-full.pkg

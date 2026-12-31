@@ -1,0 +1,35 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+START=19
+
+load_module() {
+	local path="$1" mod="${1##*/}"
+	shift
+	[ -d "/sys/module/${mod%.ko}" ] && return 0
+	insmod "$path" "$@" && return 0
+	logger -t bcm-vendor "Failed to load $mod"
+	return 1
+}
+
+start() {
+	local dir=/lib/modules/4.19.235 m failed=0
+	[ "$(uname -r)" = 4.19.235 ] || return 1
+	for m in bcmlibs bcm_knvram bdmf rdpa_gpl bcm_bpm rdpa_gpl_ext rdpa \
+		rdpa_usr rdpa_mw bcm_enet; do
+		load_module "$dir/extra/$m.ko" || failed=1
+	done
+	load_module "$dir/extra/bcm_pcie_hcd.ko" pcie_speed_cfg=0x21 pcie_phyrxfilter=0x3 &&
+		load_module "$dir/extra/r8125.ko" || failed=1
+
+	for m in nfnetlink nf_defrag_ipv4 nf_defrag_ipv6 nf_conntrack nf_nat \
+		nf_nat_ipv4 nf_nat_ipv6 nf_log_common nf_log_ipv4 nf_log_ipv6 nf_conncount \
+		ip_tables iptable_filter iptable_nat iptable_mangle iptable_raw \
+		ip6_tables ip6table_filter ip6table_nat ip6table_mangle ipt_MASQUERADE \
+		ipt_REJECT xt_nat xt_REDIRECT xt_NETMAP xt_TCPMSS xt_conntrack xt_state \
+		xt_multiport xt_comment xt_mark xt_limit xt_LOG xt_addrtype xt_CT \
+		xt_mac xt_iprange xt_pkttype xt_string xt_time xt_u32 xt_sctp xt_DSCP \
+		xt_connmark xt_connlimit br_netfilter; do
+		load_module "$dir/netfilter/$m.ko" || failed=1
+	done
+	return "$failed"
+}

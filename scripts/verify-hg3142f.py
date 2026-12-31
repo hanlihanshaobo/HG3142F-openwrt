@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Check the slot, volume map, kernel, rootfs and drivers before publishing."""
+import hashlib
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+VENDOR = Path(__file__).resolve().parents[1] / "vendor"
+MODULES = "lib/modules/4.19.235/"
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def check_pkg(path, parts):
+    data = path.read_bytes()
+    expected = struct.pack("<4sIII16x", b"HGUP", 1, 1, len(parts))
+    require(data[:32] == expected, f"{path}: wrong header")
+    pos = 32 + 48 * len(parts)
+    for i, (volume, payload) in enumerate(parts):
+        entry = struct.pack("<IIII32s", volume, pos, len(payload), 0,
+                            hashlib.sha256(payload).digest())
+        require(data[32 + i * 48:80 + i * 48] == entry, f"{path}: bad vol{volume} entry")
+        end = pos + len(payload)
+        require(data[pos:end] == payload, f"{path}: bad vol{volume} payload")
+        pos = (end + 3) & ~3
+        require(data[end:pos] == bytes(pos - end), f"{path}: bad padding")
+    require(len(data) == pos, f"{path}: unexpected length")
+
+
+def listing(image):
+    out = subprocess.check_output(["unsquashfs", "-l", "-no-progress", image], text=True)
+    return {s.split("/", 1)[1] for s in out.splitlines() if s.startswith("squashfs-root/")}
+
+
+def extract(image, name):
+    return subprocess.check_output(["unsquashfs", "-cat", image, name])
+
+
+def main(folder):
+    subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=VENDOR, check=True)
+    image = folder / "rootfs1-419.squashfs"
+    root = image.read_bytes()
+    fit = (VENDOR / "bootfs1-vendor.fit").read_bytes()
+    require(fit.startswith(b"\xd0\x0d\xfe\xed"), "Invalid FIT")
+    require(root.startswith(b"hsqs") and struct.unpack_from("<H", root, 20)[0] == 4,
+            "Expected SquashFS/XZ")
+    check_pkg(folder / "hg3142f-slot1-full.pkg", [(3, fit), (4, root)])
+    check_pkg(folder / "hg3142f-rootfs.pkg", [(4, root)])
+    names = listing(image)
+    required = {
+        "sbin/mount_root", "lib/libfstools.so", "sbin/rpcd", "usr/sbin/uhttpd",
+        "www/cgi-bin/luci", "usr/lib/lua/luci/i18n/base.zh-cn.lmo",
+        "www/luci-static/resources/view/network/pon.js", "usr/sbin/hg3142f-cfgstore",
+        "usr/sbin/hg3142f-pon-status", "etc/rc.d/S19bcm-vendor", "etc/rc.d/S99pon",
+        "etc/config/network", "etc/config/pon", "lib/preinit/03_hg3142f",
+        "etc/uci-defaults/89-hg3142f-factory-mac", "etc/uci-defaults/90-hg3142f-pon-wan",
+        "root/pon/pon50-up.sh", "root/pon/fhdrv_gpon_drv.ko",
+    }
+    require(not required - names, f"Missing: {sorted(required - names)}")
+    require("usr/lib/uhttpd_lua.so" not in names, "Expected CGI-only uhttpd")
+    require(b"option enabled '0'" in extract(image, "etc/config/pon"), "PON must default off")
+    vendor_image = VENDOR / "rootfs-vendor.squashfs"
+    drivers = {p for p in listing(vendor_image) if p.startswith(MODULES) and p.endswith(".ko")}
+    installed = {p for p in names if p.startswith("lib/modules/") and p.endswith(".ko")}
+    require(installed == drivers and MODULES + "extra/bcm_enet.ko" in drivers,
+            f"Driver mismatch: {sorted(installed ^ drivers)}")
+    for path in sorted(drivers):
+        require(extract(image, path) == extract(vendor_image, path), f"Changed module: {path}")
+    require(extract(image, "root/pon/fhdrv_gpon_drv.ko") ==
+            (VENDOR / "pon/fhdrv_gpon_drv.ko").read_bytes(), "Changed PON module")
+    print(f"HGUP slot 1: FIT and both rootfs payloads verified, {len(drivers)} vendor modules")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]) if len(sys.argv) == 2 else Path("out"))
