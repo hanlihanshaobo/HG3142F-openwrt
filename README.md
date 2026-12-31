@@ -97,12 +97,15 @@ python3 scripts/verify-hg3142f.py out
 `root` 初始无密码，请先在隔离网络中设置密码。OpenWrt 21.02 已停止维护，避免将管理界面暴露到公网。
 
 `hg3142f-cfgstore` 从 `/proc/mtd` 按名称查找 `factory`，只读解析 FiberHome cfgstore。
+工具按对象名筛选 `factory_conf`，优先使用字段完整的版本，完整度相同时优先使用新版本，缺失字段由其他版本补齐。
+可用 `python3 scripts/test-hg3142f-cfgstore.py` 在编译机上运行合成样本测试。
 首次启动使用出厂基座 MAC 配置 `br-lan`，保留已有 MAC 和手动指定的 WAN 设备。
 LuCI **网络 → PON** 可查看出厂身份、认证参数是否已配置、内核版本及数据口状态。
 
-GPON 试验功能运行时依赖槽 2 的原厂 `rootfs2`。可在厂商内核上先执行
+GPON 试验功能运行时依赖槽 2 的原厂 `rootfs2`。可在 LuCI 点击“检查运行环境”，或在厂商内核上执行
 `/root/pon/pon50-up.sh --check`，只读挂载并检查所需文件，不加载驱动。
-手动启动或启用自动启动都可能触发复位，连续两次失败后会停止尝试。`gpondef` 出现只代表数据口已创建，不能据此判断 ONU 注册成功。
+手动启动或启用自动启动都可能触发复位。服务要求挂载可写的 UBIFS overlay 来保存尝试次数，连续两次失败后会停止尝试并保留上次日志。
+`gpondef` 出现只代表数据口已创建，不能据此判断 ONU 注册成功。
 
 ## 代码入口
 
