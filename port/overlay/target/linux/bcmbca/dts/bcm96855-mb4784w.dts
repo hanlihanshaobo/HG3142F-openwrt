@@ -2,7 +2,7 @@
 /*
  * FiberHome HG3142F (Broadcom BCM6855x / bcm96855)
  *
- * 依据实机全量备份（SN 071604000590814）还原：
+ * 依据 HG3142F 实机全量备份还原：
  *   - SoC: 3 x Cortex-A7, 512MiB DDR
  *   - NAND: 256MiB, brcmnand, 128KiB 擦除块
  *   - 分区表见下方 partitions（与 /proc/mtd 实测一致）
