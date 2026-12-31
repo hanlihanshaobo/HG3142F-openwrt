@@ -3824,13 +3824,13 @@ static void bcm6858_do_unregister_pon_ops(void)
 static int bcm6858_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable)
 {
 	struct bcm6858_xrdp_priv *priv;
-	void __iomem *txw, *rxw, *disp;
+	void __iomem *txw, *rxw, *disp, *dma0;
 	bool is_epon;
 	u32 tx_mactype = 0, rx_macmode = 0, vq_en, i;
 
 	mutex_lock(&bcm6858_offload_lock);
 	priv = g_bcm6858_priv;
-	if (!priv || !priv->wan_bbh) {
+	if (!priv || !priv->wan_bbh || !priv->xrdp) {
 		mutex_unlock(&bcm6858_offload_lock);
 		return -ENODEV;
 	}
@@ -3838,6 +3838,7 @@ static int bcm6858_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
 	txw = priv->wan_bbh;
 	rxw = priv->wan_bbh + 0x2000U;
 	disp = priv->xrdp + BCM6858_XRDP_DSPTCHR;
+	dma0 = priv->xrdp + BCM6858_XRDP_DMA(0);
 
 	if (!enable) {
 		writel_relaxed(0U, rxw + BCM6858_BBH_RX_ENABLE);
@@ -3847,11 +3848,18 @@ static int bcm6858_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
 		wmb();
 		mutex_lock(&priv->state_lock);
 		priv->pon_configured = false;
+		priv->pon_tx_en = false;
 		priv->pon_mode = BCM6856_XRDP_PON_NONE;
+		if (priv->rnr_mem0) {
+			writeb_relaxed(0U, priv->rnr_mem0 + BCM6858_BBH_PON_TX_CFG + 3U);
+			wmb();
+			spin_lock_bh(&priv->tx_lock);
+			if (priv->tx_core1_active)
+				bcm6858_pon_sync_c1_cfg_locked(priv);
+			spin_unlock_bh(&priv->tx_lock);
+		}
 		bcm6858_rx_engine_update_locked(priv);
 		mutex_unlock(&priv->state_lock);
-		if (priv->rnr_mem0)
-			writeb_relaxed(0U, priv->rnr_mem0 + BCM6858_BBH_PON_TX_CFG + 3U);
 		mutex_unlock(&bcm6858_offload_lock);
 		return 0;
 	}
@@ -3883,15 +3891,25 @@ static int bcm6858_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
 	}
 
 	/*
-	 * Soft-reset BBH_TX_WAN (0x80170000); pause BBH_RX_WAN (0x80172000)
-	 * WITHOUT pulsing RXRSTRST so BBH_RX_WAN preserves its 16 DSPTCHR
-	 * VIQ 8 credits allocated at boot (verified against stock rdpa.ko).
+	 * Lockstep soft-reset BBH_TX_WAN (0x80170000) + DMA0 (0x82d2c800,
+	 * PON WAN DDR/FPM TX only). Omit TXRSTCMD bit 3 (sdmaptrrst) so
+	 * BBH_TX_WAN stays aligned with SDMA0[4] TX while leaving SDMA0[4] RX
+	 * and BBH_RX_WAN's 16 DSPTCHR VIQ 8 credits untouched.
 	 */
+	mutex_lock(&priv->state_lock);
+	spin_lock_bh(&priv->hw_lock);
+	spin_lock(&priv->tx_lock);
+
 	writel_relaxed(0U, rxw + BCM6858_BBH_RX_ENABLE);
-	writel_relaxed(0x00007fffU, txw + BCM6858_BBH_TX_TXRSTCMD);
+	wmb();
+	udelay(10);
+	writel_relaxed(0x00007ff7U, txw + BCM6858_BBH_TX_TXRSTCMD);
+	writel_relaxed(0x0000ffffU, dma0 + BCM6858_DMA_PTRRST);
 	wmb();
 	udelay(10);
 	writel_relaxed(0U, txw + BCM6858_BBH_TX_TXRSTCMD);
+	writel_relaxed(0U, dma0 + BCM6858_DMA_PTRRST);
+	wmb();
 
 	/* BBH_TX_WAN uses DMA0/SDMA0 slot 4; rnr0=Core 0 (@0x1a00), rnr1=Core 1 (@0x0300) */
 	{
@@ -3923,6 +3941,10 @@ static int bcm6858_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
 		if (!dfifo)
 			writel_relaxed(0x1805fcbfU, txw + BCM6858_BBH_TX_DFIFOCTRL);
 		writel_relaxed(1U, txw + BCM6858_BBH_TX_ARB_CFG);
+		writel_relaxed(0U, txw + 0x044U); /* BBROUTE = 0 */
+		writel_relaxed(0U, txw + 0x0b8U); /* CLK_GATE_CNTRL = 0 */
+		writel_relaxed(0U, txw + 0x740U); /* Debug SRAM mux = 0 (never hijack REQ SRAM) */
+		writel_relaxed(0U, txw + 0x744U);
 		if (priv->fpm_phys) {
 			writel_relaxed(lower_32_bits(priv->fpm_phys),
 				       txw + BCM6858_BBH_TX_DDRTMBASEL0);
@@ -4052,30 +4074,37 @@ static int bcm6858_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
 	writel_relaxed(0x3U, rxw + BCM6858_BBH_RX_ENABLE);
 	wmb();
 
-	mutex_lock(&priv->state_lock);
 	priv->pon_mode = mode;
 	priv->pon_configured = true;
 	if (priv->rnr_mem0) {
 		/*
-		 * TXRSTCMD cleared BBH_TX_WAN's internal per-queue completion
-		 * sequence counters back to 0; reset both Core 0 and Core 1
-		 * WAN_TX_SEQ / HOST_CNT / FP_CNT to 0 so pacing starts aligned.
+		 * BBH_TX_WAN's internal hardware per-queue RNR completion
+		 * sequence counter is NOT cleared by TXRSTCMD (0x7ff7).
+		 * Preserve hw_seq and align HOST_TX_CNT = hw_seq, FP_TX_CNT = 0
+		 * so (hcnt + fpcnt) - hw_seq == 0 across mode switches and
+		 * never falsely trips in_flight >= 4 (-EBUSY).
 		 */
 		for (i = 0; i < BCM6858_PON_MAX_TCONTS; i++) {
-			writeb_relaxed(0U, priv->rnr_mem0 +
+			u8 hw_seq = (priv->tx_core1_active && priv->tx_c1_mem) ?
+				    readb_relaxed(priv->tx_c1_mem +
+						  BCM6858_C1_WAN_SEQ + i) :
+				    readb_relaxed(priv->rnr_mem0 +
+						  BCM6858_BBH_WAN_TX_SEQ + i);
+
+			writeb_relaxed(hw_seq, priv->rnr_mem0 +
 				       BCM6858_BBH_WAN_TX_SEQ + i);
-			writeb_relaxed(0U, priv->rnr_mem0 +
+			writeb_relaxed(hw_seq, priv->rnr_mem0 +
 				       BCM6858_BBH_WAN_HOST_TX_CNT + i);
 			writeb_relaxed(0U, priv->rnr_mem0 +
 				       BCM6858_BBH_WAN_FP_TX_CNT + i);
 		}
 		writeb_relaxed((u8)mode, priv->rnr_mem0 + BCM6858_BBH_PON_TX_CFG + 3U);
 		wmb();
-		spin_lock_bh(&priv->tx_lock);
 		if (priv->tx_core1_active)
 			bcm6858_pon_sync_c1_cfg_locked(priv);
-		spin_unlock_bh(&priv->tx_lock);
 	}
+	spin_unlock(&priv->tx_lock);
+	spin_unlock_bh(&priv->hw_lock);
 	bcm6858_rx_engine_update_locked(priv);
 	mutex_unlock(&priv->state_lock);
 
@@ -6618,7 +6647,7 @@ static int bcm6858_rx_debug_show(struct seq_file *s, void *unused)
 			   readl_relaxed(rxw + 0x23cU),
 			   readl_relaxed(rxw + 0x2a4U));
 		seq_printf(s, "  SDMA0[4]: req_rx=%u req_tx=%u  DSPTCHR_VIQ: qlim=0x%08x(crdt=%u) h=%u t=%u cnt=%u\n",
-			   readl_relaxed(sdma0 + 0x100U + 4U * 4U) & 0x3fU,
+			   readl_relaxed(sdma0 + 0x110U + 4U * 4U) & 0x3fU,
 			   readl_relaxed(sdma0 + 0x130U + 4U * 4U) & 0x3fU,
 			   qlim, qlim >> 20, qh & 0x3ffU, qt & 0x3ffU, qcnt);
 		{
@@ -6664,7 +6693,7 @@ static int bcm6858_rx_debug_show(struct seq_file *s, void *unused)
 				   readl_relaxed(txw + BCM6858_BBH_TX_DBG_SRAMBYTE),
 				   readl_relaxed(txw + BCM6858_BBH_TX_DBG_DDRBYTE));
 			seq_printf(s, "  DMA0[4]: req_rx=%u req_tx=%u  C1_WAN[0]: seq=%u hcnt=%u fpcnt=%u mode=%u\n",
-				   readl_relaxed(dma0 + 0x100U + 4U * 4U) & 0x3fU,
+				   readl_relaxed(dma0 + 0x110U + 4U * 4U) & 0x3fU,
 				   readl_relaxed(dma0 + 0x130U + 4U * 4U) & 0x3fU,
 				   c1_seq, c1_hcnt, c1_fpcnt, c1_mode);
 		}

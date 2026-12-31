@@ -4588,6 +4588,15 @@ static int bcm6856_do_pon_configure(enum bcm6856_xrdp_pon_mode mode, bool enable
 	}
 	writel_relaxed(0U, txw + BCM6856_BBH_TX_WAN_PD_BYTE_TH_EN);
 	writel_relaxed(1U, txw + BCM6856_BBH_TX_WAN_PDEMPTY);
+	/* Point EPON STS & MSG Runner egress writebacks to unused Core 0 SRAM (0x1e00..0x1eff) + task 0x0f */
+	for (i = 0; i < 2U; i++) {
+		writel_relaxed(0x03d0U, txw + BCM6856_BBH_TX_WAN_STSRNRCFG_1(i)); /* 0x1e80 */
+		writel_relaxed((0x0fU << 16) | 0x03c0U,
+			       txw + BCM6856_BBH_TX_WAN_STSRNRCFG_2(i)); /* 0x1e00, task 15 */
+		writel_relaxed(0x03d2U, txw + BCM6856_BBH_TX_WAN_MSGRNRCFG_1(i)); /* 0x1e90 */
+		writel_relaxed((0x0fU << 16) | 0x03d4U,
+			       txw + BCM6856_BBH_TX_WAN_MSGRNRCFG_2(i)); /* 0x1ea0, task 15 */
+	}
 	writel_relaxed(is_epon ? BIT(3) : 0U, txw + BCM6856_BBH_TX_WAN_EPNCFG);
 	writel_relaxed(0U, txw + BCM6856_BBH_TX_WAN_TS);
 	writel_relaxed(BCM6856_PON_MAX_MTU, txw + BCM6856_BBH_TX_WAN_MAXWLEN);

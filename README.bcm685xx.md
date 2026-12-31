@@ -7,7 +7,7 @@ Pure-source ImmortalWrt buildroot tree targeting **Broadcom BCM685xx**
 (`target/linux/bcmbca`, ARM64 Brahma-B53, Linux 6.18+):
 - **Tianyi TEWA-1108V (2.5G)** — `BCM68560_B1` (2× Brahma-B53, 8-core Runner, 2.5G YT8821C/RTL8221B + 3×1G QEGPHY, GN28L97B PON, Si32192 FXS)
 - **FiberHome HG5382A3 (2.5G)** — `BCM68560_B1` / `968560REF` (2× Brahma-B53, 8-core Runner, 2.5G RTL8221B + 3×1G QEGPHY, BCA parallel LEDs, USB 3.0/2.0, unified 253 MiB `image` UBI)
-- **Sony NSD-G3000T (10G)** — `BCM68580_B0` / `MARINER` (4× Brahma-B53, 16-core Runner, 3×1G QEGPHY + 10G BCM84891L B0 / Merlin XFI, XGS-PON SFP+, USB 3.0/2.0, PCIe Gen2 Rev 3.20, external GPIO 2 HW watchdog)
+- **Sony NSD-G3000T (10G)** — `BCM68580_B0` / `MARINER` (4× Brahma-B53, 16-core Runner, 3×1G QEGPHY + 10G BCM84891L B0 / Merlin XFI, fixed SFF-8472 10G optical module, USB 3.0/2.0, PCIe Gen2 Rev 3.20, external GPIO 2 HW watchdog)
 
 ## What This Tree Adds
 

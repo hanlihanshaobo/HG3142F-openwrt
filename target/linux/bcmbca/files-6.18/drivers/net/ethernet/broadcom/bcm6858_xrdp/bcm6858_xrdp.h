@@ -318,6 +318,7 @@
 #define BCM6858_XRDP_XLIF(p)		(0x2b000U + (p) * 0x200U)
 #define BCM6858_XRDP_SBPM		0x2c000U
 #define BCM6858_XRDP_DMA(n)		(0x2c800U + (n) * 0x400U) /* 0/1=DMA, 2/3=SDMA */
+#define BCM6858_DMA_PTRRST		0x0d0U
 
 /* XLIF per-port registers (0x82d2b000 + 0x200 * p) */
 #define BCM6858_XLIF_RX_IF_DIS		0x00U

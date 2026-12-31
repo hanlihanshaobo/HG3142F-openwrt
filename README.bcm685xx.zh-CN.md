@@ -7,7 +7,7 @@
 
 - **天翼 TEWA-1108V（2.5G）** — `BCM68560_B1`（双核 Brahma-B53、8 核 Runner、2.5G `YT8821C`/`RTL8221B` + 3×1G QEGPHY、Semtech `GN28L97B` 10G BOSA、Si32192 FXS 电话口）
 - **烽火 HG5382A3（2.5G）** — `BCM68560_B1` / `968560REF`（双核 Brahma-B53、8 核 Runner、2.5G `RTL8221B` + 3×1G QEGPHY、UX3361 / BOSA 光模块、BCA 并行 LED、USB 3.0/2.0、统一 253 MiB `image` UBI 大分区）
-- **索尼 NSD-G3000T（10G）** — `BCM68580_B0` / `MARINER`（四核 Brahma-B53、16 核 Runner、3×1G QEGPHY + 10G `BCM84891L B0` / Merlin XFI、XGS-PON SFP+ 光笼、双频 BCM43684 Wi-Fi 6 + WFO 硬件卸载、SPU-M 加解密引擎、USB 3.0/2.0、PCIe Gen2 Rev 3.20、外置 GPIO 2 硬件看门狗）
+- **索尼 NSD-G3000T（10G）** — `BCM68580_B0` / `MARINER`（四核 Brahma-B53、16 核 Runner、3×1G QEGPHY + 10G `BCM84891L B0` / Merlin XFI、固定 SFF-8472 10G 光模块、双频 BCM43684 Wi-Fi 6 + WFO 硬件卸载、SPU-M 加解密引擎、USB 3.0/2.0、PCIe Gen2 Rev 3.20、外置 GPIO 2 硬件看门狗）
 
 ---
 
