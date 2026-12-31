@@ -30,7 +30,6 @@
     "cpu": "3 x Cortex-A7 (ARMv7)",
     "ram": "512MiB",
     "nand": "256MiB",
-    "sn_reference": "071604000590814",
     "partition_layout": {
       "loader": "2MiB @0x0000000",
       "image": "164MiB @0x0200000 (UBI: bootfs1/rootfs1/bootfs2/rootfs2/felix1/felix2)",
