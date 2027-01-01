@@ -8,19 +8,20 @@
 
 ---
 
-## 当前状态
+## 当前主线：Linux 6.18.60
 
-| 阶段 | 内容 | 状态 |
-|---|---|---|
-| 0 | 仓库骨架 / Actions 流水线 / `target/linux/bcmbca` 骨架 | ✅ 已搭建 |
-| 1 | 内核串口启动（主线 `bcm6855.dtsi` + 本机 DTS + initramfs） | ⏳ 待实机验证 |
-| 2 | NAND + UBI + squashfs 落盘启动，LuCI 可登录 | ⏳ |
-| 3 | 网口 / PON / WiFi 驱动 | ⏳ 难度最高，见移植计划 |
-| 4 | 原厂数据迁移（factory 校准 / SN / MAC）、sysupgrade 稳定 | ⏳ |
+`main` 使用 OpenWrt SNAPSHOT `5fb9d9c` 和 CFE2 单口驱动。原 4.19 源码保存在
+[`archive/4.19-6f4ba84`](https://github.com/hanlihanshaobo/HG3142F-openwrt/tree/archive/4.19-6f4ba84)。
 
-> ⚠️ **当前不是可用固件**。OpenWrt 上游没有 BCM6855x 的 target（只有 `bcm4908`/ARM64 与 `bcm63xx`/MIPS），`target/linux/bcmbca` 是本仓库自建骨架，需要逐轮迭代到实机可启动。
+[Actions #117](https://github.com/hanlihanshaobo/HG3142F-openwrt/actions/runs/53170412059)
+生成的 `hg3142f-cfe2-full.itb` 已在 HG3142F 上通过 U-Boot 启动、正常重启和断电冷启动测试。
+单个千兆 LAN 口、DHCP、LuCI 和 SSH 均已验证。管理地址 `192.168.1.1`，
+串口执行 `cat /tmp/hg618-password` 查看本次启动的 root 密码。
 
-> **构建基线**：OpenWrt main `5fb9d9c`（2026-10-31），Linux **6.18.60**。上游 7.3 尚未合入 main，本仓库继续跟随 6.18 LTS；升级说明见 [`port/docs/KERNEL-6.18.60.md`](port/docs/KERNEL-6.18.60.md)。
+**使用限制：** U-Boot 从 Flash 读取独立 FIT，Linux 使用内置 initramfs，重启会重置配置和密码。
+当前只有 CPU0 在线，尚不支持多口交换和 PON。详见 [CFE2 驱动与实测](port/docs/CFE2-LAN.md)。
+
+> **刷写警告：** 该 FIT 不包含厂商启动链。禁止覆盖 `bootfs1`、`bootfs2` 或通过 `sysupgrade` 刷写。
 
 ## 硬件（实测）
 
@@ -33,9 +34,7 @@
 | 分区 | loader 2M / image 164M(UBI 双槽) / ipg 87M / factory 2M |
 
 完整证据链见 [`port/docs/HARDWARE.md`](port/docs/HARDWARE.md)，移植路线与风险见 [`port/docs/PORTING-PLAN.md`](port/docs/PORTING-PLAN.md)。
-2026-12-27 起 6.18 主线 LAN 适配按 crysister/bcm685xx 的纯源码规范重启，见
-[`port/docs/CRYSISTER-STYLE.md`](port/docs/CRYSISTER-STYLE.md) 与
-[`port/docs/XRDP-6855-PLAN.md`](port/docs/XRDP-6855-PLAN.md)（新驱动放 `port/overlay/target/linux/bcmbca/files-6.18/`）。
+当前驱动源码位于 [`port/overlay/package/kernel/hg-cfe2/`](port/overlay/package/kernel/hg-cfe2/)。
 
 ## 目录结构
 
@@ -54,7 +53,8 @@ port/
 
 ## 构建
 
-Actions 页面 → `Build OpenWrt firmware` → Run workflow，或打 `v*` 标签自动构建并发 Release（prerelease）。
+在 Actions 页面选择 `Build OpenWrt firmware` → `Run workflow` → `main`，保持 `module_only` 关闭。
+完成后从 `openwrt-mb4784w-<运行编号>` 下载 `hg3142f-cfe2-full.itb` 和 `SHA256SUMS`。
 
 本地复现：
 
@@ -65,9 +65,11 @@ cd sources/openwrt
 cp ../../port/configs/mb4784w.config .config
 make defconfig
 make -j$(nproc) V=s
+cd ../..
+bash port/scripts/cfe2-fit.sh
 ```
 
-产物：`bin/targets/bcmbca/generic/`
+完整 FIT：`out/hg3142f-cfe2-full.itb`。
 
 ## 参考项目
 

@@ -2,6 +2,7 @@
 sources/
 out/
 artifacts/
+__pycache__/
 *.o
 *.bin
 !port/**/*.bin

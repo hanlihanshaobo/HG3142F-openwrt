@@ -7,7 +7,7 @@ Linux 模块处理 UNIMAC、CPU SRAM FIFO、PSRAM 多块报文、SBPM 缓冲链�
 ## 构建和使用
 
 `port/scripts/prepare.sh` 将 `port/overlay/package/kernel/hg-cfe2` 叠加到 OpenWrt。
-实验分支在 `port/configs/mb4784w.config` 选用 `CONFIG_PACKAGE_kmod-hg-cfe2=y`，
+主分支在 `port/configs/mb4784w.config` 选用 `CONFIG_PACKAGE_kmod-hg-cfe2=y`，
 关掉 `CONFIG_BCM6855_XRDP`，以免旧 PHY 探测驱动先修改硬件。`S17cfe2` 自动加载模块。
 GitHub Actions 的完整构建导出 `hg3142f-cfe2-full.itb`，含内置 OpenWrt
 initramfs 的 zImage 和禁用 NAND 的 DTB。仅用 U-Boot `bootm` 启动该 FIT，
@@ -27,7 +27,8 @@ make package/kernel/hg-cfe2/compile V=s
 ```sh
 /etc/init.d/cfe2 start
 ifstatus lan
-ip -s link show cfe0
+ip link show cfe0
+cat /proc/net/dev
 ```
 
 模块仅在以下条件满足时注册：匹配板型、指令区 CRC32 `350fd58d`、
@@ -45,7 +46,18 @@ ip -s link show cfe0
   74/82/90/98/106 B，UDP 校验和和载荷一致。启用驱动后 FIFO 清空。
 - 在 MAC2 和 MAC3 分别实测 2048 次 ICMP 回显，核对每个字节。载荷：
   32/68/69/86/87/256/1024/1472 B。MAC3 `down/up` 恢复命令并重新启用。
-  这些测试使用独立编译的同源码 `.ko` 和诊断 initramfs，未验证完整 OpenWrt 镜像。
+  这些测试使用独立编译的同源码 `.ko` 和诊断 initramfs。
+
+## 完整 OpenWrt 镜像实测
+
+[Actions #117](https://github.com/hanlihanshaobo/HG3142F-openwrt/actions/runs/53170412059)
+的 `hg3142f-cfe2-full.itb` 由 4.19 恢复系统保存到 `rootfs_data` 卷根目录，
+经 U-Boot `ubifsload` 读回并校验。首次启动、`reboot` 和断电冷启动均注册 MAC1
+1000/full，DHCP、LuCI 登录、SSH 和 `fw4 check` 通过。Linux 6.18 禁用 NAND。
+
+iperf3 单向各 10 秒，TCP 接收端速率为电脑到光猫 446.6 Mbit/s，反向 409.2 Mbit/s。
+100 Mbit/s UDP 丢包率分别为 0.357% 和 0%。冷启动后多尺寸 ICMP 通过 2047/2048。
+实测仅 CPU0 在线，`CONFIG_ARM_PSCI` 未启用。
 
 驱动用 500 µs 定时器调度 NAPI，使用随机 MAC，不支持热插拔、硬件交换、
 多口并发、SGMII 或 PON。链路协商速率不代表吞吐。
