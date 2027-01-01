@@ -3,6 +3,9 @@
 
 # bcm685xx-immortalwrt — Broadcom BCM685xx 主线 Linux 6.18 ImmortalWrt 源码树
 
+> 本文记录上游 `bcmbca/generic` 的 ARM64 方案。另见 [HG3142F（ARMv7）](target/linux/bcmbca/README.hg3142f.md)
+> 和 [新增 BCM6856 / BCM6858 设备](target/linux/bcmbca/ADDING-BOARDS.md)。以下升级与存储操作仅适用于对应的 ARM64 板型。
+
 100% 纯开源源码构建的 ImmortalWrt 构建树，面向 **Broadcom BCM685xx** 光网关平台（`target/linux/bcmbca`，ARM64 Brahma-B53，主线 **Linux 6.18+**）：
 
 - **天翼 TEWA-1108V（2.5G）** — `BCM68560_B1`（双核 Brahma-B53、8 核 Runner、2.5G `YT8821C`/`RTL8221B` + 3×1G QEGPHY、Semtech `GN28L97B` 10G BOSA、Si32192 FXS 电话口）

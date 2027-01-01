@@ -1,4 +1,7 @@
 *.o
+/.workbuddy/
+/legacy/
+__pycache__/
 .DS_Store
 .*.swp
 /env

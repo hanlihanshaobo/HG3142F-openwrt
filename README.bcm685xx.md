@@ -3,6 +3,8 @@
 
 # bcm685xx-immortalwrt — Broadcom BCM685xx Mainline Linux 6.18 ImmortalWrt Tree
 
+> 本文仅适用于 `bcmbca/generic`（ARM64）。[HG3142F 单独使用 ARMv7 和独立 FIT](target/linux/bcmbca/README.hg3142f.md)。
+
 Pure-source ImmortalWrt buildroot tree targeting **Broadcom BCM685xx**
 (`target/linux/bcmbca`, ARM64 Brahma-B53, Linux 6.18+):
 - **Tianyi TEWA-1108V (2.5G)** — `BCM68560_B1` (2× Brahma-B53, 8-core Runner, 2.5G YT8821C/RTL8221B + 3×1G QEGPHY, GN28L97B PON, Si32192 FXS)
