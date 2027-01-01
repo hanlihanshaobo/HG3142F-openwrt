@@ -25,7 +25,14 @@ sony,nsd-g3000t)
 	ucidef_set_interface_wan "pon0"
 	;;
 *)
-	echo "Unsupported hardware: $board" >&2
+	# A DT string list keeps the port layout local to the new board.
+	chosen=/proc/device-tree/chosen
+	lan="$(tr '\000' ' ' < "$chosen/openwrt,lan-ports" 2>/dev/null)"
+	[ -n "$lan" ] || { echo "Missing LAN ports: $board" >&2; exit 1; }
+	ucidef_set_interface_lan "${lan% }"
+	if [ -s "$chosen/openwrt,wan-port" ]; then
+		ucidef_set_interface_wan "$(tr -d '\000' < "$chosen/openwrt,wan-port")"
+	fi
 	;;
 esac
 

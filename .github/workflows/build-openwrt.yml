@@ -1,0 +1,71 @@
+name: Build BCMBCA ImmortalWrt
+on:
+  push:
+    branches: [integration/bcm685xx]
+    paths-ignore: ['**/*.md']
+  workflow_dispatch:
+    inputs:
+      board:
+        description: 'DTS 文件名（可省略 .dts）'
+        required: true
+        default: bcm6855-fiberhome-hg3142f
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      BOARD_DTS: ${{ inputs.board || 'bcm6855-fiberhome-hg3142f' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang-18 llvm-18 lld-18 flex bison gawk gettext \
+            git libncurses-dev libssl-dev python3 python3-setuptools python3-pyelftools python3-dev \
+            rsync unzip zlib1g-dev file wget curl device-tree-compiler u-boot-tools swig \
+            libelf-dev libfuse-dev pkgconf bc time subversion squashfs-tools cpio zstd
+      - uses: actions/cache@v4
+        with:
+          path: dl
+          key: bcmbca-dl-${{ hashFiles('feeds.conf.default', 'target/linux/generic/kernel-6.18', 'configs/*.config') }}
+          restore-keys: bcmbca-dl-
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+      - name: Select board
+        run: |
+          bash scripts/bcmbca-config.sh "$BOARD_DTS"
+          grep -Fxq CONFIG_PACKAGE_luci=y .config
+          echo "SUBTARGET=$(sed -n 's/^CONFIG_TARGET_SUBTARGET="\(.*\)"/\1/p' .config)" >> "$GITHUB_ENV"
+      - name: Build firmware
+        run: |
+          make download -j8
+          make -j"$(nproc)" || make -j1 V=s
+      - name: Verify images
+        run: |
+          dir="bin/targets/bcmbca/$SUBTARGET"
+          test -s "$dir"/*-initramfs-recovery.itb
+          if [ "$SUBTARGET" = armv7 ]; then
+            bash scripts/check-hg3142f.sh
+          fi
+          git rev-parse HEAD > "$dir/firmware.commit"
+          (cd "$dir" && sha256sum *.itb > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BOARD_DTS }}-${{ github.run_number }}
+          if-no-files-found: error
+          path: |
+            bin/targets/bcmbca/*/*.itb
+            bin/targets/bcmbca/*/*.manifest
+            bin/targets/bcmbca/*/*.config
+            bin/targets/bcmbca/*/firmware.commit
+            bin/targets/bcmbca/*/SHA256SUMS

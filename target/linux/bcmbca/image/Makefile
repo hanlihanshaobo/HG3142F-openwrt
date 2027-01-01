@@ -2,6 +2,10 @@
 include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/image.mk
 
+ifeq ($(SUBTARGET),armv7)
+include armv7.mk
+else
+
 define Device/Default
   PROFILES = $$(DEVICE_NAME)
   KERNEL_NAME := Image
@@ -54,6 +58,9 @@ define Device/sony_nsd_g3000t
 	g3000t-tools kmod-btusb bluez-utils bluez-daemon ser2net
 endef
 TARGET_DEVICES += sony_nsd_g3000t
+
+include boards.mk
+endif
 
 # Pre-compress static LuCI assets (>1 KiB) directly into read-only squashfs
 # so uhttpd serves <file>.gz with Content-Encoding: gzip (zero overlay waste).

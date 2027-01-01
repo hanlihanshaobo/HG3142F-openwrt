@@ -3,4 +3,4 @@ src-git luci https://github.com/immortalwrt/luci.git^6839c87b4da0e8274ab6c0948e6
 src-git routing https://github.com/openwrt/routing.git^ea8633da9c461a9bdc62a0323439d31180762e03
 src-git telephony https://github.com/openwrt/telephony.git^06feffc2c154993f555b43756ef7db6dd7e58225
 src-git video https://github.com/openwrt/video.git^cad79c97f6aa54949a9a5846a8fb69924bc034e8
-src-git bcm685xx https://github.com/crysister/bcm685xx-packages.git;main
+src-git bcm685xx https://github.com/crysister/bcm685xx-packages.git^7d1ccb38e2cc72f6b9cc616ba42059486587fadc
