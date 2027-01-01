@@ -1,0 +1,1 @@
+obj-m := hg_cfe2_net.o

@@ -425,4 +425,4 @@ CONFIG_CMDLINE_EXTEND=y
 
 # BCM6855 XRDP/Runner 纯源码驱动（files-6.18/drivers/net/ethernet/broadcom/bcm6855_xrdp）
 CONFIG_NET_VENDOR_BROADCOM=y
-CONFIG_BCM6855_XRDP=y
+# CONFIG_BCM6855_XRDP is not set

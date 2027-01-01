@@ -1,5 +1,8 @@
 # BCM6855 XRDP / Runner 6.18 适配计划
 
+> 2027-01-01 更新：实验分支已通过 [CFE2 单口收发](CFE2-LAN.md) 实测。
+> 下文保留早期方案与硬件调查；请勿同时加载两个驱动。
+
 > 日期：2026-12-27
 > 分支：`6.18`（主线 6.18.60，OpenWrt pin `5fb9d9c`）
 > 参考：crysister 的 `bcm685xx-immortalwrt` / `bcm685xx-packages`，规范见
