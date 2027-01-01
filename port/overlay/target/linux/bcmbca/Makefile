@@ -20,10 +20,6 @@ include $(INCLUDE_DIR)/target.mk
 
 DEFAULT_PACKAGES += \
 	kmod-leds-gpio \
-	kmod-gpio-button-hotplug \
-	kmod-mtd-rw \
-	kmod-nand-brcmnand \
-	mtd-utils \
-	ubi-utils
+	kmod-gpio-button-hotplug
 
 $(eval $(call BuildTarget))

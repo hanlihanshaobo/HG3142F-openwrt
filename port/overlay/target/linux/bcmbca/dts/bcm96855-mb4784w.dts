@@ -252,7 +252,7 @@
 /* NAND 控制器：上游默认 disabled */
 &nand_controller {
 	brcm,wp-not-connected;
-	status = "okay";
+	status = "disabled";
 };
 
 /* NAND 片选：分区挂在这里 */

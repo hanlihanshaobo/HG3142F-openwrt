@@ -12,7 +12,12 @@ define KernelPackage/hg-cfe2
   SUBMENU:=Network Devices
   TITLE:=HG3142F BCM6855 CFE2 single-port Ethernet experiment
   DEPENDS:=@TARGET_bcmbca
-  FILES:=$(PKG_BUILD_DIR)/hg_cfe2_net.ko
+  FILES:=$(PKG_BUILD_DIR)/hg_cfe2_net.ko $(PKG_BUILD_DIR)/hg_cfe2_probe.ko
+endef
+
+define KernelPackage/hg-cfe2/install
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/cfe2.init $(1)/etc/init.d/cfe2
 endef
 
 define Build/Prepare

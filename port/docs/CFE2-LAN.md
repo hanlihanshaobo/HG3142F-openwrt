@@ -8,7 +8,12 @@ Linux 模块处理 UNIMAC、CPU SRAM FIFO、PSRAM 多块报文、SBPM 缓冲链�
 
 `port/scripts/prepare.sh` 将 `port/overlay/package/kernel/hg-cfe2` 叠加到 OpenWrt。
 实验分支在 `port/configs/mb4784w.config` 选用 `CONFIG_PACKAGE_kmod-hg-cfe2=y`，
-关掉 `CONFIG_BCM6855_XRDP`，以免旧 PHY 探测驱动先修改硬件。包未配置自动加载。
+关掉 `CONFIG_BCM6855_XRDP`，以免旧 PHY 探测驱动先修改硬件。`S17cfe2` 自动加载模块。
+GitHub Actions 的完整构建导出 `hg3142f-cfe2-full.itb`，含内置 OpenWrt
+initramfs 的 zImage 和禁用 NAND 的 DTB。仅用 U-Boot `bootm` 启动该 FIT，
+禁止覆盖 bootfs 或用 sysupgrade 刷写。配置和密码随重启重置。默认空密码时，
+串口执行 `cat /tmp/hg618-password` 获取本次启动的随机 root 密码。
+`br-lan` 使用 `cfe0`，管理地址 `192.168.1.1/24`，DHCP 不下发网关和 DNS。
 在已经准备好 6.18.60 工具链、内核和目标配置的 OpenWrt 源码目录运行：
 
 ```sh
@@ -17,12 +22,11 @@ make package/kernel/hg-cfe2/compile V=s
 
 仅在原厂 U-Boot 启动的 HG3142F 上使用，接一条直连千兆网线。
 确认未运行 `bcm_enet`、`bcm6855_xrdp`、RDPA 或其他访问同一硬件的驱动。
-链路协商完成后，在安装了该包的测试系统串口运行：
+链路协商完成后，在测试系统串口检查（首次加载失败时可重试）：
 
 ```sh
-modprobe hg_cfe2_net
-ip addr add 169.254.114.1/16 dev cfe0
-ip link set cfe0 up
+/etc/init.d/cfe2 start
+ifstatus lan
 ip -s link show cfe0
 ```
 
@@ -44,5 +48,4 @@ ip -s link show cfe0
   这些测试使用独立编译的同源码 `.ko` 和诊断 initramfs，未验证完整 OpenWrt 镜像。
 
 驱动用 500 µs 定时器调度 NAPI，使用随机 MAC，不支持热插拔、硬件交换、
-多口并发、SGMII 或 PON。链路协商速率不代表吞吐。实验用 FIT 不含完整
-OpenWrt 用户空间，不能写入复合启动卷或作为 sysupgrade 镜像。
+多口并发、SGMII 或 PON。链路协商速率不代表吞吐。

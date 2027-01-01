@@ -12,4 +12,10 @@ if [ "$(uci -q get dhcp.lan.dhcpv4)" != "server" ]; then
 	uci commit dhcp
 fi
 
+# 直连测试时不接管电脑的默认路由和 DNS。
+uci add_list dhcp.lan.dhcp_option='3'
+uci add_list dhcp.lan.dhcp_option='6'
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.lan.dhcpv6='disabled'
+uci commit dhcp
 exit 0
