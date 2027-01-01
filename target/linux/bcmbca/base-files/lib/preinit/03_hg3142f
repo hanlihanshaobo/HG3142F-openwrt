@@ -1,9 +1,0 @@
-# SPDX-License-Identifier: GPL-2.0-only
-hg3142f_sysinfo() {
-	# The unmodified vendor DTB reports the Broadcom reference design.
-	mkdir -p /tmp/sysinfo
-	echo 'fiberhome,hg3142f' > /tmp/sysinfo/board_name
-	echo 'HG3142F' > /tmp/sysinfo/model
-}
-
-boot_hook_add preinit_main hg3142f_sysinfo

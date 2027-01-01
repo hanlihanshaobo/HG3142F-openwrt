@@ -1,4 +1,0 @@
-f2ba08e67d611af31e494a6038843f621389b86b177fdab81865e48f890e646f  bootfs1-vendor.fit
-caff1f58fa600ef80a3f9a48b6b02ce4b18c2f47180f68b9502f3687800975bd  rootfs-vendor.squashfs
-a6d4808cb2d423ae6e20fc4498f3c1ac5d366bbe3bb8f961804cbef1585ae9a6  pon/fhdrv_gpon_drv.ko
-ec21d78d66fa3e9f64873e7ea3d6a5bd9d10c6ca05fdc8916a0a9b45c3e967d4  pon/pon50-up.sh
