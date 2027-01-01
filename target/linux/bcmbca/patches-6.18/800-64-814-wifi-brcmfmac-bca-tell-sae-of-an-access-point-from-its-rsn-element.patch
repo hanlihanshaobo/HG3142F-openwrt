@@ -1,0 +1,74 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: tell SAE of an access point from its RSN element
+
+On an access point with SAE the BCA firmware leaves the association of each
+station to the host, and brcmf_notify_sae_assoc() answers only where
+bca_sae_ap is set. That came from the AKM suites in the settings of
+cfg80211. hostapd leaves the list out when it has more suites than the wiphy
+takes (NL80211_ATTR_MAX_NUM_AKM_SUITES, 2 by default), and WPA2/WPA3 mixed
+mode has three: SAE, PSK and PSK-SHA256. So bca_sae_ap stayed false, the
+driver answered no association, and no station could join such a network,
+with WPA3 or with WPA2.
+
+Take it from the RSN element of the beacon instead, from the same AKMs that
+go to the firmware as wpa_auth.
+
+Tested on an Archer AX6000 with an Intel AX200.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5426,6 +5426,10 @@ brcmf_configure_wpaie(struct brcmf_if *i
+ 		bphy_err(drvr, "wpa_auth error %d\n", err);
+ 		goto exit;
+ 	}
++	/* with SAE among them the BCA firmware leaves the association of each
++	 * station to the host, see brcmf_notify_sae_assoc()
++	 */
++	ifp->vif->bca_sae_ap = wpa_auth & WPA3_AUTH_SAE_PSK;
+ 
+ exit:
+ 	return err;
+@@ -5439,25 +5443,6 @@ exit:
+  * protection, reason 17); with H2E on, hostapd also turns away stations that
+  * support H2E but did not see it offered.
+  */
+-/* SAE among the AKMs of an access point: then the BCA firmware leaves the
+- * association of each station to the host, see brcmf_notify_sae_assoc()
+- */
+-static bool brcmf_ap_has_sae(const struct cfg80211_crypto_settings *crypto)
+-{
+-	int i;
+-
+-	for (i = 0; i < crypto->n_akm_suites; i++) {
+-		switch (crypto->akm_suites[i]) {
+-		case WLAN_AKM_SUITE_SAE:
+-		case WLAN_AKM_SUITE_FT_OVER_SAE:
+-		case SUITE(0x000FAC, 24):	/* SAE-EXT-KEY */
+-		case SUITE(0x000FAC, 25):	/* FT-SAE-EXT-KEY */
+-			return true;
+-		}
+-	}
+-	return false;
+-}
+-
+ static void brcmf_bca_config_rsnxe(struct brcmf_if *ifp,
+ 				   const struct cfg80211_beacon_data *beacon)
+ {
+@@ -6987,6 +6972,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 		if (profile->use_fwauth == 0)
+ 			profile->use_fwauth = BIT(BRCMF_PROFILE_FWAUTH_NONE);
+ 
++		ifp->vif->bca_sae_ap = false;
+ 		err = brcmf_parse_configure_security(ifp, settings,
+ 						     NL80211_IFTYPE_AP);
+ 		if (err < 0) {
+@@ -6994,7 +6980,6 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			goto exit;
+ 		}
+ 		brcmf_bca_config_rsnxe(ifp, &settings->beacon);
+-		ifp->vif->bca_sae_ap = brcmf_ap_has_sae(&settings->crypto);
+ 
+ 		/* On DOWN the firmware removes the WEP keys, reconfigure
+ 		 * them if they were set.

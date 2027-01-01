@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "rtl9617c-pt1570-h10.dtsi"
+
+/*
+ * China Telecom (CT) PT1570-H10 2.5G variant.
+ *
+ * Shares the same SoC, 2.5G + 3x GE LAN, dual-band Wi-Fi 6, Le964x FXS,
+ * and 64 KiB factory NVMEM layout as PT1570-H10-CU, with two panel/IO
+ * differences:
+ * - Omits the physical LED-toggle (gpio_bank3 7) and Wi-Fi (gpio_bank3 3)
+ *   side buttons: those unpopulated GPIO inputs sit low on the CT PCB and
+ *   would otherwise be read as asserted under GPIO_ACTIVE_LOW, causing
+ *   preinit to drop into failsafe ("failsafe button wlan was pressed") on
+ *   every boot.
+ * - Uses a single combined Wi-Fi panel LED wired to the 2.4 GHz radio's
+ *   (RTL8192XBE, wifi2g) GPIO 8 active-low rather than separate 5G/2.4G
+ *   LEDs; the 5 GHz LED position is unpopulated. Marked realtek,shared-led
+ *   so LED_WLAN stays controllable while only 5 GHz is active.
+ */
+/ {
+	model = "Youhua PT1570-H10-CT 2.5G";
+	compatible = "youhua,pt1570-h10-ct-2p5g", "realtek,rtl9617c";
+};
+
+&wifi2g {
+	leds {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@8 {
+			reg = <8>;
+			label = "LED_WLAN";
+			active-low;
+			realtek,shared-led;
+		};
+	};
+};

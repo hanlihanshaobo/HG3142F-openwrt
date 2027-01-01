@@ -1,0 +1,40 @@
+Subject: [PATCH] netfilter: flowtable: cap hardware offload workqueue concurrency
+
+nf_flow_table_offload_init() allocates nf_ft_offload_add, nf_ft_offload_del,
+and nf_ft_offload_stats with WQ_UNBOUND and max_active = 0 (defaulting to up
+to 256/512 concurrent kworkers per queue).
+
+On hardware flow engines whose programming path serializes register and table
+updates under a driver mutex (such as rtl9617c-ni), high-churn UDP workloads
+(PCDN/P2P) immediately spawn 100+ D-state kworkers waiting on the same lock,
+spiking load average and starving userspace watchdog daemons (procd) while
+failing to increase hardware throughput.
+
+Cap max_active to 1 for add and del (serializing hardware table mutations
+without kworker convoying) and 2 for stats (which runs locklessly in
+rtl9617c-ni while still bounding worker count). WQ_SYSFS remains enabled so
+administrators can still tune max_active at runtime if needed.
+
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1497,17 +1497,17 @@ EXPORT_SYMBOL_GPL(nf_flow_table_offload_
+ int nf_flow_table_offload_init(void)
+ {
+ 	nf_flow_offload_add_wq  = alloc_workqueue("nf_ft_offload_add",
+-						  WQ_UNBOUND | WQ_SYSFS, 0);
++						  WQ_UNBOUND | WQ_SYSFS, 1);
+ 	if (!nf_flow_offload_add_wq)
+ 		return -ENOMEM;
+ 
+ 	nf_flow_offload_del_wq  = alloc_workqueue("nf_ft_offload_del",
+-						  WQ_UNBOUND | WQ_SYSFS, 0);
++						  WQ_UNBOUND | WQ_SYSFS, 1);
+ 	if (!nf_flow_offload_del_wq)
+ 		goto err_del_wq;
+ 
+ 	nf_flow_offload_stats_wq  = alloc_workqueue("nf_ft_offload_stats",
+-						    WQ_UNBOUND | WQ_SYSFS, 0);
++						    WQ_UNBOUND | WQ_SYSFS, 2);
+ 	if (!nf_flow_offload_stats_wq)
+ 		goto err_stats_wq;
+ 

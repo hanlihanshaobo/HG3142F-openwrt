@@ -1,0 +1,39 @@
+From: Antigravity <antigravity@local>
+Date: Wed, 30 Dec 2026 18:15:00 +0800
+Subject: [PATCH] tty: serial: add Broadcom BCM68580 High-Speed UART (HS_UART) driver
+
+Add Kconfig and Makefile entries for the Broadcom BCM68580 HS_UART
+controller (0xff858400, GIC SPI 93, 50 MHz periph clock), used on the
+Sony NSD-G3000T to interface with the on-board Silicon Labs ZGM130S
+Z-Wave 700 Series SoC over /dev/ttyHS0.
+
+Signed-off-by: Antigravity <antigravity@local>
+---
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -1099,6 +1099,15 @@ config SERIAL_BCM63XX_CONSOLE
+ 	  If you have enabled the serial port on the BCM63xx CPU
+ 	  you can make it the console by answering Y to this option.
+ 
++config SERIAL_BCM6858_HSUART
++	tristate "Broadcom BCM68580 High-Speed UART (HS_UART) support"
++	select SERIAL_CORE
++	depends on ARCH_BCMBCA || COMPILE_TEST
++	help
++	  This enables the driver for the Broadcom BCM68580 High-Speed UART
++	  peripheral (/dev/ttyHS0), used for attached IoT / Z-Wave SerialAPI
++	  radios such as the Silicon Labs ZGM130S on Sony NSD-G3000T.
++
+ config SERIAL_GRLIB_GAISLER_APBUART
+ 	tristate "GRLIB APBUART serial support"
+ 	depends on OF && SPARC
+--- a/drivers/tty/serial/Makefile
++++ b/drivers/tty/serial/Makefile
+@@ -33,6 +33,7 @@ obj-$(CONFIG_SERIAL_AR933X)		+= ar933x_u
+ obj-$(CONFIG_SERIAL_ARC)		+= arc_uart.o
+ obj-$(CONFIG_SERIAL_ATMEL)		+= atmel_serial.o
+ obj-$(CONFIG_SERIAL_BCM63XX)		+= bcm63xx_uart.o
++obj-$(CONFIG_SERIAL_BCM6858_HSUART)	+= bcm6858_hsuart.o
+ obj-$(CONFIG_SERIAL_CLPS711X)		+= clps711x.o
+ obj-$(CONFIG_SERIAL_CPM)		+= cpm_uart.o
+ obj-$(CONFIG_SERIAL_CONEXANT_DIGICOLOR)	+= digicolor-usart.o

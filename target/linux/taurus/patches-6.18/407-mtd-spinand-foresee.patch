@@ -1,0 +1,78 @@
+From: Aspiriniii <Aspiriniii@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:00:08 +0800
+Subject: [PATCH] mtd: spinand: foresee: add FS35ND01G/02G/04G support
+
+Backport upstream Linux MTD support for the Foresee (Longsys)
+FS35ND01G-S1Y2 (1 Gbit, 0xcd 0xea 0x11) and FS35ND02G-S3Y2 (2 Gbit,
+0xcd 0xeb 0x11) SPI-NAND flashes from nand/next:
+
+- b239bcea9269 ("mtd: spinand: foresee: Add support for FS35ND01G-S1Y2")
+- f69809805dd1 ("mtd: spinand: foresee: Drop QE bit of FS35ND01G-S1Y2")
+- f9d7b11709b3 ("mtd: spinand: foresee: Add support for FS35ND02G-S3Y2")
+
+Also add FS35ND04G-S2Y2 (4 Gbit, 0xcd 0xec 0x11). Its Rev 1.4 datasheet
+specifies 4096 blocks and at most 80 bad blocks.
+
+All three devices have 2048 + 64 byte pages, 64 pages per eraseblock, a
+single plane, on-die 4-bit/512B ECC handled by the SPI-NAND core default
+status and OOB layout, and no QE bit in configuration register B0h (bit 0
+is reserved; quad reads work without setting it).
+
+Link: https://lore.kernel.org/linux-mtd/20261211103629.353092-1-angelo.compagnucci@gmail.com/
+Link: https://lists.infradead.org/pipermail/linux-mtd/2021-August/087740.html
+Link: https://www.longsys.com/uploads/M-00137FORESEE_SPINAND_FS35ND01G-S1Y2_Datasheet_1650183637.pdf
+Link: https://xcc2.oss-cn-shenzhen.aliyuncs.com/wareDetailPdf/1518775744158511106.pdf
+Link: https://www.longsys.com/uploads/M-00140FORESEE_SPINAND_FS35ND04G-S2Y2_Datasheet_1650183714.pdf
+Signed-off-by: Aspiriniii <Aspiriniii@users.noreply.github.com>
+---
+ drivers/mtd/nand/spi/foresee.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+--- a/drivers/mtd/nand/spi/foresee.c
++++ b/drivers/mtd/nand/spi/foresee.c
+@@ -70,6 +70,14 @@ static int f35sqa002g_ecc_get_status(struct spinand_device *spinand, u8 status)
+ 	return -EBADMSG;
+ }
+ 
++static SPINAND_OP_VARIANTS(fs35nd01g_read_cache_variants,
++		SPINAND_PAGE_READ_FROM_CACHE_1S_4S_4S_OP(0, 2, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_4S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_2S_2S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_2S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_FAST_1S_1S_1S_OP(0, 1, NULL, 0, 0),
++		SPINAND_PAGE_READ_FROM_CACHE_1S_1S_1S_OP(0, 1, NULL, 0, 0));
++
+ static const struct spinand_info foresee_spinand_table[] = {
+ 	SPINAND_INFO("F35SQA002G",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0x72, 0x72),
+@@ -91,6 +99,30 @@ static const struct spinand_info foresee_spinand_table[] = {
+ 		     SPINAND_HAS_QE_BIT,
+ 		     SPINAND_ECCINFO(&f35sqa002g_ooblayout,
+ 				     f35sqa002g_ecc_get_status)),
++	SPINAND_INFO("FS35ND01G-S1Y2",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xea, 0x11),
++		     NAND_MEMORG(1, 2048, 64, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&fs35nd01g_read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     0, SPINAND_ECCINFO(NULL, NULL)),
++	SPINAND_INFO("FS35ND02G-S3Y2",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xeb, 0x11),
++		     NAND_MEMORG(1, 2048, 64, 64, 2048, 40, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&fs35nd01g_read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     0, SPINAND_ECCINFO(NULL, NULL)),
++	SPINAND_INFO("FS35ND04G-S2Y2",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_DUMMY, 0xec, 0x11),
++		     NAND_MEMORG(1, 2048, 64, 64, 4096, 80, 1, 1, 1),
++		     NAND_ECCREQ(4, 512),
++		     SPINAND_INFO_OP_VARIANTS(&fs35nd01g_read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     0, SPINAND_ECCINFO(NULL, NULL)),
+ };
+ 
+ static const struct spinand_manufacturer_ops foresee_spinand_manuf_ops = {

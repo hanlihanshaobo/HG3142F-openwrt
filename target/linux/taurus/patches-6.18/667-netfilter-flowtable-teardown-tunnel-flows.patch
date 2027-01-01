@@ -1,0 +1,98 @@
+Subject: [PATCH] netfilter: flowtable: tear down direct flows when the tunnel device goes down
+
+A flow that leaves through an L2TP, PPTP, DS-Lite or 6rd device can be
+offloaded with FLOW_OFFLOAD_XMIT_DIRECT.  nft_dev_path_info() then keeps
+the tunnel parameters, but not the tunnel device: in the tuple
+out.hw_ifidx is the port underneath and out.ifidx is that port or a
+VLAN or PPPoE device above it.  nf_flow_tuple_uses_dev() compares a
+device that goes down, loses its carrier or changes its MTU against
+those and against dst_cache->dev, so the tunnel device never matches
+and the flow stays offloaded.
+
+Record the tunnel device.  DEV_PATH_PPP_TUNNEL and DEV_PATH_IP_TUNNEL
+report it in path->dev: keep its ifindex in nft_forward_info, copy it
+into the route and the tuple as out.tun_ifidx, and compare it in the
+FLOW_OFFLOAD_XMIT_DIRECT case of nf_flow_tuple_uses_dev().  A tunnel
+flow that is not a direct xmit already matches through dst_cache->dev,
+and every other flow keeps tun_ifidx at 0, which no device ifindex is,
+so both behave as before.
+
+out grows by 4 bytes into the tail padding of its union, which is 24
+bytes because of dst_cache while out used 20, so
+sizeof(struct flow_offload_tuple) stays 144.
+
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -159,6 +159,7 @@
+ 		struct {
+ 			u32		ifidx;
+ 			u32		hw_ifidx;
++			u32		tun_ifidx;
+ 			u8		h_source[ETH_ALEN];
+ 			u8		h_dest[ETH_ALEN];
+ 		} out;
+@@ -237,6 +238,7 @@
+ 		struct {
+ 			u32			ifindex;
+ 			u32			hw_ifindex;
++			u32			tun_ifindex;
+ 			u8			h_source[ETH_ALEN];
+ 			u8			h_dest[ETH_ALEN];
+ 			u8			bridge_path:1,
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -97,6 +97,7 @@
+ 	   port_vlans:2;
+ 	bool has_ppp_tun;
+ 	bool has_ip_tun;
++	u32 tun_ifindex;
+ 	union {
+ 		struct net_device_ppp_tunnel ppp_tun;
+ 		struct net_device_ip_tunnel ip_tun;
+@@ -203,6 +204,7 @@
+ 			if (info->has_ppp_tun || info->has_ip_tun)
+ 				return -1;
+ 			info->has_ppp_tun = true;
++			info->tun_ifindex = path->dev->ifindex;
+ 			info->ppp_tun = path->ppp_tunnel;
+ 			if (is_valid_ether_addr(path->ppp_tunnel.h_dest)) {
+ 				memcpy(info->h_dest, path->ppp_tunnel.h_dest,
+@@ -214,6 +216,7 @@
+ 			if (info->has_ppp_tun || info->has_ip_tun)
+ 				return -1;
+ 			info->has_ip_tun = true;
++			info->tun_ifindex = path->dev->ifindex;
+ 			info->ip_tun = path->ip_tunnel;
+ 			if (is_valid_ether_addr(path->ip_tunnel.h_dest)) {
+ 				memcpy(info->h_dest, path->ip_tunnel.h_dest,
+@@ -300,6 +303,7 @@
+ 		route->tuple[dir].out.bridge_path = info.bridge_path;
+ 		route->tuple[dir].out.bridge_vlan = info.bridge_vlan;
+ 		route->tuple[dir].out.port_vlans = info.port_vlans;
++		route->tuple[dir].out.tun_ifindex = info.tun_ifindex;
+ 		route->tuple[dir].out.hw_ifindex = info.hw_outdev->ifindex;
+ 		route->tuple[dir].xmit_type = info.xmit_type;
+ 	}
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -139,6 +139,7 @@
+ 		flow_tuple->bridge_vlan = route->tuple[dir].out.bridge_vlan;
+ 		flow_tuple->port_vlans = route->tuple[dir].out.port_vlans;
+ 		flow_tuple->out.hw_ifidx = route->tuple[dir].out.hw_ifindex;
++		flow_tuple->out.tun_ifidx = route->tuple[dir].out.tun_ifindex;
+ 		if (dst_dev(dst)->type == ARPHRD_ETHER &&
+ 		    !route->tuple[!dir].in.has_ppp_tun &&
+ 		    !route->tuple[!dir].in.has_ip_tun) {
+@@ -833,7 +834,8 @@
+ 		return tuple->dst_cache && tuple->dst_cache->dev == dev;
+ 	case FLOW_OFFLOAD_XMIT_DIRECT:
+ 		return tuple->out.ifidx == dev->ifindex ||
+-		       tuple->out.hw_ifidx == dev->ifindex;
++		       tuple->out.hw_ifidx == dev->ifindex ||
++		       tuple->out.tun_ifidx == dev->ifindex;
+ 	default:
+ 		return false;
+ 	}

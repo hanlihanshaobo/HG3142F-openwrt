@@ -1,0 +1,91 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: answer association events only on an access point with SAE
+
+Patch 760 asks the firmware for events 7 and 9 ((re)association) and
+answers each successful one on an access point with WLC_SCB_ASSOCIATE: an
+SAE station's association waits for that answer. Broadcom's own driver
+answers only where the host decides the association (SAE, OWE, DPP); on an
+access point without SAE the firmware has decided and answered the station
+already. The images before 760 never asked for these events and ran WPA2
+for weeks.
+
+Answer them only on an access point with an SAE AKM (also SAE mixed with
+WPA2, where the firmware may wait for any station), and log the first five
+others with the auth type and the length, to see whether the firmware sends
+them for WPA2 stations at all.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5307,6 +5307,25 @@ exit:
+  * protection, reason 17); with H2E on, hostapd also turns away stations that
+  * support H2E but did not see it offered.
+  */
++/* SAE among the AKMs of an access point: then the BCA firmware leaves the
++ * association of each station to the host, see brcmf_notify_sae_assoc()
++ */
++static bool brcmf_ap_has_sae(const struct cfg80211_crypto_settings *crypto)
++{
++	int i;
++
++	for (i = 0; i < crypto->n_akm_suites; i++) {
++		switch (crypto->akm_suites[i]) {
++		case WLAN_AKM_SUITE_SAE:
++		case WLAN_AKM_SUITE_FT_OVER_SAE:
++		case SUITE(0x000FAC, 24):	/* SAE-EXT-KEY */
++		case SUITE(0x000FAC, 25):	/* FT-SAE-EXT-KEY */
++			return true;
++		}
++	}
++	return false;
++}
++
+ static void brcmf_bca_config_rsnxe(struct brcmf_if *ifp,
+ 				   const struct cfg80211_beacon_data *beacon)
+ {
+@@ -6843,6 +6862,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			goto exit;
+ 		}
+ 		brcmf_bca_config_rsnxe(ifp, &settings->beacon);
++		ifp->vif->bca_sae_ap = brcmf_ap_has_sae(&settings->crypto);
+ 
+ 		/* On DOWN the firmware removes the WEP keys, reconfigure
+ 		 * them if they were set.
+@@ -7502,6 +7522,24 @@ static s32 brcmf_notify_sae_assoc(struct
+ 	    e->status != BRCMF_E_STATUS_SUCCESS)
+ 		return 0;
+ 
++	/* Only an access point with SAE leaves the association to the host;
++	 * Broadcom's driver answers these events only for such ones (SAE, OWE,
++	 * DPP) as well. With WPA2 the firmware has decided and answered
++	 * already, and the image with this kernel's earlier patch set, which
++	 * never asked for events 7 and 9, ran WPA2 for weeks: leave the
++	 * station alone, and say so for the first few.
++	 */
++	if (!ifp->vif->bca_sae_ap) {
++		if (ifp->vif->assoc_evt_logged < 5) {
++			ifp->vif->assoc_evt_logged++;
++			wiphy_info(ifp->drvr->wiphy,
++				   "%sassociation event for %pM on an access point without SAE (auth type %u, %u bytes): not answered\n",
++				   reassoc ? "re" : "", e->addr, e->auth_type,
++				   e->datalen);
++		}
++		return 0;
++	}
++
+ 	/* the firmware takes the station and the status code from a
+ 	 * (re)association response and answers the station itself
+ 	 */
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -271,6 +271,9 @@ struct brcmf_cfg80211_vif {
+ 		unsigned long at;
+ 	} probereq_seen[BRCMF_PROBEREQ_SEEN];
+ 	u8 probereq_next;
++	/* SAE among the AKMs of the access point, see brcmf_notify_sae_assoc() */
++	bool bca_sae_ap;
++	u8 assoc_evt_logged;
+ };
+ 
+ /* association inform */

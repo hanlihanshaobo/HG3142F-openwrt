@@ -1,0 +1,444 @@
+From: lyq1996 <lyq123233@163.com>
+Subject: [PATCH] wifi: rtw89: read factory calibration from an nvmem cell
+
+Fill RFE type, efuse, gain and TSSI data from the wifi-calibration
+nvmem cell when the efuse is blank, and add a helper to read the
+physical efuse DDV map.
+
+Signed-off-by: lyq1996 <lyq123233@163.com>
+
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/Makefile
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/Makefile
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/Makefile
+@@ -18,7 +18,8 @@ rtw89_core-y += core.o \
+ 		chan.o \
+ 		ser.o \
+ 		acpi.o \
+-		util.o
++		util.o \
++		rtw89_factory.o
+ 
+ rtw89_core-$(CONFIG_PM) += wow.o
+ 
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/core.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
+@@ -6460,6 +6460,8 @@ struct rtw89_io_ops {
+ 			 u32 addr, u32 mask, u32 data);
+ };
+ 
++struct rtw89_factory_cal;
++
+ struct rtw89_dev {
+ 	struct ieee80211_hw *hw;
+ 	struct device *dev;
+@@ -6472,6 +6474,7 @@ struct rtw89_dev {
+ 	struct rtw89_hw_scan_info scan_info;
+ 	const struct rtw89_chip_info *chip;
+ 	const struct rtw89_chip_variant *variant;
++	struct rtw89_factory_cal *factory_cal;
+ 	const struct rtw89_pci_info *pci_info;
+ 	const struct rtw89_rfe_parms *rfe_parms;
+ 	struct rtw89_hal hal;
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/efuse.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/efuse.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/efuse.c
+@@ -137,6 +137,13 @@ static int rtw89_dump_physical_efuse_map
+ 	return 0;
+ }
+ 
++int rtw89_efuse_read_phys_ddv(struct rtw89_dev *rtwdev, u8 *map,
++			      u32 addr, u32 size)
++{
++	return rtw89_dump_physical_efuse_map_ddv(rtwdev, map, addr, size);
++}
++EXPORT_SYMBOL(rtw89_efuse_read_phys_ddv);
++
+ int rtw89_cnv_efuse_state_ax(struct rtw89_dev *rtwdev, bool idle)
+ {
+ 	return 0;
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/efuse.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/efuse.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/efuse.h
+@@ -23,6 +23,8 @@ struct rtw89_efuse_block_cfg {
+ 
+ int rtw89_parse_efuse_map_ax(struct rtw89_dev *rtwdev);
+ int rtw89_parse_phycap_map_ax(struct rtw89_dev *rtwdev);
++int rtw89_efuse_read_phys_ddv(struct rtw89_dev *rtwdev, u8 *map,
++			      u32 addr, u32 size);
+ int rtw89_cnv_efuse_state_ax(struct rtw89_dev *rtwdev, bool idle);
+ int rtw89_parse_efuse_map_be(struct rtw89_dev *rtwdev);
+ int rtw89_parse_phycap_map_be(struct rtw89_dev *rtwdev);
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw89_factory.c
+===================================================================
+--- /dev/null
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw89_factory.c
+@@ -0,0 +1,307 @@
++// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++
++#include <linux/nvmem-consumer.h>
++#include <linux/property.h>
++
++#include "core.h"
++#include "debug.h"
++#include "rtw89_factory.h"
++
++#define RTW89_FACTORY_CELL_NAME		"wifi-calibration"
++#define RTW89_FACTORY_MAGIC		"TYFC0003"
++#define RTW89_FACTORY_MIN_LEN		0x11c
++
++#define RTW89_FACTORY_CAL_OFF_GAIN	0x08
++#define RTW89_FACTORY_CAL_OFF_THERM	0x0d
++#define RTW89_FACTORY_CAL_OFF_XTAL	0x0f
++#define RTW89_FACTORY_CAL_OFF_TSSI	0x10
++#define RTW89_FACTORY_CAL_OFF_MAC	0x42
++#define RTW89_FACTORY_CAL_OFF_DIFF	0x48
++#define RTW89_FACTORY_CAL_OFF_BW_DIFF	0xac
++
++static int rtw89_factory_nvmem_read(struct rtw89_dev *rtwdev, const char *name,
++				    u8 **buf, size_t *len)
++{
++	struct nvmem_cell *cell;
++	void *data;
++
++	cell = nvmem_cell_get(rtwdev->dev, name);
++	if (IS_ERR(cell))
++		return PTR_ERR(cell);
++
++	data = nvmem_cell_read(cell, len);
++	nvmem_cell_put(cell);
++	if (IS_ERR(data))
++		return PTR_ERR(data);
++
++	*buf = data;
++
++	return 0;
++}
++
++static void rtw89_factory_parse_radio(struct rtw89_factory_cal *cal,
++				      const u8 *blk, size_t len)
++{
++	u32 i, j, ofst;
++
++	if (len < RTW89_FACTORY_MIN_LEN ||
++	    memcmp(blk, RTW89_FACTORY_MAGIC, 8) != 0)
++		return;
++
++	cal->valid = true;
++
++	cal->gain_valid = false;
++	for (i = 0; i < 5; i++) {
++		u8 data = blk[RTW89_FACTORY_CAL_OFF_GAIN + i];
++
++		if (data == 0xff)
++			continue;
++
++		cal->gain_valid = true;
++		cal->gain_offset[RF_PATH_A][i] =
++			sign_extend32(u8_get_bits(data, GENMASK(7, 4)), 3);
++		cal->gain_offset[RF_PATH_B][i] =
++			sign_extend32(u8_get_bits(data, GENMASK(3, 0)), 3);
++	}
++
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++)
++		cal->thermal[i] = blk[RTW89_FACTORY_CAL_OFF_THERM + i];
++
++	cal->xtal = blk[RTW89_FACTORY_CAL_OFF_XTAL];
++
++	cal->tssi_valid = false;
++	ofst = RTW89_FACTORY_CAL_OFF_TSSI;
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++)
++		for (j = 0; j < RTW89_FACTORY_TSSI_CCK_NUM; j++) {
++			cal->tssi_cck[i][j] = (s8)blk[ofst++];
++			if (cal->tssi_cck[i][j] != (s8)0xff)
++				cal->tssi_valid = true;
++		}
++
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++)
++		for (j = 0; j < RTW89_FACTORY_TSSI_MCS_2G_NUM; j++) {
++			cal->tssi_mcs_2g[i][j] = (s8)blk[ofst++];
++			if (cal->tssi_mcs_2g[i][j] != (s8)0xff)
++				cal->tssi_valid = true;
++		}
++
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++)
++		for (j = 0; j < RTW89_FACTORY_TSSI_MCS_5G_NUM; j++) {
++			cal->tssi_mcs_5g[i][j] = (s8)blk[ofst++];
++			if (cal->tssi_mcs_5g[i][j] != (s8)0xff)
++				cal->tssi_valid = true;
++		}
++
++	ether_addr_copy(cal->mac, blk + RTW89_FACTORY_CAL_OFF_MAC);
++
++	cal->tssi_slope_5g_valid = false;
++	ofst = RTW89_FACTORY_CAL_OFF_DIFF;
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++) {
++		memcpy(cal->tssi_gain_diff[i], blk + ofst,
++		       RTW89_FACTORY_TSSI_DIFF_NUM);
++		ofst += RTW89_FACTORY_TSSI_DIFF_NUM;
++	}
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++) {
++		memcpy(cal->tssi_cw_diff[i], blk + ofst,
++		       RTW89_FACTORY_TSSI_DIFF_NUM);
++		ofst += RTW89_FACTORY_TSSI_DIFF_NUM;
++	}
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++) {
++		for (j = RTW89_FACTORY_TSSI_CCK_NUM +
++			 RTW89_FACTORY_TSSI_MCS_2G_NUM;
++		     j < RTW89_FACTORY_TSSI_DIFF_NUM; j++) {
++			if (cal->tssi_gain_diff[i][j] ||
++			    cal->tssi_cw_diff[i][j]) {
++				cal->tssi_slope_5g_valid = true;
++				break;
++			}
++		}
++	}
++
++	ofst = RTW89_FACTORY_CAL_OFF_BW_DIFF;
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++)
++		for (j = 0; j < RTW89_FACTORY_TSSI_BW_NUM; j++) {
++			memcpy(cal->tssi_bw_diff[i][j], blk + ofst,
++			       RTW89_FACTORY_TSSI_MCS_5G_NUM);
++			ofst += RTW89_FACTORY_TSSI_MCS_5G_NUM;
++		}
++}
++
++struct rtw89_factory_cal *rtw89_factory_cal_get(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_factory_cal *cal = rtwdev->factory_cal;
++	u8 *buf;
++	size_t len;
++	int ret;
++
++	if (cal)
++		return cal->valid ? cal : NULL;
++
++	ret = rtw89_factory_nvmem_read(rtwdev, RTW89_FACTORY_CELL_NAME,
++				       &buf, &len);
++	if (ret == -EPROBE_DEFER)
++		return NULL;
++
++	cal = devm_kzalloc(rtwdev->dev, sizeof(*cal), GFP_KERNEL);
++	if (!cal)
++		return NULL;
++
++	rtwdev->factory_cal = cal;
++
++	if (ret)
++		return NULL;
++
++	rtw89_factory_parse_radio(cal, buf, len);
++	kfree(buf);
++
++	if (cal->valid)
++		rtw89_debug(rtwdev, RTW89_DBG_FW,
++			    "factory mac=%pM xtal=0x%x thermal=%d/%d gain=%d tssi=%d\n",
++			    cal->mac, cal->xtal, cal->thermal[RF_PATH_A],
++			    cal->thermal[RF_PATH_B], cal->gain_valid,
++			    cal->tssi_valid);
++
++	return cal->valid ? cal : NULL;
++}
++EXPORT_SYMBOL(rtw89_factory_cal_get);
++
++void rtw89_factory_fill_rfe(struct rtw89_dev *rtwdev)
++{
++	u32 rfe_type;
++
++	if (!device_property_read_u32(rtwdev->dev, "realtek,rfe-type", &rfe_type))
++		rtwdev->efuse.rfe_type = rfe_type;
++}
++EXPORT_SYMBOL(rtw89_factory_fill_rfe);
++
++void rtw89_factory_fill_efuse(struct rtw89_efuse *efuse,
++			      struct rtw89_factory_cal *cal)
++{
++	if (is_valid_ether_addr(cal->mac)) {
++		ether_addr_copy(efuse->addr, cal->mac);
++		efuse->valid = true;
++	}
++
++	if (cal->xtal != 0xff)
++		efuse->xtal_cap = cal->xtal;
++}
++EXPORT_SYMBOL(rtw89_factory_fill_efuse);
++
++void rtw89_factory_fill_gain(struct rtw89_dev *rtwdev,
++			     struct rtw89_factory_cal *cal)
++{
++	struct rtw89_phy_efuse_gain *gain = &rtwdev->efuse_gain;
++	u8 path, i;
++
++	if (!cal->gain_valid)
++		return;
++
++	for (path = 0; path < RTW89_FACTORY_PATH_NUM; path++)
++		for (i = 0; i < RTW89_GAIN_OFFSET_NR; i++)
++			gain->offset[path][i] = cal->gain_offset[path][i];
++	gain->offset_valid = true;
++}
++EXPORT_SYMBOL(rtw89_factory_fill_gain);
++
++void rtw89_factory_fill_tssi(struct rtw89_dev *rtwdev,
++			     struct rtw89_factory_cal *cal)
++{
++	struct rtw89_tssi_info *tssi = &rtwdev->tssi;
++	u8 i;
++
++	if (!cal->tssi_valid)
++		return;
++
++	for (i = 0; i < RTW89_FACTORY_PATH_NUM; i++) {
++		if (cal->thermal[i] != 0xff)
++			tssi->thermal[i] = cal->thermal[i];
++		memcpy(tssi->tssi_cck[i], cal->tssi_cck[i],
++		       RTW89_FACTORY_TSSI_CCK_NUM);
++		memcpy(tssi->tssi_mcs[i], cal->tssi_mcs_2g[i],
++		       RTW89_FACTORY_TSSI_MCS_2G_NUM);
++		memcpy(tssi->tssi_mcs[i] + RTW89_FACTORY_TSSI_MCS_2G_NUM,
++		       cal->tssi_mcs_5g[i], RTW89_FACTORY_TSSI_MCS_5G_NUM);
++	}
++}
++EXPORT_SYMBOL(rtw89_factory_fill_tssi);
++
++s8 rtw89_factory_get_tssi_bw_diff(struct rtw89_dev *rtwdev,
++				  enum rtw89_rf_path path, u8 bw,
++				  u8 group_1st, u8 group_2nd, bool interp)
++{
++	struct rtw89_factory_cal *cal = rtwdev->factory_cal;
++
++	if (!cal || !cal->valid || !cal->tssi_valid)
++		return 0;
++	if (path >= RTW89_FACTORY_PATH_NUM || bw >= RTW89_FACTORY_TSSI_BW_NUM)
++		return 0;
++	if (group_1st < RTW89_FACTORY_TSSI_MCS_2G_NUM)
++		return 0;
++
++	group_1st -= RTW89_FACTORY_TSSI_MCS_2G_NUM;
++	if (group_1st >= RTW89_FACTORY_TSSI_MCS_5G_NUM)
++		return 0;
++
++	if (interp) {
++		if (group_2nd < RTW89_FACTORY_TSSI_MCS_2G_NUM)
++			return cal->tssi_bw_diff[path][bw][group_1st];
++		group_2nd -= RTW89_FACTORY_TSSI_MCS_2G_NUM;
++		if (group_2nd >= RTW89_FACTORY_TSSI_MCS_5G_NUM)
++			return cal->tssi_bw_diff[path][bw][group_1st];
++		return (cal->tssi_bw_diff[path][bw][group_1st] +
++			cal->tssi_bw_diff[path][bw][group_2nd]) / 2;
++	}
++
++	return cal->tssi_bw_diff[path][bw][group_1st];
++}
++EXPORT_SYMBOL(rtw89_factory_get_tssi_bw_diff);
++
++bool rtw89_factory_has_tssi_slope_5g(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_factory_cal *cal = rtwdev->factory_cal;
++
++	return cal && cal->valid && cal->tssi_slope_5g_valid;
++}
++EXPORT_SYMBOL(rtw89_factory_has_tssi_slope_5g);
++
++void rtw89_factory_get_tssi_slope(struct rtw89_dev *rtwdev,
++				  enum rtw89_rf_path path, u8 group_1st,
++				  u8 group_2nd, bool interp, bool is_cck,
++				  s8 *gain_diff, s8 *cw_diff)
++{
++	struct rtw89_factory_cal *cal = rtwdev->factory_cal;
++	u8 idx1, idx2;
++
++	*gain_diff = 0;
++	*cw_diff = 0;
++
++	if (!cal || !cal->valid || path >= RTW89_FACTORY_PATH_NUM)
++		return;
++
++	if (is_cck) {
++		if (group_1st >= RTW89_FACTORY_TSSI_CCK_NUM)
++			return;
++		*gain_diff = cal->tssi_gain_diff[path][group_1st];
++		*cw_diff = cal->tssi_cw_diff[path][group_1st];
++		return;
++	}
++
++	idx1 = RTW89_FACTORY_TSSI_CCK_NUM + group_1st;
++	if (idx1 >= RTW89_FACTORY_TSSI_DIFF_NUM)
++		return;
++
++	if (interp) {
++		idx2 = RTW89_FACTORY_TSSI_CCK_NUM + group_2nd;
++		if (idx2 < RTW89_FACTORY_TSSI_DIFF_NUM) {
++			*gain_diff = (cal->tssi_gain_diff[path][idx1] +
++				      cal->tssi_gain_diff[path][idx2]) / 2;
++			*cw_diff = (cal->tssi_cw_diff[path][idx1] +
++				    cal->tssi_cw_diff[path][idx2]) / 2;
++			return;
++		}
++	}
++
++	*gain_diff = cal->tssi_gain_diff[path][idx1];
++	*cw_diff = cal->tssi_cw_diff[path][idx1];
++}
++EXPORT_SYMBOL(rtw89_factory_get_tssi_slope);
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw89_factory.h
+===================================================================
+--- /dev/null
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw89_factory.h
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-2.0 OR BSD-3-Clause
++
++#ifndef __RTW89_FACTORY_H__
++#define __RTW89_FACTORY_H__
++
++#include "core.h"
++
++#define RTW89_FACTORY_PATH_NUM		2
++#define RTW89_FACTORY_TSSI_CCK_NUM	6
++#define RTW89_FACTORY_TSSI_MCS_2G_NUM	5
++#define RTW89_FACTORY_TSSI_MCS_5G_NUM	14
++#define RTW89_FACTORY_TSSI_BW_NUM	4
++#define RTW89_FACTORY_TSSI_DIFF_NUM	(RTW89_FACTORY_TSSI_CCK_NUM + \
++					 RTW89_FACTORY_TSSI_MCS_2G_NUM + \
++					 RTW89_FACTORY_TSSI_MCS_5G_NUM)
++
++struct rtw89_factory_cal {
++	bool valid;
++	bool gain_valid;
++	bool tssi_valid;
++	bool tssi_slope_5g_valid;
++	u8 mac[ETH_ALEN];
++	u8 xtal;
++	u8 thermal[RTW89_FACTORY_PATH_NUM];
++	s8 gain_offset[RTW89_FACTORY_PATH_NUM][RTW89_GAIN_OFFSET_NR];
++	s8 tssi_cck[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_CCK_NUM];
++	s8 tssi_mcs_2g[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_MCS_2G_NUM];
++	s8 tssi_mcs_5g[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_MCS_5G_NUM];
++	s8 tssi_gain_diff[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_DIFF_NUM];
++	s8 tssi_cw_diff[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_DIFF_NUM];
++	s8 tssi_bw_diff[RTW89_FACTORY_PATH_NUM][RTW89_FACTORY_TSSI_BW_NUM]
++		       [RTW89_FACTORY_TSSI_MCS_5G_NUM];
++};
++
++struct rtw89_factory_cal *rtw89_factory_cal_get(struct rtw89_dev *rtwdev);
++void rtw89_factory_fill_rfe(struct rtw89_dev *rtwdev);
++void rtw89_factory_fill_efuse(struct rtw89_efuse *efuse,
++			      struct rtw89_factory_cal *cal);
++void rtw89_factory_fill_gain(struct rtw89_dev *rtwdev,
++			     struct rtw89_factory_cal *cal);
++void rtw89_factory_fill_tssi(struct rtw89_dev *rtwdev,
++			     struct rtw89_factory_cal *cal);
++s8 rtw89_factory_get_tssi_bw_diff(struct rtw89_dev *rtwdev,
++				  enum rtw89_rf_path path, u8 bw,
++				  u8 group_1st, u8 group_2nd, bool interp);
++bool rtw89_factory_has_tssi_slope_5g(struct rtw89_dev *rtwdev);
++void rtw89_factory_get_tssi_slope(struct rtw89_dev *rtwdev,
++				  enum rtw89_rf_path path, u8 group_1st,
++				  u8 group_2nd, bool interp, bool is_cck,
++				  s8 *gain_diff, s8 *cw_diff);
++
++#endif

@@ -1,0 +1,396 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: flowring: take a lock for the ring table
+
+The TX path looks a ring up and then queues to it, and nothing keeps the ring
+there in between. brcmf_flowring_delete() runs on other CPUs: when the firmware
+refuses to create a ring (a station that has just left), on a delete response,
+and from the create worker. A frame for the same station then finds the ring in
+the hash, and the ring is gone when it is used:
+
+  Unable to handle kernel read from unreadable memory at virtual address 0000000000000003
+  pc : brcmf_flowring_tail_drop+0xc/0x40
+  lr : brcmf_msgbuf_tx_queue_data+0x6c/0x200
+   brcmf_netdev_start_xmit+0x1a4/0x384
+   ...
+   br_flood+0xbc/0x270
+   ...
+   ip6_forward+0x3ec/0xa40
+
+Seen on a BCM43684 access point after twenty minutes of a phone joining,
+leaving and changing networks, with unicast to its old address flooded by the
+bridge and every ring for it refused ("Flowring creation failed, code 1").
+brcmf_flowring_enqueue() has the same window in mainline, and a ring freed
+just after the pointer was read is a use after free rather than an oops.
+
+Add a lock for hash[] and rings[]. It is held to add and to take away a ring,
+and by whoever finds a ring and uses it: the TX path from the lookup to the
+enqueue, the RX accounting, the per-station
+counters and msgbuf_stats. brcmf_flowring_delete() takes the ring out of the
+table under it and frees the ring and its frames after. The callers that pick
+open rings to delete look under it and delete after it, since
+brcmf_msgbuf_delete_flowring() sleeps; that function itself takes what it
+needs of the ring before it waits, as the ring can be freed meanwhile.
+
+brcmf_flowring_create() also returned -ENOMEM as a flowid for a full table,
+which its callers do not test for; return BRCMF_FLOWRING_INVALID_ID.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.h
+@@ -69,6 +69,10 @@ struct brcmf_flowring {
+ 	struct brcmf_flowring_hash hash[BRCMF_FLOWRING_HASHSIZE];
+ 	struct brcmf_flowring_ring **rings;
+ 	spinlock_t block_lock;
++	/* hash[] and rings[]: held to add or take away a ring, and by whoever
++	 * finds a ring and goes on to use it - brcmf_flowring_delete() frees
++	 * rings from other CPUs */
++	spinlock_t table_lock;
+ 	enum proto_addr_mode addr_mode[BRCMF_MAX_IFS];
+ 	u16 nrofrings;
+ 	bool tdls_active;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
+@@ -144,11 +144,11 @@ u32 brcmf_flowring_create(struct brcmf_f
+ 				break;
+ 		}
+ 		if (i == flow->nrofrings)
+-			return -ENOMEM;
++			return BRCMF_FLOWRING_INVALID_ID;
+ 
+ 		ring = kzalloc(sizeof(*ring), GFP_ATOMIC);
+ 		if (!ring)
+-			return -ENOMEM;
++			return BRCMF_FLOWRING_INVALID_ID;
+ 
+ 		memcpy(hash[hash_idx].mac, mac, ETH_ALEN);
+ 		hash[hash_idx].fifo = fifo;
+@@ -231,13 +231,23 @@ void brcmf_flowring_delete(struct brcmf_
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(flow->dev);
+ 	struct brcmf_flowring_ring *ring;
+ 	struct brcmf_if *ifp;
++	unsigned long flags;
+ 	u16 hash_idx;
+ 	u8 ifidx;
+ 	struct sk_buff *skb;
+ 
++	/* The TX path looks the ring up and then queues to it. Done without the
++	 * lock, a frame for a station whose ring the firmware has just refused
++	 * found the ring here, and found it freed a moment later (seen as a
++	 * NULL dereference in brcmf_flowring_tail_drop() under unicast flooded
++	 * to a station that had left).
++	 */
++	spin_lock_irqsave(&flow->table_lock, flags);
+ 	ring = flow->rings[flowid];
+-	if (!ring)
++	if (!ring) {
++		spin_unlock_irqrestore(&flow->table_lock, flags);
+ 		return;
++	}
+ 
+ 	ifidx = brcmf_flowring_ifidx_get(flow, flowid);
+ 	ifp = brcmf_get_ifp(bus_if->drvr, ifidx);
+@@ -247,7 +257,9 @@ void brcmf_flowring_delete(struct brcmf_
+ 	flow->hash[hash_idx].ifidx = BRCMF_FLOWRING_INVALID_IFIDX;
+ 	eth_zero_addr(flow->hash[hash_idx].mac);
+ 	flow->rings[flowid] = NULL;
++	spin_unlock_irqrestore(&flow->table_lock, flags);
+ 
++	/* out of the table: nothing can queue to it any more */
+ 	skb = skb_dequeue(&ring->skblist);
+ 	while (skb) {
+ 		brcmf_txfinalize(ifp, skb, false);
+@@ -344,11 +356,13 @@ void brcmf_flowring_tx_stats(struct brcm
+ 			     u8 ifidx, u32 *packets, u64 *bytes)
+ {
+ 	struct brcmf_flowring_ring *ring;
++	unsigned long flags;
+ 	u16 i;
+ 
+ 	*packets = 0;
+ 	*bytes = 0;
+ 
++	spin_lock_irqsave(&flow->table_lock, flags);
+ 	for (i = 0; i < flow->nrofrings; i++) {
+ 		ring = flow->rings[i];
+ 		if (!ring)
+@@ -361,6 +375,7 @@ void brcmf_flowring_tx_stats(struct brcm
+ 		*packets += ring->tx_packets;
+ 		*bytes += ring->tx_bytes;
+ 	}
++	spin_unlock_irqrestore(&flow->table_lock, flags);
+ }
+ 
+ 
+@@ -369,11 +384,13 @@ void brcmf_flowring_rx_stats(struct brcm
+ 			     u8 ifidx, u32 *packets, u64 *bytes)
+ {
+ 	struct brcmf_flowring_ring *ring;
++	unsigned long flags;
+ 	u16 i;
+ 
+ 	*packets = 0;
+ 	*bytes = 0;
+ 
++	spin_lock_irqsave(&flow->table_lock, flags);
+ 	for (i = 0; i < flow->nrofrings; i++) {
+ 		ring = flow->rings[i];
+ 		if (!ring)
+@@ -386,6 +403,7 @@ void brcmf_flowring_rx_stats(struct brcm
+ 		*packets += ring->rx_packets;
+ 		*bytes += ring->rx_bytes;
+ 	}
++	spin_unlock_irqrestore(&flow->table_lock, flags);
+ }
+ 
+ 
+@@ -406,18 +424,17 @@ void brcmf_flowring_rx_account(struct br
+ 			       u8 ifidx, u32 len)
+ {
+ 	struct brcmf_flowring_ring *ring;
++	unsigned long flags;
+ 	u32 flowid;
+ 
++	spin_lock_irqsave(&flow->table_lock, flags);
+ 	flowid = brcmf_flowring_lookup(flow, sa, 0, ifidx);
+-	if (flowid == BRCMF_FLOWRING_INVALID_ID)
+-		return;
+-
+-	ring = flow->rings[flowid];
+-	if (!ring)
+-		return;
+-
+-	ring->rx_packets++;
+-	ring->rx_bytes += len;
++	ring = flowid == BRCMF_FLOWRING_INVALID_ID ? NULL : flow->rings[flowid];
++	if (ring) {
++		ring->rx_packets++;
++		ring->rx_bytes += len;
++	}
++	spin_unlock_irqrestore(&flow->table_lock, flags);
+ }
+ 
+ 
+@@ -521,6 +538,7 @@ struct brcmf_flowring *brcmf_flowring_at
+ 		flow->dev = dev;
+ 		flow->nrofrings = nrofrings;
+ 		spin_lock_init(&flow->block_lock);
++		spin_lock_init(&flow->table_lock);
+ 		for (i = 0; i < ARRAY_SIZE(flow->addr_mode); i++)
+ 			flow->addr_mode[i] = ADDR_INDIRECT;
+ 		for (i = 0; i < ARRAY_SIZE(flow->hash); i++)
+@@ -561,6 +579,30 @@ void brcmf_flowring_detach(struct brcmf_
+ }
+ 
+ 
++/* Whether hash entry i is a ring of ifidx (and of peer, unless that is NULL)
++ * that is open, and its flowid. One look under the table lock: the callers go
++ * on to brcmf_msgbuf_delete_flowring(), which sleeps.
++ */
++static bool brcmf_flowring_open_entry(struct brcmf_flowring *flow, u32 i,
++				      int ifidx, const u8 *peer, u16 *flowid)
++{
++	struct brcmf_flowring_ring *ring;
++	unsigned long flags;
++	bool open = false;
++
++	spin_lock_irqsave(&flow->table_lock, flags);
++	if (flow->hash[i].ifidx == ifidx &&
++	    (!peer || memcmp(flow->hash[i].mac, peer, ETH_ALEN) == 0)) {
++		*flowid = flow->hash[i].flowid;
++		ring = flow->rings[*flowid];
++		open = ring && ring->status == RING_OPEN;
++	}
++	spin_unlock_irqrestore(&flow->table_lock, flags);
++
++	return open;
++}
++
++
+ void brcmf_flowring_configure_addr_mode(struct brcmf_flowring *flow, int ifidx,
+ 					enum proto_addr_mode addr_mode)
+ {
+@@ -571,12 +613,9 @@ void brcmf_flowring_configure_addr_mode(
+ 
+ 	if (flow->addr_mode[ifidx] != addr_mode) {
+ 		for (i = 0; i < ARRAY_SIZE(flow->hash); i++) {
+-			if (flow->hash[i].ifidx == ifidx) {
+-				flowid = flow->hash[i].flowid;
+-				if (flow->rings[flowid]->status != RING_OPEN)
+-					continue;
++			if (brcmf_flowring_open_entry(flow, i, ifidx, NULL,
++						      &flowid))
+ 				brcmf_msgbuf_delete_flowring(drvr, flowid);
+-			}
+ 		}
+ 		flow->addr_mode[ifidx] = addr_mode;
+ 	}
+@@ -588,7 +627,6 @@ void brcmf_flowring_delete_peer(struct b
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(flow->dev);
+ 	struct brcmf_pub *drvr = bus_if->drvr;
+-	struct brcmf_flowring_hash *hash;
+ 	struct brcmf_flowring_tdls_entry *prev;
+ 	struct brcmf_flowring_tdls_entry *search;
+ 	u32 i;
+@@ -609,14 +647,10 @@ void brcmf_flowring_delete_peer(struct b
+ 		search = search->next;
+ 	}
+ 
+-	hash = flow->hash;
+ 	for (i = 0; i < BRCMF_FLOWRING_HASHSIZE; i++) {
+-		if ((sta || (memcmp(hash[i].mac, peer, ETH_ALEN) == 0)) &&
+-		    (hash[i].ifidx == ifidx)) {
+-			flowid = flow->hash[i].flowid;
+-			if (flow->rings[flowid]->status == RING_OPEN)
+-				brcmf_msgbuf_delete_flowring(drvr, flowid);
+-		}
++		if (brcmf_flowring_open_entry(flow, i, ifidx, sta ? NULL : peer,
++					      &flowid))
++			brcmf_msgbuf_delete_flowring(drvr, flowid);
+ 	}
+ 
+ 	if (search) {
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -1340,26 +1340,32 @@ static int brcmf_msgbuf_tx_queue_data(st
+ 	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+ 	struct brcmf_flowring *flow = msgbuf->flow;
+ 	struct ethhdr *eh = (struct ethhdr *)(skb->data);
++	unsigned long flags;
+ 	u32 flowid;
+ 	u32 queue_count;
+ 	bool force;
+ 
++	/* the ring found must still be there when the frame goes into it */
++	spin_lock_irqsave(&flow->table_lock, flags);
+ 	flowid = brcmf_flowring_lookup(flow, eh->h_dest,
+ 				       brcmf_msgbuf_txprio(msgbuf, skb), ifidx);
+ 	if (flowid == BRCMF_FLOWRING_INVALID_ID) {
+ 		flowid = brcmf_msgbuf_flowring_create(msgbuf, ifidx, skb);
+ 		if (flowid == BRCMF_FLOWRING_INVALID_ID) {
++			spin_unlock_irqrestore(&flow->table_lock, flags);
+ 			return -ENOMEM;
+-		} else {
+-			brcmf_flowring_enqueue(flow, flowid, skb);
+-			return 0;
+ 		}
++		brcmf_flowring_enqueue(flow, flowid, skb);
++		spin_unlock_irqrestore(&flow->table_lock, flags);
++		return 0;
+ 	}
+ 	if (brcmf_flowring_tail_drop(flow, flowid)) {
++		spin_unlock_irqrestore(&flow->table_lock, flags);
+ 		msgbuf->tx_ring_full++;
+ 		return -ENOBUFS;
+ 	}
+ 	queue_count = brcmf_flowring_enqueue(flow, flowid, skb);
++	spin_unlock_irqrestore(&flow->table_lock, flags);
+ 	force = ((queue_count % BRCMF_MSGBUF_TRICKLE_TXWORKER_THRS) == 0);
+ 	brcmf_msgbuf_schedule_txdata(msgbuf, flowid, force);
+ 
+@@ -1571,11 +1577,17 @@ static void brcmf_msgbuf_bcmc_restart_wo
+ 	struct brcmf_msgbuf *msgbuf = container_of(work, struct brcmf_msgbuf,
+ 						   bcmc_restart_work);
+ 	struct brcmf_flowring *flow = msgbuf->flow;
++	struct brcmf_flowring_ring *ring;
++	unsigned long flags;
++	bool restart;
+ 	u16 i;
+ 
+ 	for (i = 0; i < flow->nrofrings; i++) {
+-		if (flow->rings[i] && flow->rings[i]->restart &&
+-		    flow->rings[i]->status == RING_OPEN)
++		spin_lock_irqsave(&flow->table_lock, flags);
++		ring = flow->rings[i];
++		restart = ring && ring->restart && ring->status == RING_OPEN;
++		spin_unlock_irqrestore(&flow->table_lock, flags);
++		if (restart)
+ 			brcmf_msgbuf_delete_flowring(msgbuf->drvr, i);
+ 	}
+ }
+@@ -2326,16 +2338,31 @@ void brcmf_msgbuf_delete_flowring(struct
+ 	struct brcmf_commonring *commonring;
+ 	struct brcmf_commonring *commonring_del = msgbuf->flowrings[flowid];
+ 	struct brcmf_flowring *flow = msgbuf->flow;
++	struct brcmf_flowring_ring *ring;
++	unsigned long flags;
+ 	void *ret_ptr;
++	u8 mac[ETH_ALEN];
+ 	u8 ifidx;
+ 	u16 gen;
+ 	int err;
+ 	int retry = BRCMF_MAX_TXSTATUS_WAIT_RETRIES;
+ 
+-	/* make sure it is not in txflow */
++	/* The ring can be freed while this waits below (a refused creation, a
++	 * delete response), so what is needed of it is taken now. Closing it
++	 * under its commonring lock makes sure it is not in txflow.
++	 */
++	spin_lock_irqsave(&flow->table_lock, flags);
++	ring = flow->rings[flowid];
++	if (!ring) {
++		spin_unlock_irqrestore(&flow->table_lock, flags);
++		return;
++	}
++	ifidx = flow->hash[ring->hash_id].ifidx;
++	memcpy(mac, flow->hash[ring->hash_id].mac, ETH_ALEN);
+ 	brcmf_commonring_lock(commonring_del);
+-	flow->rings[flowid]->status = RING_CLOSING;
++	ring->status = RING_CLOSING;
+ 	brcmf_commonring_unlock(commonring_del);
++	spin_unlock_irqrestore(&flow->table_lock, flags);
+ 
+ 	/* wait for commonring txflow finished */
+ 	while (retry && atomic_read(&commonring_del->outstanding_tx)) {
+@@ -2363,8 +2390,7 @@ void brcmf_msgbuf_delete_flowring(struct
+ 		}
+ 		msgbuf->tx_orphaned += left;
+ 		bphy_err(drvr, "flowring %u (ifidx %u, %pM): timed out waiting for txstatus: %u frames still out (counter %d), rp %u wp %u, oldest posted %u ms ago\n",
+-			 flowid, brcmf_flowring_ifidx_get(flow, flowid),
+-			 msgbuf->flow->hash[flow->rings[flowid]->hash_id].mac,
++			 flowid, ifidx, mac,
+ 			 left, atomic_read(&commonring_del->outstanding_tx),
+ 			 commonring_del->r_ptr, commonring_del->w_ptr,
+ 			 jiffies_to_msecs(oldest));
+@@ -2390,8 +2416,6 @@ void brcmf_msgbuf_delete_flowring(struct
+ 
+ 	delete = (struct msgbuf_tx_flowring_delete_req *)ret_ptr;
+ 
+-	ifidx = brcmf_flowring_ifidx_get(msgbuf->flow, flowid);
+-
+ 	delete->msg.msgtype = MSGBUF_TYPE_FLOW_RING_DELETE;
+ 	delete->msg.ifidx = ifidx;
+ 	delete->msg.request_id = 0;
+@@ -2421,6 +2445,7 @@ static int brcmf_msgbuf_stats_read(struc
+ 	u16 i;
+ 	struct brcmf_flowring_ring *ring;
+ 	struct brcmf_flowring_hash *hash;
++	unsigned long flags;
+ 
+ 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+ 	seq_printf(seq, "h2d_ctl_submit: rp %4u, wp %4u, depth %4u\n",
+@@ -2489,11 +2514,12 @@ static int brcmf_msgbuf_stats_read(struc
+ 		   BRCMF_H2D_TXFLOWRING_MAX_ITEM);
+ 	seq_puts(seq, "Active flowrings:\n");
+ 	for (i = 0; i < msgbuf->flow->nrofrings; i++) {
+-		if (!msgbuf->flow->rings[i])
+-			continue;
++		spin_lock_irqsave(&msgbuf->flow->table_lock, flags);
+ 		ring = msgbuf->flow->rings[i];
+-		if (ring->status != RING_OPEN)
++		if (!ring || ring->status != RING_OPEN) {
++			spin_unlock_irqrestore(&msgbuf->flow->table_lock, flags);
+ 			continue;
++		}
+ 		commonring = msgbuf->flowrings[i];
+ 		hash = &msgbuf->flow->hash[ring->hash_id];
+ 		seq_printf(seq, "id %3u: rp %4u, wp %4u, qlen %4u, blocked %u, out %d, dropped %u\n"
+@@ -2503,6 +2529,7 @@ static int brcmf_msgbuf_stats_read(struc
+ 				atomic_read(&commonring->outstanding_tx),
+ 				ring->tail_dropped,
+ 				hash->ifidx, hash->fifo, hash->mac);
++		spin_unlock_irqrestore(&msgbuf->flow->table_lock, flags);
+ 	}
+ 
+ 	return 0;

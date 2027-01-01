@@ -1,0 +1,130 @@
+From: lyq1996 <lyq123233@163.com>
+Subject: [PATCH] firewall4: list the device below a macvlan in the flowtable
+
+A macvlan that reports its forward path makes the kernel bind a flow
+leaving through it to the device below, so that device has to be in the
+flowtable for the flow to be offloaded at all.  List an ethernet device
+that has devices below it, a macvlan in practice, together with those
+devices.  The device itself stays listed, since the software path still
+transmits through it.  A bond keeps being listed as itself.
+
+Signed-off-by: lyq1996 <lyq123233@163.com>
+
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -484,7 +484,7 @@
+ 			match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1] ??
+ 			devstatus[devname]?.type;
+ 
+-		switch (lc(devtype)) {
++		switch (devtype != null ? lc(devtype) : null) {
+ 		case 'vlan':
+ 		case '8021q':
+ 		case '8021ad':
+@@ -497,6 +497,25 @@
+ 
+ 			break;
+ 
++		case 'ethernet':
++		case 'macvlan':
++		case 'network device':
++		case null:
++			/* A macvlan forwards through the device below it, which is
++			   what a flow leaving through the macvlan ends at, while the
++			   macvlan itself still carries the software path.  Unmanaged
++			   macvlans lack DEVTYPE in uevent, so devtype can be null or
++			   fall back to netifd's "Network device" type via patch 120. */
++			push(devs, ...resolve_offload_port(devname, use_prefix));
++
++			let lower;
++
++			while ((lower = dir.read()) != null)
++				if (index(lower, "lower_") === 0)
++					push(devs, ...resolve_lower_devices(devstatus, substr(lower, 6), use_prefix));
++
++			break;
++
+ 		default:
+ 			push(devs, ...resolve_offload_port(devname, use_prefix));
+ 
+--- a/tests/01_configuration/11_flow_offloading_encaps
++++ b/tests/01_configuration/11_flow_offloading_encaps
+@@ -1,8 +1,9 @@
+ Testing that software flow offloading lists, for each encapsulation a
+ zone network can use, the devices a flow can end at: the stacked VLAN and
+ bridge devices with their lower devices, a PPPoE device with the device
+-below it, and a bond, macvlan, VXLAN or tunnel device as itself. The
+-interface and device status are those netifd reports for these networks.
++below it, a bond, VXLAN or tunnel device as itself, and a macvlan
++device with the device below it. The interface and device status are
++those netifd reports for these networks.
+ 
+ -- Testcase --
+ {%
+@@ -535,6 +536,10 @@
+ ["lower_w6"]
+ -- End --
+ 
++-- File fs/opendir~_sys_class_net_w6.json --
++[]
++-- End --
++
+ -- File fs/opendir~_sys_class_net_pppoe-tw4.json --
+ []
+ -- End --
+@@ -645,7 +650,7 @@
+ 
+ 	flowtable ft {
+ 		hook ingress priority 0;
+-		devices = { "bond0", "dk3", "eth0", "eth1", "gre1", "ipip1", "mv6", "pppoe-tw4", "pppoe-tw5", "ra", "sit1", "t6", "twg", "vt1", "vt2", "vx", "vxl0", "w1", "w2", "w3", "w4", "w5" };
++		devices = { "bond0", "dk3", "eth0", "eth1", "gre1", "ipip1", "mv6", "pppoe-tw4", "pppoe-tw5", "ra", "sit1", "t6", "twg", "vt1", "vt2", "vx", "vxl0", "w1", "w2", "w3", "w4", "w5", "w6" };
+ 		counter;
+ 	}
+ 
+@@ -868,6 +873,7 @@
+ [call] fs.opendir path </sys/class/net/w5.7>
+ [call] fs.opendir path </sys/class/net/w5>
+ [call] fs.opendir path </sys/class/net/mv6>
++[call] fs.opendir path </sys/class/net/w6>
+ [call] fs.opendir path </sys/class/net/gre1>
+ [call] fs.readfile path </sys/class/net/gre1/uevent> limit <null>
+ [call] fs.opendir path </sys/class/net/ipip1>
+--- a/tests/01_configuration/12_flow_offloading_hw_encaps
++++ b/tests/01_configuration/12_flow_offloading_hw_encaps
+@@ -534,6 +534,10 @@
+ ["lower_w6"]
+ -- End --
+ 
++-- File fs/opendir~_sys_class_net_w6.json --
++[]
++-- End --
++
+ -- File fs/opendir~_sys_class_net_pppoe-tw4.json --
+ []
+ -- End --
+@@ -644,7 +648,7 @@
+ 
+ 	flowtable ft {
+ 		hook ingress priority 0;
+-		devices = { "bond0", "dk3", "eth0", "eth1", "gre1", "ipip1", "mv6", "pppoe-tw4", "pppoe-tw5", "ra", "sit1", "t6", "twg", "vt1", "vt2", "vx", "vxl0", "w1", "w2", "w3", "w4", "w5" };
++		devices = { "bond0", "dk3", "eth0", "eth1", "gre1", "ipip1", "mv6", "pppoe-tw4", "pppoe-tw5", "ra", "sit1", "t6", "twg", "vt1", "vt2", "vx", "vxl0", "w1", "w2", "w3", "w4", "w5", "w6" };
+ 		counter;
+ 		flags offload;
+ 	}
+@@ -868,6 +872,7 @@
+ [call] fs.opendir path </sys/class/net/w5.7>
+ [call] fs.opendir path </sys/class/net/w5>
+ [call] fs.opendir path </sys/class/net/mv6>
++[call] fs.opendir path </sys/class/net/w6>
+ [call] fs.opendir path </sys/class/net/gre1>
+ [call] fs.readfile path </sys/class/net/gre1/uevent> limit <null>
+ [call] fs.opendir path </sys/class/net/ipip1>
+@@ -890,7 +895,7 @@
+ 		add table inet fw4-hw-offload-test;
+ 		add flowtable inet fw4-hw-offload-test ft {
+ 			hook ingress priority 0;
+-			devices = { "bond0", "dk3", "eth0", "eth1", "gre1", "ipip1", "mv6", "pppoe-tw4", "pppoe-tw5", "ra", "sit1", "t6", "twg", "vt1", "vt2", "vx", "vxl0", "w1", "w2", "w3", "w4", "w5" };
++			devices = { "bond0", "dk3", "eth0", "eth1", "gre1", "ipip1", "mv6", "pppoe-tw4", "pppoe-tw5", "ra", "sit1", "t6", "twg", "vt1", "vt2", "vx", "vxl0", "w1", "w2", "w3", "w4", "w5", "w6" };
+ 			flags offload;
+ 		}
+ 	' 2>/dev/null> timeout <null>

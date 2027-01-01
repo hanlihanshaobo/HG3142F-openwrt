@@ -1,0 +1,63 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Sony NSD-G3000T boot selector for the 4-byte LE 'g3000t_mode' UBI volume in image (or legacy kfs_1).
+# Matches board/broadcom/bcmbca/bcm685xx_recovery.h:
+#   G3000T_MODE_OPENWRT    = 0x00000000U (LE: 00 00 00 00)
+#   G3000T_MODE_STOCK_ONCE = 0x4f4e4345U (LE: 45 43 4e 4f)
+#   G3000T_MODE_STOCK_PERM = 0x53544f4bU (LE: 4b 4f 54 53)
+
+set -e
+
+find_mode_vol() {
+	for v in /sys/class/ubi/ubi*_*/name; do
+		[ -r "$v" ] || continue
+		if [ "$(cat "$v" 2>/dev/null)" = "g3000t_mode" ]; then
+			echo "/dev/$(basename "$(dirname "$v")")"
+			return 0
+		fi
+	done
+	return 1
+}
+
+VOL="$(find_mode_vol || true)"
+if [ -z "$VOL" ] || [ ! -c "$VOL" ]; then
+	echo "g3000t-mode: UBI volume 'g3000t_mode' not found" >&2
+	exit 1
+fi
+
+case "${1:-status}" in
+	status|get|"")
+		hex="$(dd if="$VOL" bs=4 count=1 2>/dev/null | hexdump -v -e '4/1 "%02x"')"
+		case "$hex" in
+			00000000) echo "owrt" ;;
+			45434e4f) echo "once" ;;
+			4b4f5453) echo "stock" ;;
+			*) echo "unknown (0x${hex:-empty})" ;;
+		esac
+		;;
+	owrt)
+		tmp="/tmp/.g3000t_mode.$$"
+		printf '\x00\x00\x00\x00' > "$tmp"
+		ubiupdatevol "$VOL" "$tmp"
+		rm -f "$tmp"
+		echo "g3000t_mode set to owrt (0x00000000 LE on $VOL)"
+		;;
+	once)
+		tmp="/tmp/.g3000t_mode.$$"
+		printf '\x45\x43\x4e\x4f' > "$tmp"
+		ubiupdatevol "$VOL" "$tmp"
+		rm -f "$tmp"
+		echo "g3000t_mode set to once (0x4f4e4345 LE on $VOL)"
+		;;
+	stock)
+		tmp="/tmp/.g3000t_mode.$$"
+		printf '\x4b\x4f\x54\x53' > "$tmp"
+		ubiupdatevol "$VOL" "$tmp"
+		rm -f "$tmp"
+		echo "g3000t_mode set to stock (0x53544f4b LE on $VOL)"
+		;;
+	*)
+		echo "Usage: $0 [status|owrt|once|stock]" >&2
+		exit 2
+		;;
+esac

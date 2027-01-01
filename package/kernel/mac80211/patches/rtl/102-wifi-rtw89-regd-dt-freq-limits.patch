@@ -1,0 +1,70 @@
+From: lyq1996 <lyq123233@163.com>
+Subject: [PATCH] wifi: rtw89: honor DT frequency limits in regulatory handling
+
+Read ieee80211-freq-limit device tree properties during probe and
+disable 6 GHz when no channel of the band is enabled. Free the 6 GHz
+sband allocations with devm to match how they are allocated.
+
+Signed-off-by: lyq1996 <lyq123233@163.com>
+
+diff --git a/drivers/net/wireless/realtek/rtw89/core.c b/drivers/net/wireless/realtek/rtw89/core.c
+index 50cd200..6a67a31 100644
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -7536,6 +7536,8 @@ static int rtw89_core_register_hw(struct rtw89_dev *rtwdev)
+ 		return ret;
+ 	}
+ 
++	wiphy_read_of_freq_limits(hw->wiphy);
++
+ 	ret = rtw89_regd_setup(rtwdev);
+ 	if (ret) {
+ 		rtw89_err(rtwdev, "failed to set up regd\n");
+diff --git a/drivers/net/wireless/realtek/rtw89/regd.c b/drivers/net/wireless/realtek/rtw89/regd.c
+index 14fab6b..4a8050a 100644
+--- a/drivers/net/wireless/realtek/rtw89/regd.c
++++ b/drivers/net/wireless/realtek/rtw89/regd.c
+@@ -586,6 +586,17 @@ bottom:
+ 	kfree(ptr);
+ }
+ 
++static bool rtw89_regd_sband_has_enabled_chan(const struct ieee80211_supported_band *sband)
++{
++	int i;
++
++	for (i = 0; i < sband->n_channels; i++)
++		if (!(sband->channels[i].flags & IEEE80211_CHAN_DISABLED))
++			return true;
++
++	return false;
++}
++
+ static void rtw89_regd_setup_6ghz(struct rtw89_dev *rtwdev, struct wiphy *wiphy)
+ {
+ 	const struct rtw89_chip_info *chip = rtwdev->chip;
+@@ -600,6 +611,12 @@ static void rtw89_regd_setup_6ghz(struct rtw89_dev *rtwdev, struct wiphy *wiphy)
+ 	if (!chip_support_6ghz)
+ 		goto bottom;
+ 
++	sband = wiphy->bands[NL80211_BAND_6GHZ];
++	if (sband && !rtw89_regd_sband_has_enabled_chan(sband)) {
++		regd_allow_6ghz = false;
++		goto bottom;
++	}
++
+ 	if (skip_acpi_dsm)
+ 		goto bottom;
+ 
+@@ -642,8 +659,10 @@ bottom:
+ 		return;
+ 
+ 	wiphy->bands[NL80211_BAND_6GHZ] = NULL;
+-	kfree((__force void *)sband->iftype_data);
+-	kfree(sband);
++	devm_kfree(rtwdev->dev, (__force void *)sband->iftype_data);
++	devm_kfree(rtwdev->dev, sband->channels);
++	devm_kfree(rtwdev->dev, sband->bitrates);
++	devm_kfree(rtwdev->dev, sband);
+ }
+ 
+ #define RTW89_DEF_REGD_STR(regd) \

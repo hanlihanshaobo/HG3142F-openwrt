@@ -1,0 +1,143 @@
+From: BCM685xx OpenWrt Contributors <dev@openwrt.org>
+Subject: [PATCH] net: phy: realtek: fix RTL8221B NULL priv deref and fixed-speed 2.5G aneg
+
+1. OpenWrt pending patch 720-04-net-phy-realtek-setup-aldps calls
+   rtl822x_init_phycr1() from rtl822xb_config_init() and dereferences
+   phydev->priv->enable_aldps unconditionally. However, the Clause-22
+   RTL8226B_RTL8221B (0x001cc840) and RTL8226B-CG_RTL8221B-CG (0x001cc848)
+   driver entries omit .probe = rtl822x_probe, leaving phydev->priv NULL
+   and causing a NULL pointer dereference on interface open.
+
+   Guard priv in rtl822x_init_phycr1() and wire .probe = rtl822x_probe on
+   both RTL8221B entries so ALDPS configuration and hwmon work uniformly.
+
+2. In rtl822x_config_aneg(), when autoneg is disabled for >= 1000 Mbps
+   (which __genphy_config_aneg() implements via single-speed fixed_advert
+   auto-negotiation), also update RTL_MDIO_AN_10GBT_CTRL so forcing
+   1000 Mbps clears ADV2_5G instead of staying negotiated at 2.5 Gbps.
+
+3. In rtl822x_c45_config_aneg(), handle autoneg == AUTONEG_DISABLE with
+   speed >= SPEED_1000 via single-speed fixed advertisement across
+   MDIO_AN_ADVERTISE, MDIO_AN_10GBT_CTRL, and VND2 MII_CTRL1000 followed
+   by genphy_c45_check_and_restart_aneg() instead of calling
+   genphy_c45_pma_setup_forced() (IEEE 802.3 requires AN for >= 1G copper).
+
+Signed-off-by: BCM685xx OpenWrt Contributors <dev@openwrt.org>
+---
+--- a/drivers/net/phy/realtek/realtek_main.c
++++ b/drivers/net/phy/realtek/realtek_main.c
+@@ -1960,7 +1960,7 @@ static int rtl822x_init_phycr1(struct ph
+ 	if (!phydev->is_on_sfp_module)
+ 		mask |= RTL8221B_PHYCR1_PHYAD_0_EN;
+ 
+-	if (priv->enable_aldps && !no_aldps)
++	if (priv && priv->enable_aldps && !no_aldps)
+ 		val = RTL8221B_PHYCR1_ALDPS_EN | RTL8221B_PHYCR1_ALDPS_XTAL_OFF_EN;
+ 
+ 	return phy_modify_mmd_changed(phydev, MDIO_MMD_VEND2, RTL8221B_PHYCR1,
+@@ -2109,8 +2109,19 @@ static int rtl822x_config_aneg(struct ph
+ {
+ 	int ret = 0;
+ 
+-	if (phydev->autoneg == AUTONEG_ENABLE) {
+-		u16 adv = linkmode_adv_to_mii_10gbt_adv_t(phydev->advertising);
++	if (phydev->autoneg == AUTONEG_ENABLE || phydev->speed >= SPEED_1000) {
++		u16 adv = 0;
++
++		if (phydev->autoneg == AUTONEG_ENABLE) {
++			adv = linkmode_adv_to_mii_10gbt_adv_t(phydev->advertising);
++		} else {
++			if (phydev->speed == SPEED_2500)
++				adv = MDIO_AN_10GBT_CTRL_ADV2_5G;
++			else if (phydev->speed == SPEED_5000)
++				adv = MDIO_AN_10GBT_CTRL_ADV5G;
++			else if (phydev->speed == SPEED_10000)
++				adv = MDIO_AN_10GBT_CTRL_ADV10G;
++		}
+ 
+ 		ret = phy_modify_mmd_changed(phydev, MDIO_MMD_VEND2,
+ 					     RTL_MDIO_AN_10GBT_CTRL,
+@@ -2198,8 +2209,65 @@ static int rtl822x_c45_config_aneg(struc
+ 	bool changed = false;
+ 	int ret, val;
+ 
+-	if (phydev->autoneg == AUTONEG_DISABLE)
+-		return genphy_c45_pma_setup_forced(phydev);
++	if (phydev->autoneg == AUTONEG_DISABLE) {
++		u16 adv10g = 0;
++
++		if (phydev->speed < SPEED_1000)
++			return genphy_c45_pma_setup_forced(phydev);
++
++		if (phydev->duplex != DUPLEX_FULL)
++			return -EINVAL;
++
++		switch (phydev->speed) {
++		case SPEED_1000:
++			val = ADVERTISE_1000FULL;
++			break;
++		case SPEED_2500:
++			adv10g = MDIO_AN_10GBT_CTRL_ADV2_5G;
++			val = 0;
++			break;
++		case SPEED_5000:
++			adv10g = MDIO_AN_10GBT_CTRL_ADV5G;
++			val = 0;
++			break;
++		case SPEED_10000:
++			adv10g = MDIO_AN_10GBT_CTRL_ADV10G;
++			val = 0;
++			break;
++		default:
++			return -EINVAL;
++		}
++
++		ret = phy_modify_mmd_changed(phydev, MDIO_MMD_AN,
++					     MDIO_AN_ADVERTISE,
++					     ADVERTISE_ALL | ADVERTISE_100BASE4,
++					     0);
++		if (ret < 0)
++			return ret;
++		if (ret > 0)
++			changed = true;
++
++		ret = phy_modify_mmd_changed(phydev, MDIO_MMD_AN,
++					     MDIO_AN_10GBT_CTRL,
++					     MDIO_AN_10GBT_CTRL_ADV10G |
++					     MDIO_AN_10GBT_CTRL_ADV5G |
++					     MDIO_AN_10GBT_CTRL_ADV2_5G,
++					     adv10g);
++		if (ret < 0)
++			return ret;
++		if (ret > 0)
++			changed = true;
++
++		ret = phy_modify_mmd_changed(phydev, MDIO_MMD_VEND2,
++					     RTL822X_VND2_C22_REG(MII_CTRL1000),
++					     ADVERTISE_1000FULL, val);
++		if (ret < 0)
++			return ret;
++		if (ret > 0)
++			changed = true;
++
++		return genphy_c45_check_and_restart_aneg(phydev, changed);
++	}
+ 
+ 	ret = genphy_c45_an_config_aneg(phydev);
+ 	if (ret < 0)
+@@ -3942,6 +4010,7 @@ static struct phy_driver realtek_drvs[]
+ 		.match_phy_device = rtl8221b_match_phy_device,
+ 		.name		= "RTL8226B_RTL8221B 2.5Gbps PHY",
+ 		.soft_reset	= genphy_soft_reset,
++		.probe		= rtl822x_probe,
+ 		.get_features	= rtl822x_get_features,
+ 		.config_aneg	= rtl822x_config_aneg,
+ 		.config_init	= rtl822xb_config_init,
+@@ -3973,6 +4042,7 @@ static struct phy_driver realtek_drvs[]
+ 		PHY_ID_MATCH_EXACT(0x001cc848),
+ 		.name		= "RTL8226B-CG_RTL8221B-CG 2.5Gbps PHY",
+ 		.soft_reset	= genphy_soft_reset,
++		.probe		= rtl822x_probe,
+ 		.get_features	= rtl822x_get_features,
+ 		.config_aneg	= rtl822x_config_aneg,
+ 		.config_init	= rtl822xb_config_init,

@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# BCM685xx Web UI (uHTTPd) transport tuning.
+# Named zz-* so it executes after luci-openclash (which sets script_timeout=3600).
+#
+# Note: Do NOT enable uhttpd-mod-ucode for /cgi-bin/luci. Upstream
+# /usr/share/ucode/luci/dispatcher.uc calls ubus.connect() at module load time
+# in the parent uhttpd process before fork(), so concurrent forked workers share
+# a single ubus Unix socket fd and deadlock in poll() under concurrent requests.
+# Standard CGI (/www/cgi-bin/luci) gives each request an isolated ubus socket
+# while /ubus RPCs remain in-process via uhttpd-mod-ubus and static assets use
+# pre-compressed .gz + Cache-Control.
+
+[ -f /etc/config/uhttpd ] || exit 0
+
+uci -q delete uhttpd.main.lua_prefix
+uci -q delete uhttpd.main.ucode_prefix
+uci -q set uhttpd.main.script_timeout='60'
+uci -q set uhttpd.main.max_requests='16'
+uci -q commit uhttpd
+
+exit 0

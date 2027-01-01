@@ -1,0 +1,108 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Wed, 30 Sep 2026 15:17:17 +0200
+Subject: [PATCH] wifi: brcmfmac: export the temperature of a BCM43684 in sysfs
+
+The AX6000 carries two BCM43684 radios and they run warm, but the only
+temperature the system exposes is the SoC one (bcm4908-pvtmon), which sits
+elsewhere on the board and says nothing about the radios.
+
+The firmware already knows: the "phy_tempsense" iovar returns the PHY
+temperature in whole degrees Celsius. That the unit is degrees and not a raw
+count is taken from ASUS's fan-control daemon (phy_tempsense.c in the
+asuswrt-merlin GPL tree), which compares the same iovar directly against
+thresholds of 70/76/82/88/94.
+
+Exported as /sys/class/ieee80211/phyN/device/wifi_temp in millidegrees, matching
+every other thermal file in sysfs so one reader handles both sensors.
+
+A plain device attribute rather than hwmon: brcmfmac is built into the kernel in
+this configuration while CONFIG_HWMON is a module, so the hwmon registration
+helpers cannot be linked from here, and switching HWMON to builtin would remove
+hwmon.ko from under kmod-hwmon-core.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -932,6 +932,54 @@ struct brcmf_if *brcmf_add_if(struct brc
+ 	return ifp;
+ }
+ 
++/* Chip temperature, exported as /sys/class/ieee80211/phyN/device/wifi_temp
++ * (task #61). This board has two BCM43684s and they run warm; the SoC sensor
++ * sitting next to them (bcm4908-pvtmon) says nothing about the radios.
++ *
++ * The value comes from the "phy_tempsense" iovar, which returns whole degrees
++ * Celsius rather than a raw count. That is not a guess: the vendor's own daemon
++ * (asuswrt-merlin phy_tempsense.c) compares the iovar result directly against
++ * its fan thresholds 70/76/82/88/94, which only makes sense in degrees.
++ *
++ * Reported in millidegrees, which is what every other thermal file in sysfs
++ * uses, so one reader handles both this and the SoC sensor.
++ *
++ * Why a plain attribute and not hwmon: brcmfmac is built into the kernel here
++ * while CONFIG_HWMON is a module, so the hwmon registration helpers are not
++ * linkable from this translation unit. Forcing CONFIG_HWMON=y would take
++ * hwmon.ko away from kmod-hwmon-core and break that package for no real gain.
++ */
++static ssize_t wifi_temp_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
++	struct brcmf_pub *drvr;
++	struct brcmf_if *ifp;
++	int temp = 0;
++	int err;
++
++	/* Reading an iovar while the bus is down wedges the firmware handshake,
++	 * so refuse rather than let a stray `cat` do it.
++	 */
++	if (!bus_if || bus_if->state != BRCMF_BUS_UP)
++		return -ENODEV;
++
++	drvr = bus_if->drvr;
++	if (!drvr)
++		return -ENODEV;
++
++	ifp = brcmf_get_ifp(drvr, 0);
++	if (!ifp)
++		return -ENODEV;
++
++	err = brcmf_fil_iovar_int_get(ifp, "phy_tempsense", &temp);
++	if (err)
++		return err;
++
++	return scnprintf(buf, PAGE_SIZE, "%d\n", temp * 1000);
++}
++static DEVICE_ATTR_RO(wifi_temp);
++
+ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
+ 			 bool locked)
+ {
+@@ -1325,6 +1373,12 @@ static int brcmf_bus_started(struct brcm
+ 	brcmf_proto_debugfs_create(drvr);
+ 	brcmf_bus_debugfs_create(bus_if);
+ 
++	/* Non-fatal: a missing temperature file is a cosmetic loss, not a reason
++	 * to refuse to bring the radio up.
++	 */
++	if (device_create_file(drvr->bus_if->dev, &dev_attr_wifi_temp))
++		bphy_err(drvr, "wifi_temp sysfs attribute not created\n");
++
+ 	return 0;
+ 
+ fail:
+@@ -1493,6 +1547,13 @@ void brcmf_detach(struct device *dev)
+ 	if (drvr == NULL)
+ 		return;
+ 
++	/* Drop the temperature attribute before the bus goes down, so a reader
++	 * cannot catch a half-torn-down device. device_remove_file() on an
++	 * attribute that was never created is a no-op, so the non-fatal create
++	 * above needs no flag here.
++	 */
++	device_remove_file(dev, &dev_attr_wifi_temp);
++
+ #ifdef CONFIG_INET
+ 	unregister_inetaddr_notifier(&drvr->inetaddr_notifier);
+ #endif

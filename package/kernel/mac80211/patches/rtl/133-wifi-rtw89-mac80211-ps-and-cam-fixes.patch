@@ -1,0 +1,148 @@
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -2095,31 +2095,42 @@
+ static void
+ ieee80211_sta_ps_get_frames(struct sta_info *sta, int n_frames, u8 ignored_acs,
+ 			    enum ieee80211_frame_release_type reason,
+ 			    struct sk_buff_head *frames,
+ 			    unsigned long *driver_release_tids)
+ {
+ 	struct ieee80211_sub_if_data *sdata = sta->sdata;
+ 	struct ieee80211_local *local = sdata->local;
++	bool have_sw = false;
+ 	int ac;
+ 
++	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
++		if (ignored_acs & ieee80211_ac_to_qos_mask[ac])
++			continue;
++		if (!skb_queue_empty(&sta->tx_filtered[ac]) ||
++		    !skb_queue_empty(&sta->ps_tx_buf[ac])) {
++			have_sw = true;
++			break;
++		}
++	}
++
+ 	/* Get response frame(s) and more data bit for the last one. */
+ 	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+ 		unsigned long tids;
+ 
+ 		if (ignored_acs & ieee80211_ac_to_qos_mask[ac])
+ 			continue;
+ 
+ 		tids = ieee80211_tids_for_ac(ac);
+ 
+ 		/* if we already have frames from software, then we can't also
+ 		 * release from hardware queues
+ 		 */
+-		if (skb_queue_empty(frames)) {
++		if (skb_queue_empty(frames) && !have_sw) {
+ 			*driver_release_tids |=
+ 				sta->driver_buffered_tids & tids;
+ 			*driver_release_tids |= sta->txq_buffered_tids & tids;
+ 		}
+ 
+ 		if (!*driver_release_tids) {
+ 			struct sk_buff *skb;
+ 
+--- a/drivers/net/wireless/realtek/rtw89/cam.c
++++ b/drivers/net/wireless/realtek/rtw89/cam.c
+@@ -577,25 +577,31 @@
+ 	rtw89_cam_sec_key_del(rtwdev, vif, sta, key, false);
+ }
+ 
+ void rtw89_cam_deinit_addr_cam(struct rtw89_dev *rtwdev,
+ 			       struct rtw89_addr_cam_entry *addr_cam)
+ {
+ 	struct rtw89_cam_info *cam_info = &rtwdev->cam_info;
+ 
++	if (!addr_cam->valid)
++		return;
++
+ 	addr_cam->valid = false;
+ 	clear_bit(addr_cam->addr_cam_idx, cam_info->addr_cam_map);
+ }
+ 
+ void rtw89_cam_deinit_bssid_cam(struct rtw89_dev *rtwdev,
+ 				struct rtw89_bssid_cam_entry *bssid_cam)
+ {
+ 	struct rtw89_cam_info *cam_info = &rtwdev->cam_info;
+ 
++	if (!bssid_cam->valid)
++		return;
++
+ 	bssid_cam->valid = false;
+ 	clear_bit(bssid_cam->bssid_cam_idx, cam_info->bssid_cam_map);
+ }
+ 
+ void rtw89_cam_deinit(struct rtw89_dev *rtwdev, struct rtw89_vif_link *rtwvif_link)
+ {
+ 	struct rtw89_addr_cam_entry *addr_cam = &rtwvif_link->addr_cam;
+ 	struct rtw89_bssid_cam_entry *bssid_cam = &rtwvif_link->bssid_cam;
+--- a/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -657,23 +657,20 @@
+ 				  struct ieee80211_vif *vif,
+ 				  struct ieee80211_sta *sta)
+ {
+ 	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
+ 	u8 macid = rtw89_sta_get_main_macid(rtwsta);
+ 	struct rtw89_vif_link *rtwvif_link;
+ 	struct rtw89_sta_link *rtwsta_link;
+ 	unsigned int link_id;
+-	int ret;
+ 
+ 	rtw89_sta_for_each_link(rtwsta, rtwsta_link, link_id) {
+ 		rtwvif_link = rtwsta_link->rtwvif_link;
+-		ret = rtw89_core_sta_link_remove(rtwdev, rtwvif_link, rtwsta_link);
+-		if (ret)
+-			return ret;
++		rtw89_core_sta_link_remove(rtwdev, rtwvif_link, rtwsta_link);
+ 
+ 		rtw89_sta_unset_link(rtwsta, link_id);
+ 	}
+ 
+ 	if (vif->type == NL80211_IFTYPE_AP || sta->tdls) {
+ 		rtw89_release_mac_id(rtwdev, macid);
+ 		rtw89_queue_chanctx_change(rtwdev, RTW89_CHANCTX_REMOTE_STA_CHANGE);
+ 	}
+--- a/drivers/net/wireless/realtek/rtw89/wfo.c
++++ b/drivers/net/wireless/realtek/rtw89/wfo.c
+@@ -1769,16 +1769,17 @@
+ 
+ void rtw89_wfo_sta_assoc(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+ 			 struct ieee80211_sta *sta, bool associated)
+ {
+ 	struct rtw89_wfo *wfo = rtwdev->wfo;
+ 	const struct rtl9617c_wfo_backend_ops *ops;
+ 	struct rtl9617c_wfo_sta_caps caps;
+ 	unsigned int macid;
++	int tid;
+ 
+ 	if (!wfo || !sta)
+ 		return;
+ 	macid = rtw89_sta_get_main_macid(sta_to_rtwsta(sta));
+ 	if (!macid || macid >= RTL9617C_WFO_MAX_MACIDS)
+ 		return;
+ 
+ 	rtw89_wfo_fill_sta_caps(rtwdev, vif, sta, NULL, &caps);
+@@ -1786,16 +1787,20 @@
+ 	mutex_lock(&wfo->ctrl_mutex);
+ 	ether_addr_copy(wfo->peer_addr[macid], caps.addr);
+ 	ether_addr_copy(wfo->peer_bssid[macid], caps.bssid);
+ 	ops = rcu_dereference_protected(wfo->ops,
+ 					lockdep_is_held(&wfo->ctrl_mutex));
+ 	if (ops && wfo->wfo_ctx && READ_ONCE(wfo->tx_active) && ops->sta_assoc)
+ 		ops->sta_assoc(wfo->wfo_ctx, &caps, associated);
+ 	mutex_unlock(&wfo->ctrl_mutex);
++
++	if (!associated)
++		for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++)
++			ieee80211_sta_set_buffered(sta, tid, false);
+ }
+ 
+ void rtw89_wfo_sta_notify(struct rtw89_dev *rtwdev, struct ieee80211_vif *vif,
+ 			  struct ieee80211_sta *sta, bool asleep)
+ {
+ 	struct rtw89_wfo *wfo = rtwdev->wfo;
+ 	const struct rtl9617c_wfo_backend_ops *ops;
+ 	void *ctx;

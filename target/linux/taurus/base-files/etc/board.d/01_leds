@@ -1,0 +1,46 @@
+#
+# Copyright (C) 2015 OpenWrt.org
+#
+
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+board=$(board_name)
+
+case "$board" in
+youhua,pt1500-h10-2p5g|\
+youhua,pt1500-h01-2p5g)
+    ucidef_set_led_netdev "wan" "WAN" "LED_PPP_G" "pppoe-wan" "link"
+    # LAN1 (2.5G) lamp is driven by the RTL8221B LED engine (link/activity);
+    # bind a trigger to 4f4329118.mdio:06:blue:lan only to override it.
+    ucidef_set_led_netdev "lan2" "LAN2" "LED_EPHY1" "lan2"
+    ucidef_set_led_netdev "lan3" "LAN3" "LED_EPHY2" "lan3"
+    ucidef_set_led_netdev "lan4" "LAN4" "LED_EPHY3" "lan4"
+	;;
+youhua,pt1570-h10-cu-2p5g|\
+youhua,pt1570-h10-ct-2p5g|\
+tianyi,tyfza1-2p5g|\
+tianyi,tyfza1-4ge)
+    ucidef_set_led_netdev "wan" "WAN" "LED_PPP_G" "pppoe-wan" "link"
+    # lan1 (2.5G) panel lamp is gpio-driven on this board (EPHY0); the
+    # RTL8221B LED engine node in the dts drives the jack lamp if wired.
+    ucidef_set_led_netdev "lan1" "LAN1" "LED_EPHY0" "lan1"
+    ucidef_set_led_netdev "lan2" "LAN2" "LED_EPHY1" "lan2"
+    ucidef_set_led_netdev "lan3" "LAN3" "LED_EPHY2" "lan3"
+    ucidef_set_led_netdev "lan4" "LAN4" "LED_EPHY3" "lan4"
+	;;
+youhua,pt1570-r10-4ge|\
+tianyi,tyfza1-2p5g-asic|\
+tianyi,tyfza1-4ge-asic)
+    ucidef_set_led_netdev "wan" "WAN" "LED_PPP_G" "pppoe-wan" "link"
+    ucidef_set_led_netdev "lan1" "LAN1" "LED_EPHY3" "lan1"
+    ucidef_set_led_netdev "lan2" "LAN2" "LED_EPHY2" "lan2"
+    ucidef_set_led_netdev "lan3" "LAN3" "LED_EPHY1" "lan3"
+    ucidef_set_led_netdev "lan4" "LAN4" "LED_EPHY0" "lan4"
+	;;
+esac
+
+board_config_flush
+
+exit 0

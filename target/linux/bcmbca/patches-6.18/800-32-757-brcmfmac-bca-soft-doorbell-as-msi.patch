@@ -1,0 +1,312 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Tue, 29 Sep 2026 21:45:00 +0200
+Subject: [PATCH] wifi: brcmfmac: BCA: deliver the completion soft doorbell
+ as an MSI
+
+The BCM43684 BCA firmware raises no interrupt for its completion rings.
+Once the host has configured a "soft doorbell" for them (D2H ring config,
+patch 709) it reports every completion by DMA-writing a value the host
+chose to an address the host chose, which the host was not watching, so
+brcmfmac polls the rings from an hrtimer: every 150 us while completions
+keep coming, every 8 ms once they have been dry for 32 polls. A lone frame
+therefore waits up to 8 ms. Measured on an Archer AX6000 v1 with an AX200
+client over 5 GHz, pinging the router every 200 ms: median 7.1 ms, p99
+23 ms, against 3.5 / 9.6 ms on the stock firmware with the same client;
+every 5 ms (busy polling) 0.85 against 0.74 ms. And the dongle's MSI stayed
+silent: status 0 in the MSI block under 1.2 Gb/s of traffic.
+
+An MSI is nothing but a write of the MSI data to the MSI address, and the
+stock driver aims this very doorbell at a Runner register, so aim it at
+the dongle's own MSI instead: the doorbell arrives as that MSI.
+
+The handler masks the vector (IRQ_DISABLE_UNLAZY, so at once; this needs
+the per-vector mask of the previous patch) and kicks the poll, which
+unmasks once the rings have been dry for its 32 polls: the NAPI scheme,
+one interrupt per burst. The handler masks before it sets the flag the
+poll clears to unmask: set first, a poll going idle at that moment could
+unmask a vector that was not masked yet ("Unbalanced enable for IRQ"),
+and the mask that followed would stay, leaving the radio on the idle
+poll. A doorbell written while masked stays latched in the MSI block and
+fires on unmask. The 8 ms idle poll stays as a fallback
+and becomes a parameter that can be changed at run time (poll_idle_us);
+bca_msi=0 keeps the doorbell on the host buffer and the driver on polling
+alone, as before.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -555,7 +555,9 @@ struct msgbuf_ring_config_req {
+  * (0x12345679) -> the host never sees them (AP beacons but clients cannot
+  * associate). We give the fw a throwaway coherent host buffer (we do NOT read
+  * it - the poll worker picks completions off the rings) so the fw stops using
+- * its default and starts delivering. Mirrors stock
++ * its default and starts delivering - or, when the bus passes one (db_addr != 0),
++ * the address and data of our MSI, which makes each doorbell an interrupt
++ * (task #60, see brcmf_pcie_bca_isr()). Mirrors stock
+  * dhd_msgbuf_ring_config_d2h_soft_doorbell (impl51 dhd_msgbuf.c l.8335); ring_id
+  * 2/3/4 = D2H CONTROL/TX/RX_COMPLETE (fw global ring numbering, bcmpcie.h). */
+ /* HWA RxPost protocol (task #88), as Broadcom's DHD runs it
+@@ -624,7 +626,8 @@ void brcmf_msgbuf_hwa_rxpost_start(struc
+ 	brcmf_msgbuf_rxbuf_data_fill(msgbuf);
+ }
+ 
+-void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr)
++void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr, u64 db_addr,
++				       u32 db_value)
+ {
+ 	static const u16 d2h_rings[] = {
+ 		BRCMF_D2H_MSGRING_CONTROL_COMPLETE,
+@@ -634,6 +637,7 @@ void brcmf_msgbuf_config_soft_doorbell(s
+ 	struct brcmf_msgbuf *msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+ 	struct brcmf_commonring *commonring;
+ 	struct msgbuf_ring_config_req *req;
++	bool to_buf = !db_addr;
+ 	void *ret_ptr;
+ 	u32 hi, lo;
+ 	unsigned int i;
+@@ -641,7 +645,7 @@ void brcmf_msgbuf_config_soft_doorbell(s
+ 	if (!msgbuf->bca_ipc)
+ 		return;
+ 
+-	if (!msgbuf->hwa_db_buf) {
++	if (to_buf && !msgbuf->hwa_db_buf) {
+ 		msgbuf->hwa_db_buf = dma_alloc_coherent(drvr->bus_if->dev,
+ 			BRCMF_HWA_DB_BUFSZ, &msgbuf->hwa_db_handle, GFP_KERNEL);
+ 		if (!msgbuf->hwa_db_buf)
+@@ -650,8 +654,10 @@ void brcmf_msgbuf_config_soft_doorbell(s
+ 		 * actually writes our doorbell value (proves the config took effect). */
+ 		memset(msgbuf->hwa_db_buf, 0, BRCMF_HWA_DB_BUFSZ);
+ 	}
+-	hi = upper_32_bits(msgbuf->hwa_db_handle);
+-	lo = lower_32_bits(msgbuf->hwa_db_handle);
++	if (to_buf)
++		db_addr = msgbuf->hwa_db_handle;
++	hi = upper_32_bits(db_addr);
++	lo = lower_32_bits(db_addr);
+ 
+ 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+ 	for (i = 0; i < ARRAY_SIZE(d2h_rings); i++) {
+@@ -669,7 +675,7 @@ void brcmf_msgbuf_config_soft_doorbell(s
+ 		req->msg.request_id = cpu_to_le32(BRCMF_IOCTL_REQ_PKTID);
+ 		req->subtype = cpu_to_le16(MSGBUF_D2H_RING_CFG_SOFT_DOORBELL);
+ 		req->ring_id = cpu_to_le16(d2h_rings[i]);
+-		req->db_value = cpu_to_le32(0x1 + i);
++		req->db_value = cpu_to_le32(to_buf ? 0x1 + i : db_value);
+ 		req->db_haddr.low_addr = cpu_to_le32(lo);
+ 		req->db_haddr.high_addr = cpu_to_le32(hi);
+ 		req->db_items = cpu_to_le16(1);
+@@ -677,9 +683,10 @@ void brcmf_msgbuf_config_soft_doorbell(s
+ 		brcmf_commonring_write_complete(commonring);
+ 		brcmf_commonring_unlock(commonring);
+ 	}
+-	bphy_err(drvr,
+-		 "HWA: soft-doorbell config sent for %u D2H rings (db 0x%08x_%08x)\n",
+-		 (u32)ARRAY_SIZE(d2h_rings), hi, lo);
++	wiphy_info(drvr->wiphy,
++		   "HWA: soft-doorbell config sent for %u D2H rings (db 0x%08x_%08x%s)\n",
++		   (u32)ARRAY_SIZE(d2h_rings), hi, lo,
++		   to_buf ? "" : ", MSI");
+ }
+ 
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.h
+@@ -29,7 +29,8 @@ struct msgbuf_buf_addr {
+ };
+ 
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev);
+-void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr);
++void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr, u64 db_addr,
++				       u32 db_value);
+ void brcmf_msgbuf_hwa_rxpost_stop(struct brcmf_pub *drvr, bool reclaim);
+ void brcmf_msgbuf_hwa_rxpost_start(struct brcmf_pub *drvr);
+ void brcmf_msgbuf_delete_flowring(struct brcmf_pub *drvr, u16 flowid);
+@@ -41,7 +42,8 @@ static inline int brcmf_proto_msgbuf_att
+ 	return 0;
+ }
+ static inline void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr) {}
+-static inline void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr) {}
++static inline void brcmf_msgbuf_config_soft_doorbell(struct brcmf_pub *drvr,
++						     u64 db_addr, u32 db_value) {}
+ static inline void brcmf_msgbuf_hwa_rxpost_stop(struct brcmf_pub *drvr,
+ 						bool reclaim) {}
+ static inline void brcmf_msgbuf_hwa_rxpost_start(struct brcmf_pub *drvr) {}
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -16,6 +16,7 @@
+ #include <linux/sched/signal.h>
+ #include <linux/kthread.h>
+ #include <linux/io.h>
++#include <linux/msi.h>
+ #include <linux/random.h>
+ #include <linux/unaligned.h>
+ 
+@@ -535,6 +536,9 @@ struct brcmf_pciedev_info {
+ 	struct hrtimer poll_timer;
+ 	int poll_cpu;			/* CPU poll_work runs on, -1 = any */
+ 	u32 poll_idle;
++	/* BCA: the completion doorbell arrives as our MSI (task #60) */
++	bool bca_msi;
++	unsigned long bca_irq_flags;
+ 	bool fwseed;
+ #ifdef DEBUG
+ 	u32 console_interval;
+@@ -1231,12 +1235,21 @@ static irqreturn_t brcmf_pcie_isr_thread
+  *
+  * So: pace with an hrtimer instead. Short period while completions keep coming
+  * (this is the NAPI idea - if the last poll found work, more is probably queued),
+- * long period once the rings have been dry for a while. The proper fix is still
+- * working MSI; brcmf_pcie_intr has never counted a single interrupt on this board. */
++ * long period once the rings have been dry for a while. Once they are dry, the
++ * doorbell MSI (brcmf_pcie_bca_isr()) is what wakes the poll; the long period is
++ * the fallback, and without the MSI it bounds how long a lone frame waits (8 ms:
++ * ping from an AX200 over 5 GHz every 200 ms, median 7.1 ms against 3.5 ms on
++ * the stock firmware, 2026-09-29). */
+ #define BRCMF_POLL_BUSY_NS	(150 * 1000)		/* 150 us while draining */
+-#define BRCMF_POLL_IDLE_NS	(8 * 1000 * 1000)	/* 8 ms when quiet */
+ #define BRCMF_POLL_IDLE_RUNS	32			/* empty polls before backing off */
+ 
++/* Read on every re-arm, so it can be changed at run time. */
++static unsigned int brcmf_poll_idle_us = 8000;
++module_param_named(poll_idle_us, brcmf_poll_idle_us, uint, 0644);
++MODULE_PARM_DESC(poll_idle_us, "BCA: poll period (us) once the completion rings are dry");
++
++#define BRCMF_BCA_IRQ_MASKED	0	/* bca_irq_flags: masked by the handler */
++
+ /* Which CPU the completion poll runs on (2026-09-26).
+  *
+  * poll_work drains the RX/TX completions, and every received frame is handed to
+@@ -1294,7 +1307,11 @@ static void brcmf_pcie_poll_rearm(struct
+ 		devinfo->poll_idle++;
+ 		period = BRCMF_POLL_BUSY_NS;
+ 	} else {
+-		period = BRCMF_POLL_IDLE_NS;
++		period = (u64)clamp(READ_ONCE(brcmf_poll_idle_us), 150U, 1000000U) *
++			 NSEC_PER_USEC;
++		/* Dry: from here on the doorbell MSI wakes us. */
++		if (test_and_clear_bit(BRCMF_BCA_IRQ_MASKED, &devinfo->bca_irq_flags))
++			enable_irq(devinfo->pdev->irq);
+ 	}
+ 
+ 	/* Pinned: this runs from poll_work, so the timer stays on poll_cpu. */
+@@ -1302,6 +1319,15 @@ static void brcmf_pcie_poll_rearm(struct
+ 		      HRTIMER_MODE_REL_PINNED);
+ }
+ 
++static void brcmf_pcie_poll_kick(struct brcmf_pciedev_info *devinfo)
++{
++	if (devinfo->poll_cpu >= 0 && cpu_online(devinfo->poll_cpu))
++		queue_delayed_work_on(devinfo->poll_cpu, system_wq,
++				      &devinfo->poll_work, 0);
++	else
++		schedule_delayed_work(&devinfo->poll_work, 0);
++}
++
+ static enum hrtimer_restart brcmf_pcie_poll_timer(struct hrtimer *t)
+ {
+ 	struct brcmf_pciedev_info *devinfo =
+@@ -1310,14 +1336,42 @@ static enum hrtimer_restart brcmf_pcie_p
+ 	/* Timer context is atomic; the poll itself does MMIO and sleeps on locks,
+ 	 * so it stays in the work item. Zero delay = run as soon as a worker is
+ 	 * free, and the timer is what keeps that from becoming a busy loop. */
+-	if (devinfo->poll_cpu >= 0 && cpu_online(devinfo->poll_cpu))
+-		queue_delayed_work_on(devinfo->poll_cpu, system_wq,
+-				      &devinfo->poll_work, 0);
+-	else
+-		schedule_delayed_work(&devinfo->poll_work, 0);
++	brcmf_pcie_poll_kick(devinfo);
+ 	return HRTIMER_NORESTART;
+ }
+ 
++/* Completion interrupt for BCA firmware (task #60, 2026-09-29).
++ *
++ * The 43684 firmware raises no interrupt for its completion rings: once the
++ * soft doorbell is configured (brcmf_msgbuf_config_soft_doorbell()) it reports
++ * each completion by DMA-writing a value we choose to an address we choose -
++ * and an MSI is nothing but such a write. Given the address and data of the
++ * dongle's own MSI, the doorbell arrives as that MSI (the stock driver aims the
++ * same doorbell at a Runner register). On the BCM4908 this needs the PCIe core's
++ * CPU_INTR1 gate open and per-vector masking in the MSI block, since the
++ * endpoint has no MSI mask bits (patch 756).
++ *
++ * NAPI scheme: the handler masks the vector (IRQ_DISABLE_UNLAZY, so at once),
++ * then flags it and kicks poll_work; brcmf_pcie_poll_rearm() clears the flag
++ * and unmasks after BRCMF_POLL_IDLE_RUNS dry polls. Mask first: flagged first,
++ * the poll could unmask a vector not masked yet, and the late mask would stay.
++ * A doorbell sent while masked fires on unmask; the idle timer is a fallback.
++ */
++static bool brcmf_bca_msi = true;
++module_param_named(bca_msi, brcmf_bca_msi, bool, 0444);
++MODULE_PARM_DESC(bca_msi, "BCA: deliver the completion soft doorbell as an MSI");
++
++static irqreturn_t brcmf_pcie_bca_isr(int irq, void *arg)
++{
++	struct brcmf_pciedev_info *devinfo = arg;
++
++	disable_irq_nosync(irq);
++	set_bit(BRCMF_BCA_IRQ_MASKED, &devinfo->bca_irq_flags);
++	if (devinfo->state == BRCMFMAC_PCIE_STATE_UP)
++		brcmf_pcie_poll_kick(devinfo);
++	return IRQ_HANDLED;
++}
++
+ static void brcmf_pcie_poll_work(struct work_struct *work)
+ {
+ 	struct brcmf_pciedev_info *devinfo =
+@@ -1448,6 +1502,19 @@ static int brcmf_pcie_request_irq(struct
+ 	brcmf_dbg(PCIE, "Enter\n");
+ 
+ 	pci_enable_msi(pdev);
++	if (devinfo->bca_ipc && brcmf_bca_msi && pdev->msi_enabled) {
++		irq_set_status_flags(pdev->irq, IRQ_DISABLE_UNLAZY);
++		if (request_irq(pdev->irq, brcmf_pcie_bca_isr, 0,
++				"brcmf_pcie_intr", devinfo)) {
++			irq_clear_status_flags(pdev->irq, IRQ_DISABLE_UNLAZY);
++			pci_disable_msi(pdev);
++			brcmf_err(bus, "Failed to request IRQ %d\n", pdev->irq);
++			return -EIO;
++		}
++		devinfo->bca_msi = true;
++		devinfo->irq_allocated = true;
++		return 0;
++	}
+ 	if (request_threaded_irq(pdev->irq, brcmf_pcie_quick_check_isr,
+ 				 brcmf_pcie_isr_thread, IRQF_SHARED,
+ 				 "brcmf_pcie_intr", devinfo)) {
+@@ -1472,6 +1539,13 @@ static void brcmf_pcie_release_irq(struc
+ 
+ 	brcmf_pcie_intr_disable(devinfo);
+ 	free_irq(pdev->irq, devinfo);
++	if (devinfo->bca_msi) {
++		/* The handler may have kicked the poll after it was stopped. free_irq()
++		 * already dropped the mask and IRQ_DISABLE_UNLAZY with the last action. */
++		cancel_delayed_work_sync(&devinfo->poll_work);
++		clear_bit(BRCMF_BCA_IRQ_MASKED, &devinfo->bca_irq_flags);
++		devinfo->bca_msi = false;
++	}
+ 	pci_disable_msi(pdev);
+ 
+ 	msleep(50);
+@@ -2502,10 +2576,18 @@ static int brcmf_pcie_preinit(struct dev
+ 		 * we still POLL the D2H rings + serve the fw's RxPost STOP/POST requests
+ 		 * (brcmf_pcie_hwa_rxpost_event, subscribed via event 181 in fweh). c20
+ 		 * sent this alone (no event handling) and it did nothing; the missing
+-		 * halves - subscription (c32) + handler (c31) - are now in place. */
++		 * halves - subscription (c32) + handler (c31) - are now in place.
++		 * With bca_msi the doorbell is our MSI instead (brcmf_pcie_bca_isr()). */
+ 		if (buspub->devinfo->idma_active &&
+-		    buspub->devinfo->hwa_rx)
+-			brcmf_msgbuf_config_soft_doorbell(bus_if->drvr);
++		    buspub->devinfo->hwa_rx) {
++			struct msi_msg msg = {};
++
++			if (buspub->devinfo->bca_msi)
++				get_cached_msi_msg(buspub->devinfo->pdev->irq, &msg);
++			brcmf_msgbuf_config_soft_doorbell(bus_if->drvr,
++				(u64)msg.address_hi << 32 | msg.address_lo,
++				msg.data);
++		}
+ 
+ 		/* Turn the HWA RX blocks on, as Broadcom's DHD does on WLC_E_HWA_EVENT
+ 		 * ("hwa_rx_en"=1 from dhd_hwa_event_handler() in dhd_linux.c, ISC).

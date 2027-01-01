@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Keep Dropbear reachable across netifd bridge rebuilds when DirectInterface
+# is enabled (e.g. `dropbear -l br-lan`). Recreating br-lan changes its ifindex
+# without changing the Dropbear command line, so procd skips restarting it on
+# interface reload unless `netdev` is tracked as an instance parameter.
+
+INIT_SCRIPT='/etc/init.d/dropbear'
+TMP_SCRIPT="${INIT_SCRIPT}.tmp.$$"
+
+[ -f "$INIT_SCRIPT" ] || exit 0
+grep -q 'procd_append_param netdev' "$INIT_SCRIPT" && exit 0
+
+if ! grep -q 'procd_append_param command -l ' "$INIT_SCRIPT"; then
+	logger -t rtl9617c-dropbear -p daemon.warn \
+		"Anchor missing in ${INIT_SCRIPT}, skipping netdev patch"
+	exit 0
+fi
+
+trap 'rm -f "$TMP_SCRIPT"' EXIT
+
+if ! awk '
+	{ print }
+	/procd_append_param command -l / && !patched {
+		print "\t\tprocd_append_param netdev \"${ndev}\""
+		patched = 1
+	}
+	END { exit !patched }
+' "$INIT_SCRIPT" > "$TMP_SCRIPT"; then
+	logger -t rtl9617c-dropbear -p daemon.warn \
+		"Failed to patch ${INIT_SCRIPT} for netdev tracking"
+	exit 1
+fi
+
+chmod 0755 "$TMP_SCRIPT" || exit 1
+mv -f "$TMP_SCRIPT" "$INIT_SCRIPT" || exit 1
+
+exit 0

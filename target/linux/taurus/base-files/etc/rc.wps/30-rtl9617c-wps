@@ -1,0 +1,175 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Stock-aligned AP WPS PBC & LED_WPS_G handler (priority 30, before 40-wps_ap).
+# Short press (<= 3s on release): start or cancel AP WPS PBC; blink LED_WPS_G
+# 200ms/100ms while active, solid 300s then off on success, off on timeout/cancel.
+
+[ "$ACTION" = "released" ] || exit 1
+[ "${SEEN:-0}" -gt 3 ] && exit 1
+
+. /lib/functions.sh
+
+LED_DIR="/sys/class/leds/LED_WPS_G"
+LED_OFF_FLAG="/var/run/rtl9617c_leds_off"
+PID_FILE="/var/run/wps-led.pid"
+
+wps_led_stop_monitor() {
+	if [ -f "$PID_FILE" ]; then
+		kill "$(cat "$PID_FILE")" 2>/dev/null || true
+		rm -f "$PID_FILE"
+	fi
+}
+
+wps_led_off() {
+	[ -d "$LED_DIR" ] || return 0
+	printf 'none\n' > "$LED_DIR/trigger" 2>/dev/null || true
+	printf '0\n' > "$LED_DIR/brightness" 2>/dev/null || true
+}
+
+wps_led_blink() {
+	[ -d "$LED_DIR" ] || return 0
+	[ -f "$LED_OFF_FLAG" ] && return 0
+	printf 'timer\n' > "$LED_DIR/trigger" 2>/dev/null || true
+	printf '200\n' > "$LED_DIR/delay_on" 2>/dev/null || true
+	printf '100\n' > "$LED_DIR/delay_off" 2>/dev/null || true
+}
+
+wps_any_active() {
+	local obj st
+	for obj in $(ubus -S list 'hostapd.*' 2>/dev/null); do
+		st="$(ubus -S call "$obj" wps_status 2>/dev/null || true)"
+		case "$st" in
+			*'"pbc_status":"Active"'*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+wps_start_all_ap() {
+	local obj done_flag=0
+	for obj in $(ubus -S list 'hostapd.*' 2>/dev/null); do
+		if ubus -S call "$obj" wps_start >/dev/null 2>&1; then
+			done_flag=1
+		fi
+	done
+	[ "$done_flag" = "1" ]
+}
+
+wps_enable_default_pushbutton() {
+	local changed=0
+
+	enable_iface_wps() {
+		local sec="$1"
+		local mode disabled wps_pb enc
+		config_get mode "$sec" mode
+		config_get disabled "$sec" disabled 0
+		config_get wps_pb "$sec" wps_pushbutton
+		config_get enc "$sec" encryption none
+
+		[ "$mode" = "ap" ] || return 0
+		[ "$disabled" = "1" ] && return 0
+		# Respect explicit user opt-out (wps_pushbutton='0') or already enabled ('1').
+		[ -n "$wps_pb" ] && return 0
+		case "$enc" in
+			wep*|wpa|wpa-*|wpa2*|wpa3*) return 0 ;;
+		esac
+
+		uci set "wireless.$sec.wps_pushbutton=1"
+		changed=1
+	}
+
+	config_load wireless
+	config_foreach enable_iface_wps wifi-iface
+	[ "$changed" = "1" ] || return 1
+
+	uci commit wireless
+	wifi reload
+	local i=0
+	while [ "$i" -lt 6 ]; do
+		sleep 1
+		[ -n "$(ubus -S list 'hostapd.*' 2>/dev/null)" ] && break
+		i=$((i + 1))
+	done
+	return 0
+}
+
+# Pressing WPS while already active cancels PBC cleanly.
+if wps_any_active; then
+	wps_led_stop_monitor
+	for obj in $(ubus -S list 'hostapd.*' 2>/dev/null); do
+		ubus -S call "$obj" wps_cancel >/dev/null 2>&1 || true
+	done
+	wps_led_off
+	logger -t button "WPS PBC cancelled by button"
+	exit 0
+fi
+
+wps_started=0
+if wps_start_all_ap; then
+	wps_started=1
+elif wps_enable_default_pushbutton && wps_start_all_ap; then
+	wps_started=1
+fi
+
+if [ "$wps_started" = "1" ]; then
+	logger -t button "WPS PBC started on active AP interfaces"
+	wps_led_stop_monitor
+	wps_led_blink
+	sh -c '
+		LED_DIR="$1"
+		LED_OFF_FLAG="$2"
+		PID_FILE="$3"
+		printf "%s\n" "$$" > "$PID_FILE"
+		trap "exit 0" TERM INT
+		i=0
+		succeeded=0
+		while [ "$i" -lt 130 ]; do
+			sleep 1
+			i=$((i + 1))
+			any_active=0
+			for obj in $(ubus -S list "hostapd.*" 2>/dev/null); do
+				st="$(ubus -S call "$obj" wps_status 2>/dev/null || true)"
+				case "$st" in
+					*\"pbc_status\":\"Active\"*)
+						any_active=1
+						;;
+					*\"pbc_status\":\"Disabled\"*\"last_wps_result\":\"Success\"*|*\"last_wps_result\":\"Success\"*\"pbc_status\":\"Disabled\"*)
+						succeeded=1
+						;;
+				esac
+			done
+			[ "$succeeded" = "1" ] && break
+			[ "$any_active" = "0" ] && [ "$i" -ge 2 ] && break
+			if [ "$any_active" = "1" ] && [ -d "$LED_DIR" ]; then
+				if [ -f "$LED_OFF_FLAG" ]; then
+					printf "none\n" > "$LED_DIR/trigger" 2>/dev/null || true
+					printf "0\n" > "$LED_DIR/brightness" 2>/dev/null || true
+				else
+					case "$(cat "$LED_DIR/trigger" 2>/dev/null)" in
+						*"[timer]"*) ;;
+						*)
+							printf "timer\n" > "$LED_DIR/trigger" 2>/dev/null || true
+							printf "200\n" > "$LED_DIR/delay_on" 2>/dev/null || true
+							printf "100\n" > "$LED_DIR/delay_off" 2>/dev/null || true
+							;;
+					esac
+				fi
+			fi
+		done
+
+		if [ "$succeeded" = "1" ] && [ -d "$LED_DIR" ] && [ ! -f "$LED_OFF_FLAG" ]; then
+			printf "none\n" > "$LED_DIR/trigger" 2>/dev/null || true
+			printf "1\n" > "$LED_DIR/brightness" 2>/dev/null || true
+			sleep 300
+		fi
+		if [ -d "$LED_DIR" ]; then
+			printf "none\n" > "$LED_DIR/trigger" 2>/dev/null || true
+			printf "0\n" > "$LED_DIR/brightness" 2>/dev/null || true
+		fi
+		[ "$(cat "$PID_FILE" 2>/dev/null)" = "$$" ] && rm -f "$PID_FILE"
+	' _ "$LED_DIR" "$LED_OFF_FLAG" "$PID_FILE" </dev/null >/dev/null 2>&1 &
+	exit 0
+fi
+
+# Let remaining /etc/rc.wps/* scripts (e.g. 50-wps_sta) handle STA/other modes.
+exit 1

@@ -1,0 +1,41 @@
+#
+# Copyright (c) 2015 The Linux Foundation. All rights reserved.
+# Copyright (c) 2011-2015 OpenWrt.org
+#
+
+. /lib/functions/uci-defaults.sh
+. /lib/functions/system.sh
+
+rtl9617c_setup_interfaces()
+{
+	local board="$1"
+
+	case "$board" in
+	youhua,pt1500-h10-2p5g|\
+	youhua,pt1500-h01-2p5g|\
+	youhua,pt1570-r10-4ge|\
+	youhua,pt1570-h10-cu-2p5g|\
+	youhua,pt1570-h10-ct-2p5g)
+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"
+		;;
+	tianyi,tyfza1-2p5g|\
+	tianyi,tyfza1-4ge|\
+	tianyi,tyfza1-2p5g-asic|\
+	tianyi,tyfza1-4ge-asic)
+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "pon0"
+		;;
+	tianyi,tyfca1-2p5g)
+		ucidef_set_interfaces_lan_wan "lan1 lan2" "pon0"
+		;;
+	*)
+		echo "Unsupported hardware. Network interfaces not initialized"
+		;;
+	esac
+}
+
+board_config_update
+board=$(board_name)
+rtl9617c_setup_interfaces $board
+board_config_flush
+
+exit 0

@@ -1,0 +1,358 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: TX completions that stop for good
+
+On 3 Dec 2026 the 2.4 GHz radio of an access point stopped returning TX
+completions altogether: the completion ring stood at rp == wp == 1023 of 1024,
+511 frames were out and none was ever completed. The pktid pool ran dry, the
+frames behind them stayed queued on the host, and hostapd, whose EAPOL frames
+were among those and kept the memory of its socket, blocked for good, so no
+station could join either radio until a reboot.
+
+With at least 16 frames out or queued on the host and no completion for
+txcpl_stall_ms (3 s; 0 is off, also in the middle of a stall) the stall is
+logged. If it lasts 2 s more, the read index of the completion ring is
+published to the dongle again, as if it had missed the last publications.
+If that does not end it within txcpl_stall_ms either, the firmware is
+restarted when txcpl_stall_reset is set and at least 64 frames are out (off
+by default). Otherwise the frames queued on the host are freed (taken off
+their rings under the table lock and given back after it, so that the lock
+is not held for each frame), all open flowrings are deleted so that the
+frames the dongle holds are released after tx_orphan_ms, and for a minute
+every new frame for the radio is dropped at once, so that none queues up
+behind a radio that completes nothing; hostapd sends the EAPOL frames of
+both radios from one thread. Then the radio is tried again. Fewer than 16
+frames left at any step end the stall. A stall is counted as ended only by
+a completion, separately for one that came by itself and one that came
+after the publication; the counters are in msgbuf_stats.
+
+The test knob that reproduces the stall, txcpl_hold_test, is not in the
+default series: it is ax6000/optional/807.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -126,6 +126,38 @@ MODULE_PARM_DESC(tx_orphan_ms,
+ /* An access point drops unicast to an address that is not one of its stations
+  * instead of asking the firmware for a ring for it (brcmf_flowring_peer_known()).
+  */
++/* The dongle can stop returning TX completions altogether: on 3 Dec 2026 the
++ * 2.4 GHz radio of an AP stood with the completion ring at rp == wp == 1023 of
++ * 1024 and 511 frames out, none of them ever completed, and hostapd, whose
++ * EAPOL frames were among them, blocked on its socket for good.
++ *
++ * Frames out and no completion for txcpl_stall_ms: the stall is logged; if it
++ * lasts BRCMF_TXCPL_WAIT_MS more, the read index of the completion ring is
++ * published to the dongle again, as if it had missed the last publications;
++ * if that does not help within txcpl_stall_ms either, the firmware is
++ * restarted when txcpl_stall_reset is set, and otherwise the flowrings are
++ * deleted so that their frames are released after tx_orphan_ms. 0 turns the
++ * check off.
++ */
++static uint brcmf_txcpl_stall_ms = 3000;
++module_param_named(txcpl_stall_ms, brcmf_txcpl_stall_ms, uint, 0644);
++MODULE_PARM_DESC(txcpl_stall_ms,
++		 "Frames out and no TX completion for this long is a stall (0: off)");
++
++static bool brcmf_txcpl_stall_reset;
++module_param_named(txcpl_stall_reset, brcmf_txcpl_stall_reset, bool, 0644);
++MODULE_PARM_DESC(txcpl_stall_reset,
++		 "Restart the firmware when publishing the read index again did not end a stall");
++
++#define BRCMF_TXCPL_WAIT_MS		2000
++#define BRCMF_TXCPL_QUIET		(60 * HZ)
++/* A few frames may wait for a station in power save without any completion
++ * for seconds; dozens on a radio that completes nothing do not. At least this
++ * many out for a stall, and more for a firmware restart.
++ */
++#define BRCMF_TXCPL_STALL_MIN_OUT	16
++#define BRCMF_TXCPL_RESET_MIN_OUT	64
++
+ static bool brcmf_drop_unassoc = true;
+ module_param_named(drop_unassoc, brcmf_drop_unassoc, bool, 0644);
+ MODULE_PARM_DESC(drop_unassoc,
+@@ -377,6 +409,20 @@ struct brcmf_msgbuf {
+ 	u64 tx_reclaimed;	/* given up and released by the host */
+ 	u64 tx_after_reclaim;	/* completions that came for a released frame */
+ 	unsigned long tx_reclaim_next;
++	/* TX completion stall check, see brcmf_txcpl_stall_ms */
++	unsigned long txcpl_progress;	/* last completion, or too few frames out */
++	unsigned long txcpl_found;	/* when the stall was found */
++	unsigned long txcpl_since;	/* when the current step began */
++	unsigned long txcpl_quiet;	/* no new stall before this, after giving up */
++	u64 txcpl_completed_at;	/* tx_completed when the stall was found */
++	u8 txcpl_step;		/* 0, 1 found, 2 index published again, 3 gave up */
++	u64 txcpl_stalls;	/* stalls found */
++	u64 txcpl_ended_alone;	/* completions resumed before anything was done */
++	u64 txcpl_ended_index;	/* ... after the index was published again */
++	u64 txcpl_restarts;	/* firmware restarts asked for */
++	u64 txcpl_deletes;	/* flowrings deleted to release the frames */
++	bool txcpl_dead;	/* gave up: drop the frames for this radio */
++	u64 tx_dead_drops;	/* ... dropped so */
+ };
+ 
+ /* allocated: 0 free, 1 in use, BRCMF_MSGBUF_PKTID_SETUP while
+@@ -1354,6 +1400,16 @@ static int brcmf_msgbuf_tx_queue_data(st
+ 	u32 queue_count;
+ 	bool force;
+ 
++	/* A radio that returns no TX completions gets nothing until it does or
++	 * is tried again (brcmf_msgbuf_txcpl_stall_check), so that its frames
++	 * do not keep the memory of their sockets: hostapd sends EAPOL for both
++	 * radios from one thread.
++	 */
++	if (unlikely(READ_ONCE(msgbuf->txcpl_dead))) {
++		msgbuf->tx_dead_drops++;
++		return -ENETDOWN;
++	}
++
+ 	/* the ring found must still be there when the frame goes into it */
+ 	spin_lock_irqsave(&flow->table_lock, flags);
+ 	flowid = brcmf_flowring_lookup(flow, eh->h_dest,
+@@ -1485,6 +1541,7 @@ brcmf_msgbuf_process_txstatus(struct brc
+ 	bool late = false;
+ 
+ 	msgbuf->tx_completed++;
++	msgbuf->txcpl_progress = jiffies;
+ 
+ 	if (msgbuf->bca_ipc) {
+ 		/* CWI TxComplete (8B): pktid(word0), flow_ring_id|if_id(word1).
+@@ -2308,6 +2365,207 @@ again:
+ }
+ 
+ 
++/* TX frames handed to the dongle and not completed, not counting those of
++ * deleted flowrings (they have their own limit, brcmf_tx_orphan_ms), and the
++ * frames still queued on the host for a flowring: a dongle that has stopped
++ * also stops taking them, for want of pktids or of an open ring, and unlike
++ * the frames handed over (orphaned in brcmf_msgbuf_txflow()) they keep the
++ * memory of their sockets.
++ */
++static u32 brcmf_msgbuf_tx_frames_out(struct brcmf_msgbuf *msgbuf)
++{
++	struct brcmf_msgbuf_pktids *pktids = msgbuf->tx_pktids;
++	struct brcmf_flowring *flow = msgbuf->flow;
++	unsigned long flags;
++	u32 n, out = 0;
++
++	for (n = 1; n < pktids->array_size; n++) {
++		struct brcmf_msgbuf_pktid *p = &pktids->array[n];
++
++		if (atomic_read(&p->allocated) != 1)
++			continue;
++		if (p->flowid < msgbuf->max_flowrings &&
++		    p->gen != READ_ONCE(msgbuf->flowring_gen[p->flowid]))
++			continue;
++		out++;
++	}
++	spin_lock_irqsave(&flow->table_lock, flags);
++	for (n = 0; n < flow->nrofrings; n++)
++		if (flow->rings[n])
++			out += skb_queue_len(&flow->rings[n]->skblist);
++	spin_unlock_irqrestore(&flow->table_lock, flags);
++	return out;
++}
++
++static void brcmf_msgbuf_txcpl_publish(struct brcmf_commonring *cr)
++{
++	dma_mb();
++	if (cr->cr_write_rptr)
++		cr->cr_write_rptr(cr->cr_ctx);
++}
++
++/* Runs where the TX completions are read (rx_trigger), every HZ / 4. */
++static void brcmf_msgbuf_txcpl_stall_check(struct brcmf_msgbuf *msgbuf)
++{
++	struct brcmf_commonring *cr =
++		msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE];
++	unsigned long limit = msecs_to_jiffies(READ_ONCE(brcmf_txcpl_stall_ms));
++	struct wiphy *wiphy = msgbuf->drvr->wiphy;
++	struct brcmf_flowring *flow = msgbuf->flow;
++	unsigned long flags;
++	u32 out, n, freed;
++	u16 i;
++
++	if (!limit) {
++		/* turned off, also in the middle of a stall: send again */
++		WRITE_ONCE(msgbuf->txcpl_dead, false);
++		msgbuf->txcpl_step = 0;
++		msgbuf->txcpl_progress = jiffies;
++		return;
++	}
++
++	if ((msgbuf->txcpl_step || msgbuf->txcpl_dead) &&
++	    msgbuf->tx_completed != msgbuf->txcpl_completed_at) {
++		n = jiffies_to_msecs(jiffies - msgbuf->txcpl_found);
++		if (msgbuf->txcpl_step == 1) {
++			msgbuf->txcpl_ended_alone++;
++			wiphy_warn(wiphy, "TX completions resumed by themselves %u ms after the stall was found\n", n);
++		} else if (msgbuf->txcpl_step == 2) {
++			msgbuf->txcpl_ended_index++;
++			wiphy_warn(wiphy, "TX completions resumed %u ms after the stall was found, after the read index was published again\n", n);
++		} else {
++			wiphy_warn(wiphy, "TX completions resumed %u ms after the stall was found%s\n",
++				   n, msgbuf->txcpl_dead ? ", sending to the radio again" : "");
++		}
++		WRITE_ONCE(msgbuf->txcpl_dead, false);
++		msgbuf->txcpl_step = 0;
++		msgbuf->txcpl_progress = jiffies;
++		return;
++	}
++	if (msgbuf->txcpl_dead && !time_before(jiffies, msgbuf->txcpl_quiet)) {
++		WRITE_ONCE(msgbuf->txcpl_dead, false);
++		msgbuf->txcpl_progress = jiffies;
++		wiphy_warn(wiphy, "TX completion stall: sending to the radio again (%llu frames dropped)\n",
++			   msgbuf->tx_dead_drops);
++		return;
++	}
++	if (!msgbuf->txcpl_step &&
++	    time_before(jiffies, msgbuf->txcpl_progress + limit))
++		return;
++
++	out = brcmf_msgbuf_tx_frames_out(msgbuf);
++	if (!msgbuf->txcpl_step) {
++		/* nothing out, or a few frames for a sleeping station */
++		if (out < BRCMF_TXCPL_STALL_MIN_OUT ||
++		    time_before(jiffies, msgbuf->txcpl_quiet)) {
++			msgbuf->txcpl_progress = jiffies;
++			return;
++		}
++		msgbuf->txcpl_stalls++;
++		msgbuf->txcpl_step = 1;
++		msgbuf->txcpl_found = jiffies;
++		msgbuf->txcpl_since = jiffies;
++		msgbuf->txcpl_completed_at = msgbuf->tx_completed;
++		wiphy_err(wiphy, "no TX completion for %u ms with %u frames out or queued (completion ring rp %u wp %u of %u, %llu without pktid)\n",
++			  jiffies_to_msecs(jiffies - msgbuf->txcpl_progress),
++			  out, cr->r_ptr, cr->w_ptr, cr->depth,
++			  msgbuf->tx_no_pktid);
++		return;
++	}
++	if (out < BRCMF_TXCPL_STALL_MIN_OUT) {
++		/* released or deleted with their rings without a completion,
++		 * or so few left that a sleeping station may be holding them:
++		 * nothing to act on
++		 */
++		wiphy_warn(wiphy, "the frames of the TX completion stall are gone without a completion (%u left)\n",
++			   out);
++		msgbuf->txcpl_step = 0;
++		msgbuf->txcpl_progress = jiffies;
++		return;
++	}
++
++	switch (msgbuf->txcpl_step) {
++	case 1:
++		if (time_before(jiffies, msgbuf->txcpl_since +
++				msecs_to_jiffies(BRCMF_TXCPL_WAIT_MS)))
++			break;
++		wiphy_err(wiphy, "still no TX completion %u ms after the stall was found, %u frames out (completion ring rp %u wp %u): publishing the read index again\n",
++			  jiffies_to_msecs(jiffies - msgbuf->txcpl_found),
++			  out, cr->r_ptr, cr->w_ptr);
++		brcmf_msgbuf_txcpl_publish(cr);
++		msgbuf->txcpl_step = 2;
++		msgbuf->txcpl_since = jiffies;
++		break;
++	case 2:
++		if (time_before(jiffies, msgbuf->txcpl_since + limit))
++			break;
++		msgbuf->txcpl_step = 3;
++		msgbuf->txcpl_quiet = jiffies + BRCMF_TXCPL_QUIET;
++		if (READ_ONCE(brcmf_txcpl_stall_reset) &&
++		    out >= BRCMF_TXCPL_RESET_MIN_OUT) {
++			wiphy_err(wiphy, "TX completions still stopped %u ms after publishing the read index again, %u frames out (completion ring rp %u wp %u): restarting the firmware\n",
++				  jiffies_to_msecs(jiffies - msgbuf->txcpl_since),
++				  out, cr->r_ptr, cr->w_ptr);
++			msgbuf->txcpl_restarts++;
++			brcmf_fw_crashed(msgbuf->drvr->bus_if->dev);
++			break;
++		}
++		WRITE_ONCE(msgbuf->txcpl_dead, true);
++		n = 0;
++		freed = 0;
++		for (i = 0; i < flow->nrofrings; i++) {
++			struct brcmf_flowring_ring *ring;
++			struct sk_buff_head frames;
++			struct brcmf_if *ifp;
++			struct sk_buff *skb;
++			u8 ifidx;
++
++			/* The frames queued on the host keep the memory of
++			 * their sockets, also on a ring the dongle has not
++			 * opened yet, which no deletion frees. Under the lock
++			 * they are only taken off the ring; they are given
++			 * back after it, with the interface looked up then,
++			 * as TX completions are.
++			 */
++			__skb_queue_head_init(&frames);
++			spin_lock_irqsave(&flow->table_lock, flags);
++			ring = flow->rings[i];
++			if (!ring) {
++				spin_unlock_irqrestore(&flow->table_lock, flags);
++				continue;
++			}
++			if (ring->status == RING_OPEN) {
++				ring->restart = true;
++				n++;
++			}
++			ifidx = brcmf_flowring_ifidx_get(flow, i);
++			spin_lock(&ring->skblist.lock);
++			skb_queue_splice_tail_init(&ring->skblist, &frames);
++			spin_unlock(&ring->skblist.lock);
++			spin_unlock_irqrestore(&flow->table_lock, flags);
++
++			if (skb_queue_empty(&frames))
++				continue;
++			ifp = brcmf_get_ifp(msgbuf->drvr, ifidx);
++			while ((skb = __skb_dequeue(&frames))) {
++				brcmf_txfinalize(ifp, skb, false);
++				freed++;
++			}
++		}
++		msgbuf->txcpl_deletes += n;
++		wiphy_err(wiphy, "TX completions still stopped %u ms after publishing the read index again, %u frames out (completion ring rp %u wp %u): %u queued frames freed, %u flowrings deleted and their frames released after %u ms, new frames for this radio dropped for %u s (txcpl_stall_reset %d)\n",
++			  jiffies_to_msecs(jiffies - msgbuf->txcpl_since),
++			  out, cr->r_ptr, cr->w_ptr, freed, n,
++			  brcmf_tx_orphan_ms, BRCMF_TXCPL_QUIET / HZ,
++			  READ_ONCE(brcmf_txcpl_stall_reset));
++		if (n)
++			schedule_work(&msgbuf->bcmc_restart_work);
++		break;
++	default:
++		break;
++	}
++}
++
+ int brcmf_proto_msgbuf_rx_trigger(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+@@ -2347,6 +2605,7 @@ int brcmf_proto_msgbuf_rx_trigger(struct
+ 		msgbuf->stall_check_next = jiffies + HZ / 4;
+ 		brcmf_flowring_unblock_stalled(msgbuf->flow);
+ 		brcmf_msgbuf_bcmc_stall_check(msgbuf);
++		brcmf_msgbuf_txcpl_stall_check(msgbuf);
+ 	}
+ 
+ 	/* Soft-doorbell bring-up diagnostics (task #53) REMOVED 2026-08-09:
+@@ -2549,6 +2808,13 @@ static int brcmf_msgbuf_stats_read(struc
+ 		   msgbuf->tx_reclaimed, brcmf_tx_orphan_ms);
+ 	seq_printf(seq, "tx_after_reclaim: %llu (completions that came after that)\n",
+ 		   msgbuf->tx_after_reclaim);
++	seq_printf(seq, "txcpl_stalls:  %llu   (frames out, no TX completion for txcpl_stall_ms %u): %llu ended by themselves, %llu after the read index was published again, %llu firmware restarts, %llu flowrings deleted, %llu frames dropped%s (txcpl_stall_reset %d)\n",
++		   msgbuf->txcpl_stalls, brcmf_txcpl_stall_ms,
++		   msgbuf->txcpl_ended_alone, msgbuf->txcpl_ended_index,
++		   msgbuf->txcpl_restarts, msgbuf->txcpl_deletes,
++		   msgbuf->tx_dead_drops,
++		   msgbuf->txcpl_dead ? " (dropping now)" : "",
++		   brcmf_txcpl_stall_reset);
+ 
+ 	seq_printf(seq, "\nh2d_flowrings: depth %u\n",
+ 		   BRCMF_H2D_TXFLOWRING_MAX_ITEM);
+@@ -2677,6 +2943,8 @@ int brcmf_proto_msgbuf_attach(struct brc
+ 				       GFP_KERNEL);
+ 	if (!msgbuf->flowring_gen)
+ 		goto fail;
++	msgbuf->txcpl_progress = jiffies;
++	msgbuf->txcpl_quiet = jiffies;
+ 
+ 	msgbuf->rx_dataoffset = if_msgbuf->rx_dataoffset;
+ 	msgbuf->max_rxbufpost = if_msgbuf->max_rxbufpost;

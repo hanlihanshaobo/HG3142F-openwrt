@@ -1,0 +1,254 @@
+diff -ruN a/src/mrib.c b/src/mrib.c
+--- a/src/mrib.c	2026-12-05 15:24:23.361186185 +0800
++++ b/src/mrib.c	2026-12-05 15:24:23.373652737 +0800
+@@ -186,10 +186,46 @@
+ 	return filter;
+ }
+ 
++// True if this interface acts as an upstream proxy source
++static bool mrib_has_uplink(const struct mrib_iface *iface)
++{
++	struct mrib_user *user;
++	list_for_each_entry(user, &iface->users, head)
++		if (user->cb_newsource)
++			return true;
++	return false;
++}
++
++// Drop any stale MFC route for (group, source) owned by a different interface
++static void mrib_drop_other_route(struct mrib_iface *keep,
++		const struct in6_addr *group, const struct in6_addr *source)
++{
++	for (size_t i = 0; i < MAXMIFS; ++i) {
++		struct mrib_iface *other = &mifs[i];
++		if (!other->ifindex || other == keep)
++			continue;
++
++		struct mrib_route *c, *n;
++		list_for_each_entry_safe(c, n, &other->routes, head) {
++			if (IN6_ARE_ADDR_EQUAL(&c->group, group) &&
++					IN6_ARE_ADDR_EQUAL(&c->source, source)) {
++				mrib_set(&c->group, &c->source, other, 0, true);
++				list_del(&c->head);
++				free(c);
++			}
++		}
++	}
++}
++
+ // Notify all users of a new multicast source
+ static void mrib_notify_newsource(struct mrib_iface *iface,
+ 		const struct in6_addr *group, const struct in6_addr *source)
+ {
++	// Never install negative/blackhole MFC routes on pure downlink interfaces.
++	if (!mrib_has_uplink(iface))
++		return;
++
++	mrib_drop_other_route(iface, group, source);
+ 	mrib_filter filter = mrib_route_filter(iface, group, source);
+ 
+ 	char groupbuf[INET6_ADDRSTRLEN], sourcebuf[INET6_ADDRSTRLEN];
+@@ -198,11 +234,23 @@
+ 	L_DEBUG("%s: detected new multicast source %s for %s on %d",
+ 			__FUNCTION__, sourcebuf, groupbuf, iface->ifindex);
+ 
+-	struct mrib_route *route = malloc(sizeof(*route));
++	omgp_time_t valid_until = omgp_time() + MRIB_DEFAULT_LIFETIME * OMGP_TIME_PER_SECOND;
++	struct mrib_route *route;
++	list_for_each_entry(route, &iface->routes, head) {
++		if (IN6_ARE_ADDR_EQUAL(&route->group, group) &&
++				IN6_ARE_ADDR_EQUAL(&route->source, source)) {
++			route->valid_until = valid_until;
++			list_move_tail(&route->head, &iface->routes);
++			mrib_set(group, source, iface, filter, 0);
++			return;
++		}
++	}
++
++	route = malloc(sizeof(*route));
+ 	if (route) {
+ 		route->group = *group;
+ 		route->source = *source;
+-		route->valid_until = omgp_time() + MRIB_DEFAULT_LIFETIME * OMGP_TIME_PER_SECOND;
++		route->valid_until = valid_until;
+ 
+ 		if (list_empty(&iface->routes))
+ 			uloop_timeout_set(&iface->timer, MRIB_DEFAULT_LIFETIME * OMGP_TIME_PER_SECOND);
+@@ -269,7 +317,8 @@
+ 				continue;
+ 			}
+ 
+-			if (msg->im_msgtype != IGMPMSG_NOCACHE) {
++			if (msg->im_msgtype != IGMPMSG_NOCACHE &&
++					msg->im_msgtype != IGMPMSG_WRONGVIF) {
+ 				L_WARN("Unknown MRT kernel-message %i on interface %d",
+ 						msg->im_msgtype, iface->ifindex);
+ 				continue;
+@@ -370,7 +419,8 @@
+ 				continue;
+ 			}
+ 
+-			if (msg->im6_msgtype != MRT6MSG_NOCACHE) {
++			if (msg->im6_msgtype != MRT6MSG_NOCACHE &&
++					msg->im6_msgtype != MRT6MSG_WRONGMIF) {
+ 				L_WARN("Unknown MRT6 kernel-message %i on interface %d",
+ 						msg->im6_msgtype, iface->ifindex);
+ 				continue;
+@@ -485,6 +535,8 @@
+ 	if (setsockopt(fd, IPPROTO_IP, MRT_INIT, &val, sizeof(val)))
+ 		goto err;
+ 
++	setsockopt(fd, IPPROTO_IP, MRT_ASSERT, &val, sizeof(val));
++
+ 	if (setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &val, sizeof(val)))
+ 		goto err;
+ 
+@@ -515,6 +567,8 @@
+ 	if (setsockopt(fd, IPPROTO_IPV6, MRT6_INIT, &val, sizeof(val)))
+ 		goto err;
+ 
++	setsockopt(fd, IPPROTO_IPV6, MRT6_ASSERT, &val, sizeof(val));
++
+ 	if (setsockopt(fd, IPPROTO_IPV6, IPV6_RECVHOPOPTS, &val, sizeof(val)))
+ 		goto err;
+ 
+diff -ruN a/src/omcproxy.c b/src/omcproxy.c
+--- a/src/omcproxy.c	2026-12-05 15:24:23.360800134 +0800
++++ b/src/omcproxy.c	2026-12-05 15:24:23.373500412 +0800
+@@ -176,6 +176,15 @@
+ 	}
+ 	if (!strncmp(c, "altnet=", 7))
+ 		return option_altnet(&c[7], opts);
++	if (!strncmp(c, "igmp_uplink=", 12)) {
++		int idx = if_nametoindex(&c[12]);
++		if (!idx) {
++			L_WARN("%s(%s): %s", __FUNCTION__, &c[12], strerror(errno));
++			return false;
++		}
++		opts->igmp_uplink = idx;
++		return true;
++	}
+ 
+ 	return false;
+ }
+@@ -201,6 +210,7 @@
+ 			"	fast_leave			end a group or source at once on a leave\n"
+ 			"	altnet=<prefix>			route only sources in these networks (may repeat;\n"
+ 			"					default: all sources of the family)\n"
++			"	igmp_uplink=<interface>		separate upstream interface for IGMP/MLD joins\n"
+ 			"\nOptions:\n"
+ 			"	-v				verbose logging\n"
+ 			"	-h				show this help\n",
+diff -ruN a/src/proxy.c b/src/proxy.c
+--- a/src/proxy.c	2026-12-05 15:24:23.360525837 +0800
++++ b/src/proxy.c	2026-12-05 15:24:23.373570334 +0800
+@@ -26,7 +26,9 @@
+ struct proxy {
+ 	struct list_head head;
+ 	int ifindex;
++	int igmp_ifindex;
+ 	struct mrib_user mrib;
++	struct mrib_user mrib_igmp;
+ 	struct querier querier;
+ 	enum proxy_flags flags;
+ 	struct proxy_options opts;
+@@ -91,10 +93,9 @@
+ }
+ 
+ // Test and set multicast route (called by mrib on detection of new source)
+-static void proxy_mrib(struct mrib_user *mrib, const struct in6_addr *group,
++static void proxy_mrib_for_proxy(struct proxy *proxy, const struct in6_addr *group,
+ 		const struct in6_addr *source, mrib_filter *filter)
+ {
+-	struct proxy *proxy = container_of(mrib, struct proxy, mrib);
+ 	if (!proxy_match_scope(proxy->flags, group) || !proxy_match_source(proxy, source))
+ 		return;
+ 
+@@ -109,6 +110,18 @@
+ 	}
+ }
+ 
++static void proxy_mrib(struct mrib_user *mrib, const struct in6_addr *group,
++		const struct in6_addr *source, mrib_filter *filter)
++{
++	proxy_mrib_for_proxy(container_of(mrib, struct proxy, mrib), group, source, filter);
++}
++
++static void proxy_mrib_igmp(struct mrib_user *mrib, const struct in6_addr *group,
++		const struct in6_addr *source, mrib_filter *filter)
++{
++	proxy_mrib_for_proxy(container_of(mrib, struct proxy, mrib_igmp), group, source, filter);
++}
++
+ // Update proxy state (called from querier on change of combined group-state)
+ static void proxy_trigger(struct querier_user_iface *user, const struct in6_addr *group,
+ 		bool include, const struct in6_addr *sources, size_t len)
+@@ -122,6 +135,8 @@
+ 	// The kernel reports a source only once, when its first packet has no
+ 	// route. A route that exists must follow the membership changes.
+ 	mrib_refresh(&iface->proxy->mrib, group, 128);
++	if (iface->proxy->igmp_ifindex != iface->proxy->ifindex)
++		mrib_refresh(&iface->proxy->mrib_igmp, group, 128);
+ }
+ 
+ // Remove proxy with given name
+@@ -133,6 +148,7 @@
+ 		if ((proxyp && proxy == proxyp) ||
+ 				(!proxyp && (proxy->flags & _PROXY_UNUSED))) {
+ 			mrib_detach_user(&proxy->mrib);
++			mrib_detach_user(&proxy->mrib_igmp);
+ 
+ 			struct querier_user *user, *n;
+ 			list_for_each_entry_safe(user, n, &proxy->querier.ifaces, head) {
+@@ -153,12 +169,14 @@
+ int proxy_set(int uplink, const int downlinks[], size_t downlinks_cnt, enum proxy_flags flags,
+ 		const struct proxy_options *opts)
+ {
++	int igmp_uplink = (opts && opts->igmp_uplink) ? opts->igmp_uplink : uplink;
+ 	struct proxy *proxy = NULL, *p;
+ 	list_for_each_entry(p, &proxies, head)
+ 		if (p->ifindex == uplink)
+ 			proxy = p;
+ 
+ 	if (proxy && (downlinks_cnt == 0 ||
++			proxy->igmp_ifindex != igmp_uplink ||
+ 			((proxy->flags & _PROXY_SCOPEMASK) != (flags & _PROXY_SCOPEMASK)))) {
+ 		proxy_unset(proxy);
+ 		proxy = NULL;
+@@ -176,12 +194,16 @@
+ 
+ 		proxy->flags = flags;
+ 		proxy->ifindex = uplink;
++		proxy->igmp_ifindex = igmp_uplink;
+ 		if (opts)
+ 			proxy->opts = *opts;
+ 		querier_init(&proxy->querier);
+ 		list_add(&proxy->head, &proxies);
+ 		if (mrib_attach_user(&proxy->mrib, uplink, proxy_mrib))
+ 			goto err;
++		if (igmp_uplink != uplink &&
++				mrib_attach_user(&proxy->mrib_igmp, igmp_uplink, proxy_mrib_igmp))
++			goto err;
+ 	}
+ 
+ 	struct querier_user *user, *n;
+@@ -215,7 +237,7 @@
+ 		// querier_attach() can call proxy_trigger() before it returns.
+ 		downlink->proxy = proxy;
+ 
+-		if (client_init(&downlink->client, uplink))
++		if (client_init(&downlink->client, proxy->igmp_ifindex))
+ 			goto downlink_err3;
+ 
+ 		if (mrib_attach_user(&downlink->mrib, downlinks[i], NULL))
+diff -ruN a/src/proxy.h b/src/proxy.h
+--- a/src/proxy.h	2026-12-05 15:24:23.360252600 +0800
++++ b/src/proxy.h	2026-12-05 15:24:23.373408240 +0800
+@@ -52,6 +52,7 @@
+ 	struct querier_config querier;
+ 	struct proxy_altnet altnets[PROXY_MAX_ALTNETS];
+ 	size_t altnets_cnt;
++	int igmp_uplink;
+ };
+ 
+ int proxy_set(int uplink, const int downlinks[], size_t downlinks_cnt, enum proxy_flags flags,

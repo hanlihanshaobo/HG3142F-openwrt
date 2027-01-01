@@ -1,0 +1,104 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: BCA AP: give the firmware the rates of hostapd
+
+The driver never told the firmware of the BCM43684 the rates of an access
+point. So it kept its own, on 2.4 GHz with 1, 2, 5.5 and 11 Mbit/s as the basic
+ones, and sent the beacons and all broadcast and multicast there at 1 Mbit/s.
+OpenWrt's default on that band is OFDM only, with 6 Mbit/s as the lowest basic
+rate, and its options basic_rate, supported_rates and legacy_rates had no
+effect.
+
+Take the rates from the beacon of hostapd and set them with "rateset" while the
+radio is down. Beacons and multicast then follow the lowest one by themselves,
+and an additional BSS gets the same rates.
+
+On an Archer AX6000 v1 with one SSID at 2.4 GHz, the beacons took 0.4 percent
+of the time instead of 2.6, and 200 broadcast frames of 1000 bytes 0.3 s
+instead of 1.8 s.
+
+Peter Bjursten found that both go out at 1 Mbit/s.
+
+Suggested-by: Peter Bjursten <89664207+bjursten@users.noreply.github.com>
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5518,6 +5518,69 @@ static void brcmf_bca_config_rsnxe(struc
+ 		bphy_err(ifp->drvr, "setting rsnxe failed: %d\n", err);
+ }
+ 
++/* "rateset", version 2: the rates of a BSS as in its elements, in units of
++ * 500 kbit/s and with bit 7 set for a basic one, and its maps of the MCS
++ */
++#define BRCMF_BCA_RATESET_VERSION	2
++
++struct brcmf_bca_rateset_le {
++	__le16 version;
++	__le16 len;
++	__le32 count;
++	u8 rates[16];
++	u8 mcs[16];
++	__le16 vht_mcs[8];
++	__le16 he_mcs[8];
++};
++
++/* Give the firmware the rates of hostapd. Without them it keeps its own, on
++ * 2.4 GHz with those of 802.11b, and sends beacons, broadcast and multicast at
++ * 1 Mbit/s. It takes them only with the radio down; an additional BSS gets those
++ * of the first one. The maps stay as they are.
++ */
++static void brcmf_bca_config_rateset(struct brcmf_if *ifp,
++				     const struct cfg80211_beacon_data *beacon)
++{
++	const size_t fixed = DOT11_MGMT_HDR_LEN + DOT11_BCN_PRB_FIXED_LEN;
++	struct brcmf_bca_rateset_le rs = { };
++	const u8 *ie[2] = { };
++	unsigned int i, j, n = 0;
++	s32 err;
++
++	if (beacon->head && beacon->head_len > fixed)
++		ie[0] = cfg80211_find_ie(WLAN_EID_SUPP_RATES,
++					 beacon->head + fixed,
++					 beacon->head_len - fixed);
++	if (beacon->tail && beacon->tail_len)
++		ie[1] = cfg80211_find_ie(WLAN_EID_EXT_SUPP_RATES,
++					 beacon->tail, beacon->tail_len);
++	if (!ie[0])
++		return;
++
++	err = brcmf_fil_bsscfg_data_get(ifp, "rateset", &rs, sizeof(rs));
++	if (!err && le16_to_cpu(rs.version) != BRCMF_BCA_RATESET_VERSION)
++		err = -EPROTONOSUPPORT;
++	if (err)
++		goto out;
++
++	memset(rs.rates, 0, sizeof(rs.rates));
++	for (i = 0; i < ARRAY_SIZE(ie); i++) {
++		for (j = 0; ie[i] && j < ie[i][1]; j++) {
++			/* not the BSS membership selectors */
++			if ((ie[i][2 + j] & 0x7f) >= BSS_MEMBERSHIP_SELECTOR_MIN)
++				continue;
++			if (n < ARRAY_SIZE(rs.rates))
++				rs.rates[n++] = ie[i][2 + j];
++		}
++	}
++	rs.len = cpu_to_le16(sizeof(rs));
++	rs.count = cpu_to_le32(n);
++	err = brcmf_fil_bsscfg_data_set(ifp, "rateset", &rs, sizeof(rs));
++out:
++	if (err)
++		bphy_err(ifp->drvr, "rates of the BSS: %d (non-fatal)\n", err);
++}
++
+ static s32
+ brcmf_parse_vndr_ies(const u8 *vndr_ie_buf, u32 vndr_ie_len,
+ 		     struct parsed_vndr_ies *vndr_ies)
+@@ -7125,6 +7188,8 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 				brcmf_bca_dwds_config(ifp, settings);
+ 		}
+ 		brcmf_config_ap_rrm(ifp, &settings->beacon, true);
++		if (!mbss && brcmf_bus_bca_ipc(drvr->bus_if))
++			brcmf_bca_config_rateset(ifp, &settings->beacon);
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+ 		if (err < 0) {
+ 			bphy_err(drvr, "BRCMF_C_UP error (%d)\n", err);

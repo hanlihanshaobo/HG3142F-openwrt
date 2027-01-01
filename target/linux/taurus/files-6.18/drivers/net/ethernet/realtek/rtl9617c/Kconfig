@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config RTL9617C_NI
+	tristate "Realtek Taurus (RTL9617C/9615C/9607DM) network interface support"
+	depends on ARCH_REALTEK_TAURUS || COMPILE_TEST
+	depends on OF && HAS_IOMEM && HAS_DMA
+	select PAGE_POOL
+	select PHYLINK
+	select REGMAP_MMIO
+	help
+	  Network interface of Realtek Taurus (RTL9617C / RTL9615C / RTL9607DM)
+	  SoCs. Each Ethernet port in the device tree is its own network device.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called rtl9617c-ni.
+
+if RTL9617C_NI
+
+config RTL9617C_FE
+	bool "Flow engine offload"
+	depends on BRIDGE && (BRIDGE = y || RTL9617C_NI = m)
+	depends on NETFILTER_INGRESS && INET
+	select NETFILTER_FAMILY_BRIDGE
+	select RTL9617C_SKB_EXT
+	help
+	  Offload routed and bridged flows to the RTL9617C flow engine
+	  through the flow block API (tc flower, netfilter flowtable).
+
+config RTL9617C_BOSA
+	tristate "Optical front end (BOSA) support"
+	depends on I2C
+	select FW_LOADER
+	help
+	  Calibration of the optical front end on the RTL9617C PON port.
+	  The module will be called rtl9617c-bosa.
+
+config RTL9617C_PON
+	tristate "PON MAC (EPON / GPON / XG(S)-PON) support"
+	depends on RTL9617C_BOSA
+	select FW_LOADER
+	select CRYPTO_AES
+	select CRYPTO_CMAC
+	select CRYPTO_LIB_AES
+	select RTL9617C_SKB_EXT
+	help
+	  EPON, GPON and XG(S)-PON MAC of Realtek Taurus (RTL9617C / RTL9615C /
+	  RTL9607DM) SoCs.
+	  The module will be called rtl9617c-pon.
+
+config RTL9617C_WIFI
+	tristate "Wi-Fi hardware data path (WFO)"
+	depends on RTL9617C_FE
+	depends on NETFILTER_INGRESS && INET
+	help
+	  Native NI/FE Wi-Fi data path integration for mac80211 AP and STA
+	  interfaces on Realtek Taurus (RTL9617C / RTL9615C / RTL9607DM) SoCs.
+	  The module will be called rtl9617c-wifi.
+
+endif # RTL9617C_NI
+
+config RTL9617C_SKB_EXT
+	bool
+	select SKB_EXTENSIONS

@@ -1,0 +1,149 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: restart the first BSS without the others
+
+hostapd applies a changed configuration BSS by BSS: with a new SSID the BSS
+stops and starts again, and the others of the radio stay up. For an
+additional BSS the driver does the same in the firmware, but the first one
+goes through WLC_DOWN, WLC_SET_AP 0 and "mbss" 0. That takes down every BSS
+of the radio, and only the first one comes back. The others are gone until
+the radio is restarted, while hostapd still shows them as enabled.
+
+When another BSS of the radio is up, stop and start the first one alone, with
+"bss" down and up. The radio keeps its channel, a background CAC goes on, and
+the stations of the other networks stay connected.
+
+Tested on an Archer AX6000 with an Intel AX200.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -6444,6 +6444,66 @@ static void brcmf_dfs_stop(struct brcmf_cfg80211_info *cfg,
+ 	cfg->dfs_ndev = NULL;
+ }
+ 
++/* The access point stops, but its radio stays on the channel for the others:
++ * only the poll rests until brcmf_dfs_resume(), a background CAC goes on.
++ */
++static void brcmf_dfs_pause(struct brcmf_cfg80211_info *cfg,
++			    struct net_device *ndev)
++{
++	if (cfg->dfs_ndev == ndev)
++		wiphy_delayed_work_cancel(cfg->wiphy, &cfg->dfs_work);
++}
++
++static void brcmf_dfs_resume(struct brcmf_cfg80211_info *cfg,
++			     struct net_device *ndev,
++			     struct cfg80211_chan_def *chandef)
++{
++	if (cfg->dfs_ndev != ndev)
++		return;
++	/* a move of the firmware in between is reported by the first poll */
++	cfg->dfs_chandef = *chandef;
++	wiphy_delayed_work_queue(cfg->wiphy, &cfg->dfs_work, 0);
++}
++
++/* Whether an additional BSS of the radio is up. hostapd applies a changed
++ * configuration BSS by BSS: the first one stops and starts again while the
++ * others stay. A WLC_DOWN then takes them all down, and nothing would bring
++ * them up again, as hostapd and cfg80211 still see them running.
++ */
++static bool brcmf_bca_other_bss_up(struct brcmf_cfg80211_info *cfg,
++				   struct brcmf_cfg80211_vif *self)
++{
++	struct brcmf_cfg80211_vif *vif;
++
++	if (!brcmf_bus_bca_ipc(cfg->pub->bus_if))
++		return false;
++	list_for_each_entry(vif, &cfg->vif_list, list)
++		if (vif != self && vif->mbss &&
++		    test_bit(BRCMF_VIF_STATUS_AP_CREATED, &vif->sme_state))
++			return true;
++	return false;
++}
++
++/* Whether the radio is on the primary channel of chandef. The width is left out:
++ * the firmware may have changed it by itself.
++ */
++static bool brcmf_bca_on_channel(struct brcmf_cfg80211_info *cfg,
++				 struct brcmf_if *ifp,
++				 struct cfg80211_chan_def *chandef)
++{
++	struct brcmu_chan want, cur;
++	u32 val;
++
++	if (brcmf_fil_iovar_int_get(ifp, "chanspec", &val))
++		return false;
++	want.chspec = chandef_to_chanspec(&cfg->d11inf, chandef);
++	cur.chspec = val;
++	cfg->d11inf.decchspec(&want);
++	cfg->d11inf.decchspec(&cur);
++	return cur.band == want.band &&
++	       cur.control_ch_num == want.control_ch_num;
++}
++
+ static void brcmf_dfs_work(struct wiphy *wiphy, struct wiphy_work *work)
+ {
+ 	struct brcmf_cfg80211_info *cfg =
+@@ -6808,6 +6868,20 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+ 		  settings->inactivity_timeout);
+ 	dev_role = ifp->vif->wdev.iftype;
+ 	mbss = ifp->vif->mbss;
++	/* The first BSS starts again while others are up: the radio is set up
++	 * and in use, so start this one the way they are started. With DFS the
++	 * firmware may have moved the radio since the stop, after a background
++	 * CAC or for a radar: stay there, brcmf_dfs_resume() has it reported.
++	 */
++	if (!mbss && dev_role == NL80211_IFTYPE_AP &&
++	    brcmf_bca_other_bss_up(cfg, ifp->vif)) {
++		if (cfg->dfs_ndev == ndev ||
++		    brcmf_bca_on_channel(cfg, ifp, &settings->chandef))
++			mbss = true;
++		else
++			wiphy_warn(wiphy, "%s starts on another channel: the other BSSes of the radio go down\n",
++				   ndev->name);
++	}
+ 
+ 	/* store current 11d setting */
+ 	if (brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_REGULATORY,
+@@ -7051,6 +7125,8 @@ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+ 			brcmf_dfs_start(cfg, ndev, &settings->chandef);
+ 		else if (zwd)
+ 			brcmf_zwd_start(cfg, ndev, &settings->chandef, &zwd_fb);
++		else if (mbss)
++			brcmf_dfs_resume(cfg, ndev, &settings->chandef);
+ 
+ 		brcmf_bca_probereq_events(cfg);
+ 
+@@ -7116,11 +7192,16 @@ static int brcmf_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
+ 	s32 err;
+ 	struct brcmf_fil_bss_enable_le bss_enable;
+ 	struct brcmf_join_params join_params;
++	bool others;
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+ 	if (ifp->vif->wdev.iftype == NL80211_IFTYPE_AP) {
+-		brcmf_dfs_stop(cfg, ndev);
++		others = brcmf_bca_other_bss_up(cfg, ifp->vif);
++		if (others)
++			brcmf_dfs_pause(cfg, ndev);
++		else
++			brcmf_dfs_stop(cfg, ndev);
+ 
+ 		/* Due to most likely deauths outstanding we sleep */
+ 		/* first to make sure they get processed by fw. */
+@@ -7136,10 +7217,10 @@ static int brcmf_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *ndev,
+ 			profile->use_fwauth = BIT(BRCMF_PROFILE_FWAUTH_NONE);
+ 		}
+ 
+-		if (ifp->vif->mbss &&
+-		    brcmf_bus_bca_ipc(drvr->bus_if)) {
++		if (others || (ifp->vif->mbss &&
++			       brcmf_bus_bca_ipc(drvr->bus_if))) {
+ 			/* WLC_DOWN would stop the whole radio and with it the
+-			 * first BSS; take down only this one, as DHD does
++			 * other BSSes; take down only this one, as DHD does
+ 			 */
+ 			bss_enable.bsscfgidx = cpu_to_le32(ifp->bsscfgidx);
+ 			bss_enable.enable = cpu_to_le32(0);

@@ -1,0 +1,212 @@
+From: lyq1996 <lyq123233@163.com>
+Subject: [PATCH] wifi: rtw89: compute BIP MIC in software and propagate sec key errors
+
+Set IEEE80211_KEY_FLAG_GENERATE_MMIE for AES-CMAC keys so mac80211
+builds the BIP MMIE, since the access point firmware has no management
+frame protection offload. Skip programming BIP keys into the data path
+security CAM, and propagate security key errors through the TX
+descriptor path instead of ignoring them.
+
+Signed-off-by: lyq1996 <lyq123233@163.com>
+
+diff --git a/drivers/net/wireless/realtek/rtw89/cam.c b/drivers/net/wireless/realtek/rtw89/cam.c
+index 7c62ece..6f56223 100644
+--- a/drivers/net/wireless/realtek/rtw89/cam.c
++++ b/drivers/net/wireless/realtek/rtw89/cam.c
+@@ -515,6 +515,7 @@ int rtw89_cam_sec_key_add(struct rtw89_dev *rtwdev,
+ 		break;
+ 	case WLAN_CIPHER_SUITE_AES_CMAC:
+ 		hw_key_type = RTW89_SEC_KEY_TYPE_BIP_CCMP128;
++		key->flags |= IEEE80211_KEY_FLAG_GENERATE_MMIE;
+ 		break;
+ 	default:
+ 		return -EOPNOTSUPP;
+diff --git a/drivers/net/wireless/realtek/rtw89/core.c b/drivers/net/wireless/realtek/rtw89/core.c
+index 68dad60..00147c0 100644
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -639,7 +639,7 @@ rtw89_core_tx_update_ampdu_info(struct rtw89_dev *rtwdev,
+ 	rcu_read_unlock();
+ }
+ 
+-static void
++static int
+ rtw89_core_tx_update_sec_key(struct rtw89_dev *rtwdev,
+ 			     struct rtw89_core_tx_request *tx_req)
+ {
+@@ -660,7 +660,7 @@ rtw89_core_tx_update_sec_key(struct rtw89_dev *rtwdev,
+ 	sec_cam = cam_info->sec_entries[sec_cam_idx];
+ 	if (!sec_cam) {
+ 		rtw89_warn(rtwdev, "sec cam entry is empty\n");
+-		return;
++		return -EINVAL;
+ 	}
+ 
+ 	switch (key->cipher) {
+@@ -685,9 +685,11 @@ rtw89_core_tx_update_sec_key(struct rtw89_dev *rtwdev,
+ 	case WLAN_CIPHER_SUITE_GCMP_256:
+ 		sec_type = RTW89_SEC_KEY_TYPE_GCMP256;
+ 		break;
++	case WLAN_CIPHER_SUITE_AES_CMAC:
++		return 0;
+ 	default:
+ 		rtw89_warn(rtwdev, "key cipher not supported %d\n", key->cipher);
+-		return;
++		return -EINVAL;
+ 	}
+ 
+ 	desc_info->sec_en = true;
+@@ -696,7 +698,7 @@ rtw89_core_tx_update_sec_key(struct rtw89_dev *rtwdev,
+ 	desc_info->sec_cam_idx = sec_cam->sec_cam_idx;
+ 
+ 	if (!chip->hw_sec_hdr)
+-		return;
++		return 0;
+ 
+ 	pn64 = atomic64_inc_return(&key->tx_pn);
+ 	desc_info->sec_seq[0] = pn64;
+@@ -706,6 +708,8 @@ rtw89_core_tx_update_sec_key(struct rtw89_dev *rtwdev,
+ 	desc_info->sec_seq[4] = pn64 >> 32;
+ 	desc_info->sec_seq[5] = pn64 >> 40;
+ 	desc_info->wp_offset = 1; /* in unit of 8 bytes for security header */
++
++	return 0;
+ }
+ 
+ static u16 rtw89_core_get_mgmt_rate(struct rtw89_dev *rtwdev,
+@@ -861,7 +865,7 @@ u8 rtw89_core_get_ch_dma_v2(struct rtw89_dev *rtwdev, u8 qsel)
+ }
+ EXPORT_SYMBOL(rtw89_core_get_ch_dma_v2);
+ 
+-static void
++static int
+ rtw89_core_tx_update_mgmt_info(struct rtw89_dev *rtwdev,
+ 			       struct rtw89_core_tx_request *tx_req)
+ {
+@@ -872,6 +876,7 @@ rtw89_core_tx_update_mgmt_info(struct rtw89_dev *rtwdev,
+ 						       rtwvif_link->chanctx_idx);
+ 	struct sk_buff *skb = tx_req->skb;
+ 	u8 qsel, ch_dma;
++	int ret;
+ 
+ 	qsel = rtw89_core_get_qsel_mgmt(rtwdev, tx_req);
+ 	ch_dma = rtw89_chip_get_ch_dma(rtwdev, qsel);
+@@ -891,7 +896,9 @@ rtw89_core_tx_update_mgmt_info(struct rtw89_dev *rtwdev,
+ 	desc_info->data_rate = rtw89_core_get_mgmt_rate(rtwdev, tx_req, chan);
+ 
+ 	if (chip->hw_mgmt_tx_encrypt && IEEE80211_SKB_CB(skb)->control.hw_key) {
+-		rtw89_core_tx_update_sec_key(rtwdev, tx_req);
++		ret = rtw89_core_tx_update_sec_key(rtwdev, tx_req);
++		if (ret)
++			return ret;
+ 		rtw89_core_tx_update_llc_hdr(rtwdev, desc_info, skb);
+ 	}
+ 
+@@ -899,6 +906,8 @@ rtw89_core_tx_update_mgmt_info(struct rtw89_dev *rtwdev,
+ 		    "tx mgmt frame with rate 0x%x on channel %d (band %d, bw %d)\n",
+ 		    desc_info->data_rate, chan->channel, chan->band_type,
+ 		    chan->band_width);
++
++	return 0;
+ }
+ 
+ static void
+@@ -1082,7 +1091,7 @@ out:
+ 	return rate;
+ }
+ 
+-static void
++static int
+ rtw89_core_tx_update_data_info(struct rtw89_dev *rtwdev,
+ 			       struct rtw89_core_tx_request *tx_req)
+ {
+@@ -1092,6 +1101,7 @@ rtw89_core_tx_update_data_info(struct rtw89_dev *rtwdev,
+ 	struct sk_buff *skb = tx_req->skb;
+ 	u8 tid, tid_indicate;
+ 	u8 qsel, ch_dma;
++	int ret;
+ 
+ 	tid = skb->priority & IEEE80211_QOS_CTL_TAG1D_MASK;
+ 	tid_indicate = rtw89_core_get_tid_indicate(rtwdev, tid);
+@@ -1111,10 +1121,15 @@ rtw89_core_tx_update_data_info(struct rtw89_dev *rtwdev,
+ 	/* enable wd_info for AMPDU */
+ 	desc_info->en_wd_info = true;
+ 
+-	if (IEEE80211_SKB_CB(skb)->control.hw_key)
+-		rtw89_core_tx_update_sec_key(rtwdev, tx_req);
++	if (IEEE80211_SKB_CB(skb)->control.hw_key) {
++		ret = rtw89_core_tx_update_sec_key(rtwdev, tx_req);
++		if (ret)
++			return ret;
++	}
+ 
+ 	desc_info->data_retry_lowest_rate = rtw89_core_get_data_rate(rtwdev, tx_req);
++
++	return 0;
+ }
+ 
+ static enum btc_pkt_type
+@@ -1224,7 +1239,7 @@ static void rtw89_core_tx_update_injection(struct rtw89_dev *rtwdev,
+ 	}
+ }
+ 
+-static void
++static int
+ rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
+ 			       struct rtw89_core_tx_request *tx_req)
+ {
+@@ -1237,12 +1252,13 @@ rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
+ 	bool upd_wlan_hdr = false;
+ 	bool is_bmc;
+ 	u16 seq;
++	int ret;
+ 
+ 	desc_info->pkt_size = skb->len;
+ 
+ 	if (unlikely(tx_req->tx_type == RTW89_CORE_TX_TYPE_FWCMD)) {
+ 		rtw89_core_tx_update_h2c_info(rtwdev, tx_req);
+-		return;
++		return 0;
+ 	}
+ 
+ 	tx_req->tx_type = rtw89_core_get_tx_type(rtwdev, skb);
+@@ -1272,10 +1288,14 @@ rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
+ 
+ 	switch (tx_req->tx_type) {
+ 	case RTW89_CORE_TX_TYPE_MGMT:
+-		rtw89_core_tx_update_mgmt_info(rtwdev, tx_req);
++		ret = rtw89_core_tx_update_mgmt_info(rtwdev, tx_req);
++		if (ret)
++			return ret;
+ 		break;
+ 	case RTW89_CORE_TX_TYPE_DATA:
+-		rtw89_core_tx_update_data_info(rtwdev, tx_req);
++		ret = rtw89_core_tx_update_data_info(rtwdev, tx_req);
++		if (ret)
++			return ret;
+ 		pkt_type = rtw89_core_tx_btc_spec_pkt_notify(rtwdev, tx_req);
+ 		rtw89_core_tx_update_he_qos_htc(rtwdev, tx_req, pkt_type);
+ 		rtw89_core_tx_update_ampdu_info(rtwdev, tx_req, pkt_type);
+@@ -1287,6 +1307,8 @@ rtw89_core_tx_update_desc_info(struct rtw89_dev *rtwdev,
+ 
+ 	if (unlikely(info->flags & IEEE80211_TX_CTL_INJECTED))
+ 		rtw89_core_tx_update_injection(rtwdev, tx_req, info);
++
++	return 0;
+ }
+ 
+ static void rtw89_tx_wait_work(struct wiphy *wiphy, struct wiphy_work *work)
+@@ -1394,9 +1416,12 @@ static int rtw89_core_tx_write_link(struct rtw89_dev *rtwdev,
+ 	tx_req.rtwsta_link = rtwsta_link;
+ 	tx_req.with_wait = !!wait;
+ 
++	ret = rtw89_core_tx_update_desc_info(rtwdev, &tx_req);
++	if (ret)
++		return ret;
++
+ 	rtw89_traffic_stats_accu(rtwdev, rtwvif, skb, true, true);
+ 	rtw89_wow_parse_akm(rtwdev, skb);
+-	rtw89_core_tx_update_desc_info(rtwdev, &tx_req);
+ 	rtw89_core_tx_wake(rtwdev, &tx_req);
+ 
+ 	rcu_assign_pointer(skb_data->wait, wait);

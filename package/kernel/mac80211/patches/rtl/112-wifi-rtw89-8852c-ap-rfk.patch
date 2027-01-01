@@ -1,0 +1,3129 @@
+From: lyq1996 <lyq123233@163.com>
+Subject: [PATCH] wifi: rtw89: 8852c: add access point RF calibration support
+
+Add the access point firmware RF calibration handling for RTL8852C.
+
+Signed-off-by: lyq1996 <lyq123233@163.com>
+
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk.c
+@@ -6,12 +6,29 @@
+ #include "coex.h"
+ #include "debug.h"
+ #include "fw.h"
++#include "mac.h"
+ #include "phy.h"
+ #include "reg.h"
+ #include "rtw8852c.h"
+ #include "rtw8852c_rfk.h"
+ #include "rtw8852c_rfk_table.h"
+ #include "rtw8852c_table.h"
++#include "rtw89_factory.h"
++
++static bool rtw8852c_rfk_ap_efem(struct rtw89_dev *rtwdev)
++{
++	return rtw89_is_ap_fw(rtwdev) && rtwdev->efuse.rfe_type > 50;
++}
++
++static u8 _read_thermal(struct rtw89_dev *rtwdev, enum rtw89_rf_path path)
++{
++	rtw89_write_rf(rtwdev, path, RR_TM, RR_TM_TRI, 0x1);
++	rtw89_write_rf(rtwdev, path, RR_TM, RR_TM_TRI, 0x0);
++	rtw89_write_rf(rtwdev, path, RR_TM, RR_TM_TRI, 0x1);
++	fsleep(200);
++
++	return rtw89_read_rf(rtwdev, path, RR_TM, RR_TM_VAL);
++}
+ 
+ struct rxck_def {
+ 	u32 ctl;
+@@ -40,8 +57,21 @@ static const u32 rtw8852c_backup_rf_regs
+ 	0xdf, 0x5f, 0x8f, 0x97, 0xa3, 0x5, 0x10005
+ };
+ 
++static const u32 rtw8852c_ap_backup_bb_regs[] = {
++	0x2344, 0xc0c4, 0xc0d4, 0xc0d8, 0xc0e8, 0xc0ec,
++	0xc1c4, 0xc1d4, 0xc1d8, 0xc1e8, 0xc1ec
++};
++
++static const u32 rtw8852c_ap_backup_rf_regs[] = {
++	0xdc, 0xef, 0xde, 0x0, 0x1e, 0x5, 0x10005
++};
++
+ #define BACKUP_BB_REGS_NR ARRAY_SIZE(rtw8852c_backup_bb_regs)
+ #define BACKUP_RF_REGS_NR ARRAY_SIZE(rtw8852c_backup_rf_regs)
++#define AP_BACKUP_BB_REGS_NR ARRAY_SIZE(rtw8852c_ap_backup_bb_regs)
++#define AP_BACKUP_RF_REGS_NR ARRAY_SIZE(rtw8852c_ap_backup_rf_regs)
++#define MAX_BACKUP_BB_REGS_NR max(BACKUP_BB_REGS_NR, AP_BACKUP_BB_REGS_NR)
++#define MAX_BACKUP_RF_REGS_NR max(BACKUP_RF_REGS_NR, AP_BACKUP_RF_REGS_NR)
+ 
+ #define RXK_GROUP_NR 4
+ static const u32 _rxk_a6_idxrxgain[RXK_GROUP_NR] = {0x190, 0x196, 0x290, 0x316};
+@@ -93,58 +123,72 @@ static u8 _kpath(struct rtw89_dev *rtwde
+ 
+ static void _rfk_backup_bb_reg(struct rtw89_dev *rtwdev, u32 backup_bb_reg_val[])
+ {
++	const u32 *regs = rtw89_is_ap_fw(rtwdev) ? rtw8852c_ap_backup_bb_regs :
++						   rtw8852c_backup_bb_regs;
++	u32 nr = rtw89_is_ap_fw(rtwdev) ? AP_BACKUP_BB_REGS_NR :
++					  BACKUP_BB_REGS_NR;
+ 	u32 i;
+ 
+-	for (i = 0; i < BACKUP_BB_REGS_NR; i++) {
++	for (i = 0; i < nr; i++) {
+ 		backup_bb_reg_val[i] =
+-			rtw89_phy_read32_mask(rtwdev, rtw8852c_backup_bb_regs[i],
+-					      MASKDWORD);
++			rtw89_phy_read32_mask(rtwdev, regs[i], MASKDWORD);
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK,
+ 			    "[IQK]backup bb reg : %x, value =%x\n",
+-			    rtw8852c_backup_bb_regs[i], backup_bb_reg_val[i]);
++			    regs[i], backup_bb_reg_val[i]);
+ 	}
+ }
+ 
+ static void _rfk_backup_rf_reg(struct rtw89_dev *rtwdev, u32 backup_rf_reg_val[],
+ 			       u8 rf_path)
+ {
++	const u32 *regs = rtw89_is_ap_fw(rtwdev) ? rtw8852c_ap_backup_rf_regs :
++						   rtw8852c_backup_rf_regs;
++	u32 nr = rtw89_is_ap_fw(rtwdev) ? AP_BACKUP_RF_REGS_NR :
++					  BACKUP_RF_REGS_NR;
+ 	u32 i;
+ 
+-	for (i = 0; i < BACKUP_RF_REGS_NR; i++) {
++	for (i = 0; i < nr; i++) {
+ 		backup_rf_reg_val[i] =
+-			rtw89_read_rf(rtwdev, rf_path,
+-				      rtw8852c_backup_rf_regs[i], RFREG_MASK);
++			rtw89_read_rf(rtwdev, rf_path, regs[i], RFREG_MASK);
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK,
+ 			    "[IQK]backup rf S%d reg : %x, value =%x\n", rf_path,
+-			    rtw8852c_backup_rf_regs[i], backup_rf_reg_val[i]);
++			    regs[i], backup_rf_reg_val[i]);
+ 	}
+ }
+ 
+ static void _rfk_restore_bb_reg(struct rtw89_dev *rtwdev, u32 backup_bb_reg_val[])
+ {
++	const u32 *regs = rtw89_is_ap_fw(rtwdev) ? rtw8852c_ap_backup_bb_regs :
++						   rtw8852c_backup_bb_regs;
++	u32 nr = rtw89_is_ap_fw(rtwdev) ? AP_BACKUP_BB_REGS_NR :
++					  BACKUP_BB_REGS_NR;
+ 	u32 i;
+ 
+-	for (i = 0; i < BACKUP_BB_REGS_NR; i++) {
+-		rtw89_phy_write32_mask(rtwdev, rtw8852c_backup_bb_regs[i],
+-				       MASKDWORD, backup_bb_reg_val[i]);
++	for (i = 0; i < nr; i++) {
++		rtw89_phy_write32_mask(rtwdev, regs[i], MASKDWORD,
++				       backup_bb_reg_val[i]);
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK,
+ 			    "[IQK]restore bb reg : %x, value =%x\n",
+-			    rtw8852c_backup_bb_regs[i], backup_bb_reg_val[i]);
++			    regs[i], backup_bb_reg_val[i]);
+ 	}
+ }
+ 
+ static void _rfk_restore_rf_reg(struct rtw89_dev *rtwdev, u32 backup_rf_reg_val[],
+ 				u8 rf_path)
+ {
++	const u32 *regs = rtw89_is_ap_fw(rtwdev) ? rtw8852c_ap_backup_rf_regs :
++						   rtw8852c_backup_rf_regs;
++	u32 nr = rtw89_is_ap_fw(rtwdev) ? AP_BACKUP_RF_REGS_NR :
++					  BACKUP_RF_REGS_NR;
+ 	u32 i;
+ 
+-	for (i = 0; i < BACKUP_RF_REGS_NR; i++) {
+-		rtw89_write_rf(rtwdev, rf_path, rtw8852c_backup_rf_regs[i],
++	for (i = 0; i < nr; i++) {
++		rtw89_write_rf(rtwdev, rf_path, regs[i],
+ 			       RFREG_MASK, backup_rf_reg_val[i]);
+ 
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK,
+ 			    "[IQK]restore rf S%d reg: %x, value =%x\n", rf_path,
+-			    rtw8852c_backup_rf_regs[i], backup_rf_reg_val[i]);
++			    regs[i], backup_rf_reg_val[i]);
+ 	}
+ }
+ 
+@@ -399,11 +443,92 @@ static void _addck(struct rtw89_dev *rtw
+ 				       1, 10000, false, rtwdev, 0xc1fc, BIT(0));
+ 	if (ret) {
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK, "[DACK]S1 ADDCK timeout\n");
+-		dack->addck_timeout[0] = true;
++		dack->addck_timeout[1] = true;
+ 	}
+ 	rtw89_phy_write32_mask(rtwdev, R_ADDCK1, B_ADDCK1_RST, 0x0);
+ }
+ 
++static void _dack_manual_off(struct rtw89_dev *rtwdev)
++{
++	rtw89_phy_write32_mask(rtwdev, 0xc0f8, 0x30000000, 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0xc1f8, 0x30000000, 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0xc210, BIT(0), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0xc224, BIT(0), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0xc238, BIT(0), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0xc24c, BIT(0), 0x0);
++}
++
++static void _addck_ap(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_dack_info *dack = &rtwdev->dack;
++	u32 val;
++	int ret;
++
++	rtw89_phy_write32_mask(rtwdev, 0xc0f4, 0x30, 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0xc1f4, 0x30, 0x0);
++
++	rtw89_phy_write32_mask(rtwdev, 0x12b8, BIT(30), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(30), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(22), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(22), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x030c, 0x0f000000, 0xf);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(16), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0xc0d4, BIT(4), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x030c, 0x0f000000, 0x3);
++	rtw89_phy_write32_mask(rtwdev, 0xc0f4, BIT(11), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0xc0f4, BIT(11), 0x0);
++	fsleep(1);
++	rtw89_phy_write32_mask(rtwdev, 0xc0f4, 0x300, 0x1);
++
++	dack->addck_timeout[0] = false;
++	ret = read_poll_timeout_atomic(rtw89_phy_read32_mask, val, val,
++				       1, 10000, false, rtwdev, 0xc0fc, BIT(0));
++	if (ret) {
++		rtw89_debug(rtwdev, RTW89_DBG_RFK, "[DACK]S0 ADDCK timeout\n");
++		dack->addck_timeout[0] = true;
++	}
++
++	rtw89_phy_write32_mask(rtwdev, 0xc0d4, BIT(4), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(16), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x030c, 0x0f000000, 0xc);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(30), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0xc0f4, 0x300, 0x0);
++	dack->addck_d[0][0] = rtw89_phy_read32_mask(rtwdev, 0xc0fc, 0xffc00);
++	dack->addck_d[0][1] = rtw89_phy_read32_mask(rtwdev, 0xc0fc, 0x003ff);
++	rtw89_phy_write32_mask(rtwdev, 0x12b8, BIT(30), 0x0);
++
++	rtw89_phy_write32_mask(rtwdev, 0x32b8, BIT(30), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(30), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(22), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(22), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x030c, 0x0f000000, 0xf);
++	fsleep(100);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(16), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0xc1d4, BIT(4), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x030c, 0x0f000000, 0x3);
++	rtw89_phy_write32_mask(rtwdev, 0xc1f4, BIT(11), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0xc1f4, BIT(11), 0x0);
++	fsleep(1);
++	rtw89_phy_write32_mask(rtwdev, 0xc1f4, 0x300, 0x1);
++
++	dack->addck_timeout[1] = false;
++	ret = read_poll_timeout_atomic(rtw89_phy_read32_mask, val, val,
++				       1, 10000, false, rtwdev, 0xc1fc, BIT(0));
++	if (ret) {
++		rtw89_debug(rtwdev, RTW89_DBG_RFK, "[DACK]S1 ADDCK timeout\n");
++		dack->addck_timeout[1] = true;
++	}
++
++	rtw89_phy_write32_mask(rtwdev, 0xc1d4, BIT(4), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(16), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x030c, 0x0f000000, 0xc);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, BIT(30), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0xc1f4, 0x300, 0x0);
++	dack->addck_d[1][0] = rtw89_phy_read32_mask(rtwdev, 0xc1fc, 0xffc00);
++	dack->addck_d[1][1] = rtw89_phy_read32_mask(rtwdev, 0xc1fc, 0x003ff);
++	rtw89_phy_write32_mask(rtwdev, 0x32b8, BIT(30), 0x0);
++}
++
+ static void _dack_reset(struct rtw89_dev *rtwdev, u8 path)
+ {
+ 	rtw89_rfk_parser_by_cond(rtwdev, path == RF_PATH_A,
+@@ -548,7 +673,7 @@ static void _dack_s1(struct rtw89_dev *r
+ 				       1, 10000, false, rtwdev, false);
+ 	if (ret) {
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK, "[DACK]S1 DACK timeout\n");
+-		dack->msbk_timeout[0] = true;
++		dack->msbk_timeout[1] = true;
+ 	}
+ 	rtw89_phy_write32_mask(rtwdev, R_DACK1_K, B_DACK1_EN, 0x0);
+ 	rtw8852c_txck_force(rtwdev, RF_PATH_B, false, DAC_960M);
+@@ -598,16 +723,27 @@ static void _dac_cal(struct rtw89_dev *r
+ 	rf0_0 = rtw89_read_rf(rtwdev, RF_PATH_A, RR_MOD, RFREG_MASK);
+ 	rf1_0 = rtw89_read_rf(rtwdev, RF_PATH_B, RR_MOD, RFREG_MASK);
+ 	_drck(rtwdev);
++	if (rtw89_is_ap_fw(rtwdev))
++		_dack_manual_off(rtwdev);
+ 
+ 	rtw89_write_rf(rtwdev, RF_PATH_A, RR_RSV1, RR_RSV1_RST, 0x0);
+ 	rtw89_write_rf(rtwdev, RF_PATH_B, RR_RSV1, RR_RSV1_RST, 0x0);
+ 	rtw89_write_rf(rtwdev, RF_PATH_A, RR_MOD, RFREG_MASK, 0x337e1);
+ 	rtw89_write_rf(rtwdev, RF_PATH_B, RR_MOD, RFREG_MASK, 0x337e1);
+ 	rtw89_btc_ntfy_wl_rfk(rtwdev, phy_map, BTC_WRFKT_DACK, BTC_WRFK_ONESHOT_START);
+-	_addck(rtwdev);
++	if (rtw89_is_ap_fw(rtwdev)) {
++		rtw8852c_rxck_force(rtwdev, RF_PATH_A, true, ADC_960M);
++		rtw8852c_rxck_force(rtwdev, RF_PATH_B, true, ADC_960M);
++		_addck_ap(rtwdev);
++		rtw8852c_rxck_force(rtwdev, RF_PATH_A, false, ADC_960M);
++		rtw8852c_rxck_force(rtwdev, RF_PATH_B, false, ADC_960M);
++	} else {
++		_addck(rtwdev);
++	}
+ 	rtw89_btc_ntfy_wl_rfk(rtwdev, phy_map, BTC_WRFKT_DACK, BTC_WRFK_ONESHOT_STOP);
+ 
+-	_addck_backup(rtwdev);
++	if (!rtw89_is_ap_fw(rtwdev))
++		_addck_backup(rtwdev);
+ 	_addck_reload(rtwdev);
+ 	rtw89_write_rf(rtwdev, RF_PATH_A, RR_MODOPT, RFREG_MASK, 0x0);
+ 	rtw89_write_rf(rtwdev, RF_PATH_B, RR_MODOPT, RFREG_MASK, 0x0);
+@@ -626,7 +762,9 @@ static void _dac_cal(struct rtw89_dev *r
+ }
+ 
+ #define RTW8852C_NCTL_VER 0xd
++#define RTW8852C_AP_NCTL_VER 0x14
+ #define RTW8852C_IQK_VER 0x2a
++#define RTW8852C_AP_IQK_VER 0x22
+ #define RTW8852C_IQK_SS 2
+ #define RTW8852C_IQK_THR_REK 8
+ #define RTW8852C_IQK_CFIR_GROUP_NR 4
+@@ -699,22 +837,37 @@ static void _iqk_rxk_setting(struct rtw8
+ 
+ static bool _iqk_check_cal(struct rtw89_dev *rtwdev, u8 path, u8 ktype)
+ {
++	bool fail = false;
+ 	u32 tmp;
+ 	u32 val;
+ 	int ret;
+ 
+ 	ret = read_poll_timeout_atomic(rtw89_phy_read32_mask, val, val == 0x55,
+-				       1, 8200, false, rtwdev, 0xbff8, MASKBYTE0);
++				       10, 8200, false, rtwdev, 0xbff8, MASKBYTE0);
+ 	if (ret)
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK, "[IQK]IQK timeout!!!\n");
+ 
++	if (rtw89_is_ap_fw(rtwdev)) {
++		int ret2;
++
++		ret2 = read_poll_timeout_atomic(rtw89_phy_read32_mask, val,
++						val == 0x8000, 10, 200, false,
++						rtwdev, 0x80fc, 0x0000ffff);
++		fsleep(10);
++		if (ret || ret2)
++			fail = true;
++		else
++			fail = !!rtw89_phy_read32_mask(rtwdev, R_NCTL_RPT, BIT(26));
++	}
++
+ 	rtw89_phy_write32_clr(rtwdev, R_NCTL_N1, MASKBYTE0);
+-	rtw89_debug(rtwdev, RTW89_DBG_RFK, "[IQK]S%x, ret=%d\n", path, ret);
++	rtw89_debug(rtwdev, RTW89_DBG_RFK, "[IQK]S%x, ret=%d fail=%d\n",
++		    path, ret, fail);
+ 	tmp = rtw89_phy_read32_mask(rtwdev, R_NCTL_RPT, MASKDWORD);
+ 	rtw89_debug(rtwdev, RTW89_DBG_RFK,
+ 		    "[IQK]S%x, type= %x, 0x8008 = 0x%x\n", path, ktype, tmp);
+ 
+-	return false;
++	return fail;
+ }
+ 
+ static bool _iqk_one_shot(struct rtw89_dev *rtwdev,
+@@ -754,7 +907,12 @@ static bool _iqk_one_shot(struct rtw89_d
+ 		iqk_cmd = 0x008 | (1 << (4 + path)) | ((0x8 + iqk_info->iqk_bw[path]) << 8);
+ 		break;
+ 	case ID_RXAGC:
+-		iqk_cmd = 0x508 | (1 << (4 + path)) | (path << 1);
++		if (rtw89_is_ap_fw(rtwdev)) {
++			rtw89_phy_write32_mask(rtwdev, addr_rfc_ctl, 0x00000002, 0x1);
++			iqk_cmd = 0x1708 | (1 << (4 + path));
++		} else {
++			iqk_cmd = 0x508 | (1 << (4 + path)) | (path << 1);
++		}
+ 		break;
+ 	case ID_RXK:
+ 		rtw89_phy_write32_mask(rtwdev, addr_rfc_ctl, 0x00000002, 0x1);
+@@ -773,13 +931,134 @@ static bool _iqk_one_shot(struct rtw89_d
+ 	}
+ 
+ 	rtw89_phy_write32_mask(rtwdev, R_NCTL_CFG, MASKDWORD, iqk_cmd + 1);
+-	fsleep(15);
++	fsleep(rtw89_is_ap_fw(rtwdev) ? 1 : 15);
+ 	fail = _iqk_check_cal(rtwdev, path, ktype);
++	if (rtw89_is_ap_fw(rtwdev))
++		rtw89_phy_write32_mask(rtwdev, 0x808c, MASKDWORD, 0x0);
+ 	rtw89_phy_write32_mask(rtwdev, addr_rfc_ctl, 0x00000002, 0x0);
+ 
+ 	return fail;
+ }
+ 
++static bool _rxk_group_sel_ap(struct rtw89_dev *rtwdev,
++			      enum rtw89_phy_idx phy_idx, u8 path)
++{
++	static const u8 a_gp[2] = {0x0, 0x2};
++	static const u8 g_gp[4] = {0x0, 0x1, 0x2, 0x3};
++	static const u32 a6_idxrxgain[2] = {0x190, 0x290};
++	static const u32 a6_idxattc2[2] = {0x0, 0x0};
++	static const u32 a6_idxrxagc[2] = {0x4, 0x6};
++	static const u32 a_idxrxgain[2] = {0x190, 0x310};
++	static const u32 a_idxattc2[2] = {0x0, 0x0};
++	static const u32 a_idxrxagc[2] = {0x4, 0x6};
++	static const u32 g_idxrxgain[4] = {0x1d2, 0x1ec, 0x350, 0x360};
++	static const u32 g_idxattc2[4] = {0x0, 0x7, 0x0, 0x3};
++	static const u32 g_idxrxagc[4] = {0x0, 0x1, 0x2, 0x3};
++	struct rtw89_iqk_info *iqk_info = &rtwdev->iqk;
++	bool kfail = false;
++	u8 idx, gp = 0, gp_num = 2;
++	u32 tmp, bkrf0;
++
++	bkrf0 = rtw89_read_rf(rtwdev, path, RR_MOD, RR_MOD_NBW);
++	if (path == RF_PATH_B) {
++		rtw89_write_rf(rtwdev, RF_PATH_B, RR_IQKPLL, RR_IQKPLL_MOD, 0x3);
++		tmp = rtw89_read_rf(rtwdev, RF_PATH_B, RR_CHTR, RR_CHTR_MOD);
++		rtw89_write_rf(rtwdev, RF_PATH_B, RR_RSV4, RR_RSV4_AGH, tmp);
++		tmp = rtw89_read_rf(rtwdev, RF_PATH_B, RR_CHTR, RR_CHTR_TXRX);
++		rtw89_write_rf(rtwdev, RF_PATH_B, RR_RSV4, RR_RSV4_PLLCH, tmp);
++	}
++
++	switch (iqk_info->iqk_band[path]) {
++	case RTW89_BAND_2G:
++	default:
++		rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_MASK, 0xc);
++		rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_NBW, 0x0);
++		rtw89_write_rf(rtwdev, path, RR_RXG, RR_RXG_IQKMOD, 0x9);
++		gp_num = 4;
++		break;
++	case RTW89_BAND_5G:
++		rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_MASK, 0xc);
++		rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_NBW, 0x0);
++		rtw89_write_rf(rtwdev, path, RR_RXAE, RR_RXAE_IQKMOD, 0x8);
++		gp_num = 2;
++		break;
++	case RTW89_BAND_6G:
++		rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_MASK, 0xc);
++		rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_NBW, 0x0);
++		rtw89_write_rf(rtwdev, path, RR_RXAE, RR_RXAE_IQKMOD, 0x9);
++		gp_num = 2;
++		break;
++	}
++
++	fsleep(10);
++
++	for (idx = 0; idx < gp_num; idx++) {
++		switch (iqk_info->iqk_band[path]) {
++		case RTW89_BAND_2G:
++		default:
++			gp = g_gp[idx];
++			rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_M_RXG,
++				       g_idxrxgain[idx]);
++			rtw89_write_rf(rtwdev, path, RR_RXBB, RR_RXBB_VOBUF,
++				       g_idxattc2[idx]);
++			rtw89_phy_write32_mask(rtwdev, 0x8044, 0x0000e000,
++					       g_idxrxagc[idx]);
++			break;
++		case RTW89_BAND_5G:
++			gp = a_gp[idx];
++			rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_M_RXG,
++				       a_idxrxgain[idx]);
++			rtw89_write_rf(rtwdev, path, RR_RXA2, RR_RXA2_IATT,
++				       a_idxattc2[idx]);
++			rtw89_phy_write32_mask(rtwdev, 0x8044, 0x0000e000,
++					       a_idxrxagc[idx]);
++			break;
++		case RTW89_BAND_6G:
++			gp = a_gp[idx];
++			rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_M_RXG,
++				       a6_idxrxgain[idx]);
++			rtw89_write_rf(rtwdev, path, RR_RXA2, RR_RXA2_IATT,
++				       a6_idxattc2[idx]);
++			rtw89_phy_write32_mask(rtwdev, 0x8044, 0x0000e000,
++					       a6_idxrxagc[idx]);
++			break;
++		}
++
++		rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8),
++				       B_CFIR_LUT_SEL, 0x1);
++		rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8),
++				       B_CFIR_LUT_SET, 0x0);
++		rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8),
++				       B_CFIR_LUT_GP_V1, gp);
++
++		rtw89_write_rf(rtwdev, path, 0x1e, RFREG_MASK, 0x80013);
++		fsleep(200);
++		tmp = rtw89_read_rf(rtwdev, path, RR_MOD, RFREG_MASK);
++		rtw89_phy_write32_mask(rtwdev, 0x8024, 0x000fffff, tmp);
++		rtw89_phy_write32_mask(rtwdev, R_UPD_CLK + (path << 13),
++				       0x00000002, 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x802c, 0x0fff0000, 0x11);
++		_iqk_one_shot(rtwdev, phy_idx, path, ID_RXAGC);
++		fsleep(10);
++		kfail |= _iqk_one_shot(rtwdev, phy_idx, path, ID_RXK);
++	}
++
++	if (path == RF_PATH_B)
++		rtw89_write_rf(rtwdev, path, RR_IQKPLL, RR_IQKPLL_MOD, 0x0);
++	rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_NBW, bkrf0);
++	rtw89_write_rf(rtwdev, path, 0x1e, BIT(19), 0x0);
++
++	if (kfail) {
++		iqk_info->nb_rxcfir[path] = 0x40000002;
++		iqk_info->is_wb_rxiqk[path] = false;
++	} else {
++		iqk_info->nb_rxcfir[path] = 0x40000000;
++		iqk_info->is_wb_rxiqk[path] = true;
++	}
++
++	return kfail;
++}
++
+ static bool _rxk_group_sel(struct rtw89_dev *rtwdev,
+ 			   enum rtw89_phy_idx phy_idx, u8 path)
+ {
+@@ -923,14 +1202,29 @@ static bool _iqk_nbrxk(struct rtw89_dev
+ 	rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8), B_CFIR_LUT_SEL, 0x1);
+ 	rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8), B_CFIR_LUT_SET, 0x0);
+ 	rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8), B_CFIR_LUT_GP_V1, gp);
+-	fail = _iqk_one_shot(rtwdev, phy_idx, path, ID_RXK);
++	if (rtw89_is_ap_fw(rtwdev)) {
++		rtw89_phy_write32_mask(rtwdev, 0x8044, 0x0000e000,
++				       iqk_info->iqk_band[path] == RTW89_BAND_2G ? 0x2 : 0x6);
++		rtw89_write_rf(rtwdev, path, 0x1e, RFREG_MASK, 0x80013);
++		fsleep(200);
++		tmp = rtw89_read_rf(rtwdev, path, RR_MOD, RFREG_MASK);
++		rtw89_phy_write32_mask(rtwdev, 0x8024, 0x000fffff, tmp);
++		rtw89_phy_write32_mask(rtwdev, R_UPD_CLK + (path << 13),
++				       0x00000002, 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x802c, 0x0fff0000, 0x11);
++		_iqk_one_shot(rtwdev, phy_idx, path, ID_RXAGC);
++		fsleep(10);
++	}
++	fail = _iqk_one_shot(rtwdev, phy_idx, path, ID_NBRXK);
+ 
+ 	if (path == RF_PATH_B)
+ 		rtw89_write_rf(rtwdev, path, RR_IQKPLL, RR_IQKPLL_MOD, 0x0);
+ 
+ 	rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_NBW, bkrf0);
++	if (rtw89_is_ap_fw(rtwdev))
++		rtw89_write_rf(rtwdev, path, 0x1e, BIT(19), 0x0);
+ 
+-	if (fail)
++	if (!fail)
+ 		iqk_info->nb_rxcfir[path] =
+ 			rtw89_phy_read32_mask(rtwdev, R_RXIQC + (path << 8),
+ 					      MASKDWORD) | 0x2;
+@@ -941,6 +1235,69 @@ static bool _iqk_nbrxk(struct rtw89_dev
+ 	return fail;
+ }
+ 
++static bool _txk_group_sel_ap(struct rtw89_dev *rtwdev,
++			      enum rtw89_phy_idx phy_idx, u8 path)
++{
++	static const u32 a_track_range[3] = {0x3, 0x6, 0x6};
++	static const u32 a_gain_bb[3] = {0x12, 0x0a, 0x0f};
++	static const u32 g_track_range[3] = {0x5, 0x6, 0x6};
++	static const u32 g_gain_bb[3] = {0x0e, 0x0a, 0x0e};
++	struct rtw89_iqk_info *iqk_info = &rtwdev->iqk;
++	u8 gp, gp_num = iqk_info->iqk_band[path] == RTW89_BAND_6G ? 1 : 3;
++	bool fail = false;
++
++	for (gp = 0; gp < gp_num; gp++) {
++		switch (iqk_info->iqk_band[path]) {
++		case RTW89_BAND_2G:
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR0, 0x0);
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR1,
++				       g_track_range[gp]);
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG,
++				       g_gain_bb[gp]);
++			rtw89_phy_write32_mask(rtwdev, R_KIP_IQP + (path << 8),
++					       MASKDWORD, 0x12);
++			break;
++		case RTW89_BAND_5G:
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR0, 0x0);
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR1,
++				       a_track_range[gp]);
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG,
++				       a_gain_bb[gp]);
++			rtw89_phy_write32_mask(rtwdev, R_KIP_IQP + (path << 8),
++					       MASKDWORD, 0x12);
++			break;
++		case RTW89_BAND_6G:
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR0, 0x0);
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR1, 0x3);
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, 0x12);
++			rtw89_phy_write32_mask(rtwdev, R_KIP_IQP + (path << 8),
++					       MASKDWORD, 0x12);
++			break;
++		default:
++			break;
++		}
++
++		rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8),
++				       B_CFIR_LUT_SEL, 0x1);
++		rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8),
++				       B_CFIR_LUT_SET, 0x1);
++		rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8),
++				       B_CFIR_LUT_G2, 0x0);
++		rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8),
++				       B_CFIR_LUT_GP, gp + 1);
++		rtw89_phy_write32_mask(rtwdev, 0x808c, MASKDWORD, 0x00010010);
++		rtw89_phy_write32_mask(rtwdev, R_NCTL_N1, B_NCTL_N1_CIP, 0x00);
++		fail = _iqk_one_shot(rtwdev, phy_idx, path, ID_TXK);
++		rtw89_phy_write32_mask(rtwdev, R_IQKINF,
++				       BIT(8 + gp + path * 4), fail);
++	}
++
++	iqk_info->nb_txcfir[path] = 0x40000000;
++	iqk_info->is_wb_txiqk[path] = true;
++
++	return fail;
++}
++
+ static bool _txk_group_sel(struct rtw89_dev *rtwdev,
+ 			   enum rtw89_phy_idx phy_idx, u8 path)
+ {
+@@ -1101,6 +1458,172 @@ static bool _lok_finetune_check(struct r
+ 	return is_fail1 || is_fail2;
+ }
+ 
++static void _lok_res_table(struct rtw89_dev *rtwdev, u8 path, u8 ibias)
++{
++	struct rtw89_iqk_info *iqk_info = &rtwdev->iqk;
++
++	rtw89_write_rf(rtwdev, path, 0xef, 0x00002, 0x1);
++	rtw89_write_rf(rtwdev, path, 0x30, 0x08000,
++		       iqk_info->iqk_band[path] == RTW89_BAND_2G ? 0x0 : 0x1);
++	rtw89_write_rf(rtwdev, path, 0x30, 0x00038, ibias);
++	rtw89_write_rf(rtwdev, path, 0xef, 0x00002, 0x0);
++}
++
++static bool _lok_2g_finetune_check(struct rtw89_dev *rtwdev, u8 path)
++{
++	struct rtw89_rfk_mcc_info_data *rfk_mcc = rtwdev->rfk_mcc.data;
++	struct rtw89_iqk_info *iqk_info = &rtwdev->iqk;
++	u8 idx = rfk_mcc->table_idx;
++	u32 val, core_i, core_q;
++
++	val = rtw89_read_rf(rtwdev, path, RR_TXMO, RFREG_MASK);
++	core_i = FIELD_GET(RR_TXMO_COI, val);
++	core_q = FIELD_GET(RR_TXMO_COQ, val);
++	iqk_info->lok_idac[idx][path] = val;
++	iqk_info->lok_vbuf[idx][path] = rtw89_read_rf(rtwdev, path, 0x0a, RFREG_MASK);
++
++	return core_i < 0x3 || core_i > 0x15 || core_q < 0x3 || core_q > 0x15;
++}
++
++static bool _lok_5g_finetune_check(struct rtw89_dev *rtwdev, u8 path)
++{
++	struct rtw89_rfk_mcc_info_data *rfk_mcc = rtwdev->rfk_mcc.data;
++	struct rtw89_iqk_info *iqk_info = &rtwdev->iqk;
++	u8 idx = rfk_mcc->table_idx;
++	u32 val, core_i, core_q;
++
++	val = rtw89_read_rf(rtwdev, path, 0x5c, RFREG_MASK);
++	core_i = (val & 0xfc000) >> 14;
++	core_q = (val & 0x03f00) >> 8;
++	iqk_info->lok_idac[idx][path] = val;
++	iqk_info->lok_vbuf[idx][path] = rtw89_read_rf(rtwdev, path, 0x0a, RFREG_MASK);
++
++	return core_i < 0x3 || core_i > 0x35 || core_q < 0x3 || core_q > 0x35;
++}
++
++static void _iqk_lok_shot_ap(struct rtw89_dev *rtwdev, u8 path, u32 iqsw,
++			     u32 cmd)
++{
++	u32 addr_rfc_ctl = R_UPD_CLK + (path << 13);
++
++	rtw89_phy_write32_mask(rtwdev, addr_rfc_ctl, 0x00000002, 0x1);
++	rtw89_phy_write32_mask(rtwdev, R_KIP_IQP + (path << 8),
++			       B_KIP_IQP_IQSW, iqsw);
++	rtw89_phy_write32_mask(rtwdev, R_NCTL_CFG, MASKDWORD,
++			       cmd | (1 << (4 + path)));
++	_iqk_check_cal(rtwdev, path, ID_A_FLOK_COARSE);
++	rtw89_phy_write32_mask(rtwdev, R_NCTL_N1, B_NCTL_N1_CIP, 0x00);
++	rtw89_phy_write32_mask(rtwdev, addr_rfc_ctl, 0x00000002, 0x0);
++}
++
++static bool _iqk_lok_2g_ap(struct rtw89_dev *rtwdev, u8 path)
++{
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR0, 0x0);
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR1, 0x6);
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, 0x6);
++	rtw89_phy_write32_mask(rtwdev, R_IQK_DIF4, B_IQK_DIF4_TXT, 0x021);
++	_iqk_lok_shot_ap(rtwdev, path, 0x09, 0x00000109);
++
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, 0x12);
++	_iqk_lok_shot_ap(rtwdev, path, 0x1b, 0x00000309);
++
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, 0x6);
++	_iqk_lok_shot_ap(rtwdev, path, 0x09, 0x00000209);
++
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, 0x12);
++	_iqk_lok_shot_ap(rtwdev, path, 0x1b, 0x00000309);
++
++	return false;
++}
++
++static bool _iqk_lok_5g_bygain_ap(struct rtw89_dev *rtwdev, u8 path)
++{
++	static const u32 a_track_idx[3] = {0x00, 0x04, 0x06};
++	static const u32 a_txbb_l[7] = {0x00, 0x04, 0x08, 0x0c, 0x0e, 0x10, 0x12};
++	static const u32 a_txbb_h[3] = {0x14, 0x16, 0x17};
++	u32 rf_reg08[4];
++	u32 i_dac, q_dac;
++	bool lok_fail;
++	u8 i, j;
++
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR0, 0x0);
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR1, 0x6);
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, 0x12);
++	rtw89_phy_write32_mask(rtwdev, R_IQK_DIF4, B_IQK_DIF4_TXT, 0x021);
++	_iqk_lok_shot_ap(rtwdev, path, 0x1b, 0x00000709);
++
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, 0x06);
++	_iqk_lok_shot_ap(rtwdev, path, 0x09, 0x00000509);
++
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, 0x12);
++	_iqk_lok_shot_ap(rtwdev, path, 0x1b, 0x00000309);
++	rf_reg08[0] = rtw89_read_rf(rtwdev, path, 0x08, RFREG_MASK);
++
++	i_dac = (rf_reg08[0] & 0xfc000) >> 14;
++	q_dac = (rf_reg08[0] & 0x003f0) >> 4;
++	lok_fail = i_dac < 0x2 || q_dac < 0x2 || i_dac > 0x35 || q_dac > 0x35;
++
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, 0x15);
++	_iqk_lok_shot_ap(rtwdev, path, 0x1b, 0x00000509);
++	rf_reg08[1] = rtw89_read_rf(rtwdev, path, 0x08, RFREG_MASK);
++
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR1, 0x7);
++	_iqk_lok_shot_ap(rtwdev, path, 0x1b, 0x00000509);
++	rf_reg08[3] = rtw89_read_rf(rtwdev, path, 0x08, RFREG_MASK);
++
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, 0x06);
++	_iqk_lok_shot_ap(rtwdev, path, 0x09, 0x00000509);
++	rf_reg08[2] = rtw89_read_rf(rtwdev, path, 0x08, RFREG_MASK);
++
++	rtw89_write_rf(rtwdev, path, 0x55, 0x00006, 0x3);
++	for (i = 0; i < ARRAY_SIZE(a_track_idx); i++) {
++		rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR1, a_track_idx[i]);
++		for (j = 0; j < ARRAY_SIZE(a_txbb_l); j++) {
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, a_txbb_l[j]);
++			rtw89_write_rf(rtwdev, path, 0x08, RFREG_MASK, rf_reg08[0]);
++		}
++		for (j = 0; j < ARRAY_SIZE(a_txbb_h); j++) {
++			rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, a_txbb_h[j]);
++			rtw89_write_rf(rtwdev, path, 0x08, RFREG_MASK, rf_reg08[1]);
++		}
++	}
++	rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_GR1, 0x7);
++	for (j = 0; j < ARRAY_SIZE(a_txbb_l); j++) {
++		rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, a_txbb_l[j]);
++		rtw89_write_rf(rtwdev, path, 0x08, RFREG_MASK, rf_reg08[2]);
++	}
++	for (j = 0; j < ARRAY_SIZE(a_txbb_h); j++) {
++		rtw89_write_rf(rtwdev, path, RR_TXIG, RR_TXIG_TG, a_txbb_h[j]);
++		rtw89_write_rf(rtwdev, path, 0x08, RFREG_MASK, rf_reg08[3]);
++	}
++
++	return lok_fail;
++}
++
++static bool _iqk_lok_ap(struct rtw89_dev *rtwdev, u8 path)
++{
++	struct rtw89_iqk_info *iqk_info = &rtwdev->iqk;
++	bool fail1 = false, fail2 = false;
++
++	switch (iqk_info->iqk_band[path]) {
++	case RTW89_BAND_2G:
++		fail1 = _iqk_lok_2g_ap(rtwdev, path);
++		fail2 = _lok_2g_finetune_check(rtwdev, path);
++		break;
++	case RTW89_BAND_5G:
++	case RTW89_BAND_6G:
++		fail1 = _iqk_lok_5g_bygain_ap(rtwdev, path);
++		fail2 = _lok_5g_finetune_check(rtwdev, path);
++		break;
++	default:
++		break;
++	}
++
++	rtw89_write_rf(rtwdev, path, RR_LUTWE, RR_LUTWE_LOK, 0x0);
++
++	return fail1 || fail2;
++}
++
+ static bool _iqk_lok(struct rtw89_dev *rtwdev,
+ 		     enum rtw89_phy_idx phy_idx, u8 path)
+ {
+@@ -1305,6 +1828,55 @@ static void _iqk_by_path(struct rtw89_de
+ {
+ 	struct rtw89_iqk_info *iqk_info = &rtwdev->iqk;
+ 
++	if (rtw89_is_ap_fw(rtwdev)) {
++		static const u8 g_res[2] = {2, 6};
++		static const u8 a_res[2] = {3, 7};
++		bool nbiqk_en = iqk_info->is_nbiqk;
++		u8 thermal = _read_thermal(rtwdev, path);
++		u8 i;
++
++		if (thermal < 0x14)
++			iqk_info->is_nbiqk = true;
++
++		for (i = 0; i < 2; i++) {
++			u8 ibias = iqk_info->iqk_band[path] == RTW89_BAND_2G ?
++				   g_res[i] : a_res[i];
++
++			_lok_res_table(rtwdev, path, ibias);
++			_iqk_txk_setting(rtwdev, path);
++			iqk_info->lok_fail[path] = _iqk_lok_ap(rtwdev, path);
++			if (!iqk_info->lok_fail[path])
++				break;
++		}
++
++		if (iqk_info->is_nbiqk)
++			iqk_info->iqk_tx_fail[0][path] = _iqk_nbtxk(rtwdev, phy_idx, path);
++		else
++			iqk_info->iqk_tx_fail[0][path] = _txk_group_sel_ap(rtwdev, phy_idx, path);
++
++		_iqk_rxk_setting(rtwdev, path);
++		if (iqk_info->is_nbiqk)
++			iqk_info->iqk_rx_fail[0][path] = _iqk_nbrxk(rtwdev, phy_idx, path);
++		else
++			iqk_info->iqk_rx_fail[0][path] = _rxk_group_sel_ap(rtwdev, phy_idx, path);
++
++		_iqk_info_iqk(rtwdev, phy_idx, path);
++
++		if (iqk_info->is_nbiqk) {
++			rtw89_phy_write32_mask(rtwdev, R_TXIQC + (path << 8),
++					       MASKDWORD, iqk_info->nb_txcfir[path]);
++			rtw89_phy_write32_mask(rtwdev, R_RXIQC + (path << 8),
++					       MASKDWORD, iqk_info->nb_rxcfir[path]);
++		} else {
++			rtw89_phy_write32_mask(rtwdev, R_TXIQC + (path << 8),
++					       MASKDWORD, 0x40000000);
++			rtw89_phy_write32_mask(rtwdev, R_RXIQC + (path << 8),
++					       MASKDWORD, 0x40000000);
++		}
++		iqk_info->is_nbiqk = nbiqk_en;
++		return;
++	}
++
+ 	_iqk_txk_setting(rtwdev, path);
+ 	iqk_info->lok_fail[path] = _iqk_lok(rtwdev, phy_idx, path);
+ 
+@@ -1355,7 +1927,9 @@ static void _iqk_get_ch_info(struct rtw8
+ 	else
+ 		iqk_info->syn1to2 = 0x3;
+ 
+-	rtw89_phy_write32_mask(rtwdev, R_IQKINF, B_IQKINF_VER, RTW8852C_IQK_VER);
++	rtw89_phy_write32_mask(rtwdev, R_IQKINF, B_IQKINF_VER,
++			       rtw89_is_ap_fw(rtwdev) ? RTW8852C_AP_IQK_VER :
++							RTW8852C_IQK_VER);
+ 	rtw89_phy_write32_mask(rtwdev, R_IQKCH, B_IQKCH_BAND << (path * 16),
+ 			       iqk_info->iqk_band[path]);
+ 	rtw89_phy_write32_mask(rtwdev, R_IQKCH, B_IQKCH_BW << (path * 16),
+@@ -1363,7 +1937,9 @@ static void _iqk_get_ch_info(struct rtw8
+ 	rtw89_phy_write32_mask(rtwdev, R_IQKCH, B_IQKCH_CH << (path * 16),
+ 			       iqk_info->iqk_ch[path]);
+ 
+-	rtw89_phy_write32_mask(rtwdev, R_IQKINF2, B_IQKINF2_NCTLV, RTW8852C_NCTL_VER);
++	rtw89_phy_write32_mask(rtwdev, R_IQKINF2, B_IQKINF2_NCTLV,
++			       rtw89_is_ap_fw(rtwdev) ? RTW8852C_AP_NCTL_VER :
++							RTW8852C_NCTL_VER);
+ }
+ 
+ static void _iqk_start_iqk(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy_idx,
+@@ -1377,10 +1953,12 @@ static void _iqk_restore(struct rtw89_de
+ 	struct rtw89_iqk_info *iqk_info = &rtwdev->iqk;
+ 	bool fail;
+ 
+-	rtw89_phy_write32_mask(rtwdev, R_TXIQC + (path << 8), MASKDWORD,
+-			       iqk_info->nb_txcfir[path]);
+-	rtw89_phy_write32_mask(rtwdev, R_RXIQC + (path << 8), MASKDWORD,
+-			       iqk_info->nb_rxcfir[path]);
++	if (!rtw89_is_ap_fw(rtwdev)) {
++		rtw89_phy_write32_mask(rtwdev, R_TXIQC + (path << 8), MASKDWORD,
++				       iqk_info->nb_txcfir[path]);
++		rtw89_phy_write32_mask(rtwdev, R_RXIQC + (path << 8), MASKDWORD,
++				       iqk_info->nb_rxcfir[path]);
++	}
+ 	rtw89_phy_write32_mask(rtwdev, R_NCTL_CFG, MASKDWORD,
+ 			       0x00001219 + (path << 4));
+ 	fsleep(200);
+@@ -1409,11 +1987,19 @@ static void _iqk_afebb_restore(struct rt
+ static void _iqk_preset(struct rtw89_dev *rtwdev, u8 path)
+ {
+ 	struct rtw89_rfk_mcc_info_data *rfk_mcc = rtwdev->rfk_mcc.data;
+-	u8 idx = 0;
++	struct rtw89_iqk_info *iqk_info = &rtwdev->iqk;
++	u8 idx = rfk_mcc->table_idx;
+ 
+-	idx = rfk_mcc->table_idx;
++	if (rtw89_is_ap_fw(rtwdev)) {
++		rtw89_write_rf(rtwdev, path, 0x55, BIT(0), 0x1);
++		rtw89_write_rf(rtwdev, path, RR_CFGCH, BIT(19), idx);
++	}
+ 	rtw89_phy_write32_mask(rtwdev, R_COEF_SEL + (path << 8), B_COEF_SEL_IQC, idx);
+ 	rtw89_phy_write32_mask(rtwdev, R_CFIR_LUT + (path << 8), B_CFIR_LUT_G3, idx);
++	if (rtw89_is_ap_fw(rtwdev))
++		rtw89_phy_write32_mask(rtwdev, 0x810c + (path << 8), MASKDWORD,
++				       iqk_info->iqk_band[path] == RTW89_BAND_6G ?
++				       0x11111111 : 0x33112211);
+ 	rtw89_write_rf(rtwdev, path, RR_RSV1, RR_RSV1_RST, 0x0);
+ 	rtw89_phy_write32_mask(rtwdev, R_NCTL_RPT, MASKDWORD, 0x00000080);
+ 	rtw89_phy_write32_mask(rtwdev, R_KIP_SYSCFG, MASKDWORD, 0x81ff010a);
+@@ -1523,8 +2109,8 @@ static void _doiqk(struct rtw89_dev *rtw
+ 		   enum rtw89_chanctx_idx chanctx_idx)
+ {
+ 	struct rtw89_iqk_info *iqk_info = &rtwdev->iqk;
+-	u32 backup_bb_val[BACKUP_BB_REGS_NR];
+-	u32 backup_rf_val[RTW8852C_IQK_SS][BACKUP_RF_REGS_NR];
++	u32 backup_bb_val[MAX_BACKUP_BB_REGS_NR];
++	u32 backup_rf_val[MAX_BACKUP_RF_REGS_NR];
+ 	u8 phy_map = rtw89_btc_phymap(rtwdev, phy_idx, RF_AB, chanctx_idx);
+ 
+ 	rtw89_btc_ntfy_wl_rfk(rtwdev, phy_map, BTC_WRFKT_IQK, BTC_WRFK_ONESHOT_START);
+@@ -1532,19 +2118,20 @@ static void _doiqk(struct rtw89_dev *rtw
+ 	rtw89_debug(rtwdev, RTW89_DBG_RFK,
+ 		    "[IQK]==========IQK start!!!!!==========\n");
+ 	iqk_info->iqk_times++;
+-	iqk_info->version = RTW8852C_IQK_VER;
++	iqk_info->version = rtw89_is_ap_fw(rtwdev) ? RTW8852C_AP_IQK_VER :
++						     RTW8852C_IQK_VER;
+ 
+ 	rtw89_debug(rtwdev, RTW89_DBG_RFK, "[IQK]Test Ver 0x%x\n", iqk_info->version);
+ 	_iqk_get_ch_info(rtwdev, phy_idx, path, chanctx_idx);
+ 	_rfk_backup_bb_reg(rtwdev, backup_bb_val);
+-	_rfk_backup_rf_reg(rtwdev, backup_rf_val[path], path);
++	_rfk_backup_rf_reg(rtwdev, backup_rf_val, path);
+ 	_iqk_macbb_setting(rtwdev, phy_idx, path);
+ 	_iqk_preset(rtwdev, path);
+ 	_iqk_start_iqk(rtwdev, phy_idx, path);
+ 	_iqk_restore(rtwdev, path);
+ 	_iqk_afebb_restore(rtwdev, phy_idx, path);
+ 	_rfk_restore_bb_reg(rtwdev, backup_bb_val);
+-	_rfk_restore_rf_reg(rtwdev, backup_rf_val[path], path);
++	_rfk_restore_rf_reg(rtwdev, backup_rf_val, path);
+ 	rtw89_btc_ntfy_wl_rfk(rtwdev, phy_map, BTC_WRFKT_IQK, BTC_WRFK_ONESHOT_STOP);
+ }
+ 
+@@ -1652,13 +2239,13 @@ static void _rx_dck_fix_if_need(struct r
+ 		return;
+ 	}
+ 
+-	if (abs(val_i_bs - val_i) > th) {
++	if (abs(val_i_bs - val_i) >= th) {
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK,
+ 			    "[RX_DCK] val_i over TH (0x%x / 0x%x)\n", val_i_bs, val_i);
+ 		val_i = val_i_bs;
+ 	}
+ 
+-	if (abs(val_q_bs - val_q) > th) {
++	if (abs(val_q_bs - val_q) >= th) {
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK,
+ 			    "[RX_DCK] val_q over TH (0x%x / 0x%x)\n", val_q_bs, val_q);
+ 		val_q = val_q_bs;
+@@ -2781,6 +3368,8 @@ static bool _dpk_bypass_check(struct rtw
+ 	} else if (fem->epa_6g && band == RTW89_BAND_6G) {
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK, "[DPK] Skip DPK due to 6G_ext_PA exist!!\n");
+ 		return true;
++	} else if (rtw8852c_rfk_ap_efem(rtwdev)) {
++		return true;
+ 	}
+ 
+ 	return false;
+@@ -2906,7 +3495,10 @@ static void _tssi_set_sys(struct rtw89_d
+ 	enum rtw89_band band = chan->band_type;
+ 	u32 clk = 0x0;
+ 
+-	rtw89_rfk_parser(rtwdev, &rtw8852c_tssi_sys_defs_tbl);
++	if (rtw8852c_rfk_ap_efem(rtwdev))
++		rtw89_rfk_parser(rtwdev, &rtw8852c_tssi_sys_efem_defs_tbl);
++	else
++		rtw89_rfk_parser(rtwdev, &rtw8852c_tssi_sys_defs_tbl);
+ 
+ 	switch (bw) {
+ 	case RTW89_CHANNEL_WIDTH_80:
+@@ -2938,9 +3530,14 @@ static void _tssi_set_sys(struct rtw89_d
+ static void _tssi_ini_txpwr_ctrl_bb(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy,
+ 				    enum rtw89_rf_path path)
+ {
+-	rtw89_rfk_parser_by_cond(rtwdev, path == RF_PATH_A,
+-				 &rtw8852c_tssi_txpwr_ctrl_bb_defs_a_tbl,
+-				 &rtw8852c_tssi_txpwr_ctrl_bb_defs_b_tbl);
++	if (rtw8852c_rfk_ap_efem(rtwdev))
++		rtw89_rfk_parser_by_cond(rtwdev, path == RF_PATH_A,
++					 &rtw8852c_tssi_txpwr_ctrl_bb_efem_defs_a_tbl,
++					 &rtw8852c_tssi_txpwr_ctrl_bb_efem_defs_b_tbl);
++	else
++		rtw89_rfk_parser_by_cond(rtwdev, path == RF_PATH_A,
++					 &rtw8852c_tssi_txpwr_ctrl_bb_defs_a_tbl,
++					 &rtw8852c_tssi_txpwr_ctrl_bb_defs_b_tbl);
+ }
+ 
+ static void _tssi_ini_txpwr_ctrl_bb_he_tb(struct rtw89_dev *rtwdev,
+@@ -2956,16 +3553,19 @@ static void _tssi_set_dck(struct rtw89_d
+ 			  enum rtw89_rf_path path, const struct rtw89_chan *chan)
+ {
+ 	enum rtw89_band band = chan->band_type;
++	bool efem = rtw8852c_rfk_ap_efem(rtwdev);
+ 
+ 	if (path == RF_PATH_A) {
+ 		rtw89_rfk_parser(rtwdev, &rtw8852c_tssi_dck_defs_a_tbl);
+ 		rtw89_rfk_parser_by_cond(rtwdev, band == RTW89_BAND_2G,
+ 					 &rtw8852c_tssi_dck_defs_2g_a_tbl,
++					 efem ? &rtw8852c_tssi_dck_efem_defs_5g_a_tbl :
+ 					 &rtw8852c_tssi_dck_defs_5g_a_tbl);
+ 	} else {
+ 		rtw89_rfk_parser(rtwdev, &rtw8852c_tssi_dck_defs_b_tbl);
+ 		rtw89_rfk_parser_by_cond(rtwdev, band == RTW89_BAND_2G,
+ 					 &rtw8852c_tssi_dck_defs_2g_b_tbl,
++					 efem ? &rtw8852c_tssi_dck_efem_defs_5g_b_tbl :
+ 					 &rtw8852c_tssi_dck_defs_5g_b_tbl);
+ 	}
+ }
+@@ -2993,6 +3593,9 @@ static void _tssi_set_tmeter_tbl(struct
+ 	__val;						\
+ })
+ 	struct rtw89_fw_txpwr_track_cfg *trk = rtwdev->fw.elm_info.txpwr_trk;
++	const struct rtw89_phy_rfe_table_set *set = rtw89_phy_find_rfe_tables(rtwdev);
++	const struct rtw89_txpwr_track_cfg *trk_cfg =
++		(set && set->trk_cfg) ? set->trk_cfg : &rtw89_8852c_trk_cfg;
+ 	struct rtw89_tssi_info *tssi_info = &rtwdev->tssi;
+ 	u8 ch = chan->channel;
+ 	u8 subband = chan->subband_type;
+@@ -3009,87 +3612,87 @@ static void _tssi_set_tmeter_tbl(struct
+ 	default:
+ 	case RTW89_CH_2G:
+ 		thm_up_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_2GA_P][0] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_2ga_p;
++				 trk_cfg->delta_swingidx_2ga_p;
+ 		thm_down_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_2GA_N][0] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_2ga_n;
++				   trk_cfg->delta_swingidx_2ga_n;
+ 		thm_up_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_2GB_P][0] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_2gb_p;
++				 trk_cfg->delta_swingidx_2gb_p;
+ 		thm_down_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_2GB_N][0] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_2gb_n;
++				   trk_cfg->delta_swingidx_2gb_n;
+ 		break;
+ 	case RTW89_CH_5G_BAND_1:
+ 		thm_up_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GA_P][0] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_5ga_p[0];
++				 trk_cfg->delta_swingidx_5ga_p[0];
+ 		thm_down_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GA_N][0] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_5ga_n[0];
++				   trk_cfg->delta_swingidx_5ga_n[0];
+ 		thm_up_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GB_P][0] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_5gb_p[0];
++				 trk_cfg->delta_swingidx_5gb_p[0];
+ 		thm_down_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GB_N][0] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_5gb_n[0];
++				   trk_cfg->delta_swingidx_5gb_n[0];
+ 		break;
+ 	case RTW89_CH_5G_BAND_3:
+ 		thm_up_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GA_P][1] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_5ga_p[1];
++				 trk_cfg->delta_swingidx_5ga_p[1];
+ 		thm_down_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GA_N][1] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_5ga_n[1];
++				   trk_cfg->delta_swingidx_5ga_n[1];
+ 		thm_up_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GB_P][1] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_5gb_p[1];
++				 trk_cfg->delta_swingidx_5gb_p[1];
+ 		thm_down_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GB_N][1] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_5gb_n[1];
++				   trk_cfg->delta_swingidx_5gb_n[1];
+ 		break;
+ 	case RTW89_CH_5G_BAND_4:
+ 		thm_up_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GA_P][2] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_5ga_p[2];
++				 trk_cfg->delta_swingidx_5ga_p[2];
+ 		thm_down_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GA_N][2] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_5ga_n[2];
++				   trk_cfg->delta_swingidx_5ga_n[2];
+ 		thm_up_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GB_P][2] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_5gb_p[2];
++				 trk_cfg->delta_swingidx_5gb_p[2];
+ 		thm_down_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_5GB_N][2] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_5gb_n[2];
++				   trk_cfg->delta_swingidx_5gb_n[2];
+ 		break;
+ 	case RTW89_CH_6G_BAND_IDX0:
+ 	case RTW89_CH_6G_BAND_IDX1:
+ 		thm_up_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GA_P][0] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_6ga_p[0];
++				 trk_cfg->delta_swingidx_6ga_p[0];
+ 		thm_down_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GA_N][0] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_6ga_n[0];
++				   trk_cfg->delta_swingidx_6ga_n[0];
+ 		thm_up_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GB_P][0] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_6gb_p[0];
++				 trk_cfg->delta_swingidx_6gb_p[0];
+ 		thm_down_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GB_N][0] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_6gb_n[0];
++				   trk_cfg->delta_swingidx_6gb_n[0];
+ 		break;
+ 	case RTW89_CH_6G_BAND_IDX2:
+ 	case RTW89_CH_6G_BAND_IDX3:
+ 		thm_up_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GA_P][1] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_6ga_p[1];
++				 trk_cfg->delta_swingidx_6ga_p[1];
+ 		thm_down_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GA_N][1] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_6ga_n[1];
++				   trk_cfg->delta_swingidx_6ga_n[1];
+ 		thm_up_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GB_P][1] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_6gb_p[1];
++				 trk_cfg->delta_swingidx_6gb_p[1];
+ 		thm_down_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GB_N][1] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_6gb_n[1];
++				   trk_cfg->delta_swingidx_6gb_n[1];
+ 		break;
+ 	case RTW89_CH_6G_BAND_IDX4:
+ 	case RTW89_CH_6G_BAND_IDX5:
+ 		thm_up_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GA_P][2] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_6ga_p[2];
++				 trk_cfg->delta_swingidx_6ga_p[2];
+ 		thm_down_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GA_N][2] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_6ga_n[2];
++				   trk_cfg->delta_swingidx_6ga_n[2];
+ 		thm_up_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GB_P][2] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_6gb_p[2];
++				 trk_cfg->delta_swingidx_6gb_p[2];
+ 		thm_down_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GB_N][2] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_6gb_n[2];
++				   trk_cfg->delta_swingidx_6gb_n[2];
+ 		break;
+ 	case RTW89_CH_6G_BAND_IDX6:
+ 	case RTW89_CH_6G_BAND_IDX7:
+ 		thm_up_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GA_P][3] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_6ga_p[3];
++				 trk_cfg->delta_swingidx_6ga_p[3];
+ 		thm_down_a = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GA_N][3] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_6ga_n[3];
++				   trk_cfg->delta_swingidx_6ga_n[3];
+ 		thm_up_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GB_P][3] :
+-				 rtw89_8852c_trk_cfg.delta_swingidx_6gb_p[3];
++				 trk_cfg->delta_swingidx_6gb_p[3];
+ 		thm_down_b = trk ? trk->delta[RTW89_FW_TXPWR_TRK_TYPE_6GB_N][3] :
+-				   rtw89_8852c_trk_cfg.delta_swingidx_6gb_n[3];
++				   trk_cfg->delta_swingidx_6gb_n[3];
+ 		break;
+ 	}
+ 
+@@ -3205,10 +3808,28 @@ static void _tssi_slope_cal_org(struct r
+ 		rtw89_rfk_parser_by_cond(rtwdev, band == RTW89_BAND_2G,
+ 					 &rtw8852c_tssi_slope_cal_org_defs_2g_a_tbl,
+ 					 &rtw8852c_tssi_slope_cal_org_defs_5g_a_tbl);
++		if (band != RTW89_BAND_2G && rtw8852c_rfk_ap_efem(rtwdev)) {
++			if (!rtw89_factory_has_tssi_slope_5g(rtwdev)) {
++				rtw89_phy_write32_mask(rtwdev, 0x5624, 0x0000ff00, 0x8);
++				rtw89_phy_write32_mask(rtwdev, 0x5610, 0x0003fe00, 0x8);
++				rtw89_phy_write32_mask(rtwdev, 0x581c, BIT(20), 0x0);
++			} else {
++				rtw89_phy_write32_mask(rtwdev, 0x581c, BIT(20), 0x1);
++			}
++		}
+ 	} else {
+ 		rtw89_rfk_parser_by_cond(rtwdev, band == RTW89_BAND_2G,
+ 					 &rtw8852c_tssi_slope_cal_org_defs_2g_b_tbl,
+ 					 &rtw8852c_tssi_slope_cal_org_defs_5g_b_tbl);
++		if (band != RTW89_BAND_2G && rtw8852c_rfk_ap_efem(rtwdev)) {
++			if (!rtw89_factory_has_tssi_slope_5g(rtwdev)) {
++				rtw89_phy_write32_mask(rtwdev, 0x7624, 0x0000ff00, 0x8);
++				rtw89_phy_write32_mask(rtwdev, 0x7610, 0x0003fe00, 0x8);
++				rtw89_phy_write32_mask(rtwdev, 0x781c, BIT(20), 0x0);
++			} else {
++				rtw89_phy_write32_mask(rtwdev, 0x781c, BIT(20), 0x1);
++			}
++		}
+ 	}
+ }
+ 
+@@ -3219,6 +3840,13 @@ static void _tssi_set_aligk_default(stru
+ 	enum rtw89_band band = chan->band_type;
+ 	const struct rtw89_rfk_tbl *tbl;
+ 
++	if (rtw8852c_rfk_ap_efem(rtwdev)) {
++		rtw89_rfk_parser_by_cond(rtwdev, path == RF_PATH_A,
++					 &rtw8852c_tssi_set_aligk_default_efem_defs_a_tbl,
++					 &rtw8852c_tssi_set_aligk_default_efem_defs_b_tbl);
++		return;
++	}
++
+ 	if (path == RF_PATH_A) {
+ 		if (band == RTW89_BAND_2G)
+ 			tbl = &rtw8852c_tssi_set_aligk_default_defs_2g_a_tbl;
+@@ -3241,6 +3869,20 @@ static void _tssi_set_aligk_default(stru
+ static void _tssi_set_slope(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy,
+ 			    enum rtw89_rf_path path)
+ {
++	if (rtw8852c_rfk_ap_efem(rtwdev)) {
++		u8 rfe_type = rtwdev->efuse.rfe_type;
++
++		if (rfe_type == 51 || rfe_type == 53 ||
++		    rfe_type == 61 || rfe_type == 63)
++			rtw89_phy_write32_mask(rtwdev,
++					       path == RF_PATH_A ? 0x5820 : 0x7820,
++					       BIT(30), 0x1);
++		rtw89_rfk_parser_by_cond(rtwdev, path == RF_PATH_A,
++					 &rtw8852c_tssi_slope_efem_defs_a_tbl,
++					 &rtw8852c_tssi_slope_efem_defs_b_tbl);
++		return;
++	}
++
+ 	rtw89_rfk_parser_by_cond(rtwdev, path == RF_PATH_A,
+ 				 &rtw8852c_tssi_slope_defs_a_tbl,
+ 				 &rtw8852c_tssi_slope_defs_b_tbl);
+@@ -3269,6 +3911,10 @@ static void _tssi_set_txagc_offset_mv_av
+ 	rtw89_rfk_parser_by_cond(rtwdev, path == RF_PATH_A,
+ 				 &rtw8852c_tssi_txagc_ofst_mv_avg_defs_a_tbl,
+ 				 &rtw8852c_tssi_txagc_ofst_mv_avg_defs_b_tbl);
++	if (rtw8852c_rfk_ap_efem(rtwdev))
++		rtw89_phy_write32_mask(rtwdev,
++				       path == RF_PATH_A ? 0x58e8 : 0x78e8,
++				       0x0000003f, 0x04);
+ }
+ 
+ static void _tssi_enable(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy)
+@@ -3754,10 +4400,12 @@ static void _tssi_set_efuse_to_de(struct
+ 				  enum rtw89_phy_idx phy, const struct rtw89_chan *chan)
+ {
+ 	struct rtw89_tssi_info *tssi_info = &rtwdev->tssi;
++	bool efem = rtw8852c_rfk_ap_efem(rtwdev);
+ 	u8 ch = chan->channel;
+ 	u8 gidx;
+ 	s8 ofdm_de;
+ 	s8 trim_de;
++	s8 adc_wa[3] = {};
+ 	s32 val;
+ 	u32 i, path = RF_PATH_A, path_max = RF_PATH_NUM_8852C;
+ 
+@@ -3774,6 +4422,14 @@ static void _tssi_set_efuse_to_de(struct
+ 		}
+ 	}
+ 
++	if (efem && chan->band_width == RTW89_CHANNEL_WIDTH_160) {
++		u32 wa = rtw89_phy_read32(rtwdev, 0x1a8);
++
++		adc_wa[0] = (s8)(wa & 0xff);
++		adc_wa[1] = (s8)((wa >> 8) & 0xff);
++		adc_wa[2] = (s8)((wa >> 16) & 0xff);
++	}
++
+ 	for (i = path; i < path_max; i++) {
+ 		gidx = _tssi_get_cck_group(rtwdev, ch);
+ 		trim_de = _tssi_get_ofdm_trim_de(rtwdev, phy, i, chan);
+@@ -3800,12 +4456,30 @@ static void _tssi_set_efuse_to_de(struct
+ 			    "[TSSI][TRIM]: path=%d mcs=0x%x trim=0x%x\n",
+ 			    i, ofdm_de, trim_de);
+ 
+-		rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_20m[i], _TSSI_DE_MASK, val);
+-		rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_40m[i], _TSSI_DE_MASK, val);
+-		rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_80m[i], _TSSI_DE_MASK, val);
+-		rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_80m_80m[i], _TSSI_DE_MASK, val);
+-		rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_5m[i], _TSSI_DE_MASK, val);
+-		rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_10m[i], _TSSI_DE_MASK, val);
++		if (efem && chan->band_type == RTW89_BAND_5G) {
++			u32 og = _tssi_get_ofdm_group(rtwdev, ch);
++			bool interp = IS_TSSI_EXTRA_GROUP(og);
++			u8 g1 = interp ? TSSI_EXTRA_GET_GROUP_IDX1(og) : og;
++			u8 g2 = interp ? TSSI_EXTRA_GET_GROUP_IDX2(og) : og;
++			s32 v20 = val + rtw89_factory_get_tssi_bw_diff(rtwdev, i, 0, g1, g2, interp) + adc_wa[0];
++			s32 v40 = val + rtw89_factory_get_tssi_bw_diff(rtwdev, i, 1, g1, g2, interp) + adc_wa[1];
++			s32 v80 = val + rtw89_factory_get_tssi_bw_diff(rtwdev, i, 2, g1, g2, interp) + adc_wa[2];
++			s32 v160 = val + rtw89_factory_get_tssi_bw_diff(rtwdev, i, 3, g1, g2, interp);
++
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_20m[i], _TSSI_DE_MASK, v20);
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_5m[i], _TSSI_DE_MASK, v20);
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_10m[i], _TSSI_DE_MASK, v20);
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_40m[i], _TSSI_DE_MASK, v40);
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_80m[i], _TSSI_DE_MASK, v80);
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_80m_80m[i], _TSSI_DE_MASK, v160);
++		} else {
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_20m[i], _TSSI_DE_MASK, val);
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_40m[i], _TSSI_DE_MASK, val);
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_80m[i], _TSSI_DE_MASK, val);
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_80m_80m[i], _TSSI_DE_MASK, val);
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_5m[i], _TSSI_DE_MASK, val);
++			rtw89_phy_write32_mask(rtwdev, _tssi_de_mcs_10m[i], _TSSI_DE_MASK, val);
++		}
+ 
+ 		rtw89_debug(rtwdev, RTW89_DBG_TSSI,
+ 			    "[TSSI] Set TSSI MCS DE 0x%x[21:12]=0x%x\n",
+@@ -3815,12 +4489,72 @@ static void _tssi_set_efuse_to_de(struct
+ 	}
+ }
+ 
++static void _tssi_set_efuse_to_slope(struct rtw89_dev *rtwdev,
++				     enum rtw89_phy_idx phy,
++				     const struct rtw89_chan *chan)
++{
++	u32 i, path = RF_PATH_A, path_max = RF_PATH_NUM_8852C;
++	u8 ch = chan->channel;
++	u32 cck_g, og;
++	bool interp;
++	u8 g1, g2;
++
++	if (!rtw89_factory_has_tssi_slope_5g(rtwdev))
++		return;
++
++	if (rtwdev->dbcc_en) {
++		if (phy == RTW89_PHY_0) {
++			path = RF_PATH_A;
++			path_max = RF_PATH_B;
++		} else {
++			path = RF_PATH_B;
++			path_max = RF_PATH_NUM_8852C;
++		}
++	}
++
++	cck_g = _tssi_get_cck_group(rtwdev, ch);
++	og = _tssi_get_ofdm_group(rtwdev, ch);
++	interp = IS_TSSI_EXTRA_GROUP(og);
++	g1 = interp ? TSSI_EXTRA_GET_GROUP_IDX1(og) : og;
++	g2 = interp ? TSSI_EXTRA_GET_GROUP_IDX2(og) : og;
++
++	for (i = path; i < path_max; i++) {
++		u32 ofst = i << 13;
++		s8 gain_diff, cw_diff;
++
++		rtw89_factory_get_tssi_slope(rtwdev, i, cck_g, cck_g, false,
++					     true, &gain_diff, &cw_diff);
++		rtw89_phy_write32_mask(rtwdev, 0x562c + ofst, 0x0000ff00,
++				       (u32)gain_diff & 0xff);
++		rtw89_phy_write32_mask(rtwdev, 0x561c + ofst, 0x000001ff,
++				       (u32)cw_diff & 0x1ff);
++
++		rtw89_factory_get_tssi_slope(rtwdev, i, g1, g2, interp,
++					     false, &gain_diff, &cw_diff);
++		rtw89_phy_write32_mask(rtwdev, 0x5624 + ofst, 0x0000ff00,
++				       (u32)gain_diff & 0xff);
++		rtw89_phy_write32_mask(rtwdev, 0x5610 + ofst, 0x0003fe00,
++				       (u32)cw_diff & 0x1ff);
++	}
++}
++
+ static void rtw8852c_tssi_cont_en(struct rtw89_dev *rtwdev, bool en,
+ 				  enum rtw89_rf_path path, const struct rtw89_chan *chan)
+ {
+ 	static const u32 tssi_trk[2] = {0x5818, 0x7818};
+ 	static const u32 tssi_en[2] = {0x5820, 0x7820};
+ 
++	if (rtw89_is_ap_fw(rtwdev)) {
++		rtw89_phy_write32_mask(rtwdev, tssi_trk[path], BIT(30), en ? 0x0 : 0x1);
++		if (en && rtwdev->is_tssi_mode[path]) {
++			if (rtwdev->dbcc_en && path == RF_PATH_B)
++				_tssi_set_efuse_to_de(rtwdev, RTW89_PHY_1, chan);
++			else
++				_tssi_set_efuse_to_de(rtwdev, RTW89_PHY_0, chan);
++		}
++		return;
++	}
++
+ 	if (en) {
+ 		rtw89_phy_write32_mask(rtwdev, tssi_trk[path], BIT(30), 0x0);
+ 		rtw89_phy_write32_mask(rtwdev, tssi_en[path], BIT(31), 0x0);
+@@ -3851,6 +4585,7 @@ void rtw8852c_tssi_cont_en_phyidx(struct
+ static void _bw_setting(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
+ 			enum rtw89_bandwidth bw, bool is_dav)
+ {
++	bool ap_fw = rtw89_is_ap_fw(rtwdev);
+ 	u32 rf_reg18;
+ 	u32 reg_reg18_addr;
+ 
+@@ -3868,23 +4603,31 @@ static void _bw_setting(struct rtw89_dev
+ 	case RTW89_CHANNEL_WIDTH_10:
+ 	case RTW89_CHANNEL_WIDTH_20:
+ 		rf_reg18 |= FIELD_PREP(RR_CFGCH_BW, CFGCH_BW_20M);
+-		rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW0 | (path << 8), B_P0_CFCH_BW0, 0x3);
+-		rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW1 | (path << 8), B_P0_CFCH_BW1, 0xf);
++		if (!ap_fw) {
++			rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW0 | (path << 8), B_P0_CFCH_BW0, 0x3);
++			rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW1 | (path << 8), B_P0_CFCH_BW1, 0xf);
++		}
+ 		break;
+ 	case RTW89_CHANNEL_WIDTH_40:
+ 		rf_reg18 |= FIELD_PREP(RR_CFGCH_BW, CFGCH_BW_40M);
+-		rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW0 | (path << 8), B_P0_CFCH_BW0, 0x3);
+-		rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW1 | (path << 8), B_P0_CFCH_BW1, 0xf);
++		if (!ap_fw) {
++			rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW0 | (path << 8), B_P0_CFCH_BW0, 0x3);
++			rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW1 | (path << 8), B_P0_CFCH_BW1, 0xf);
++		}
+ 		break;
+ 	case RTW89_CHANNEL_WIDTH_80:
+ 		rf_reg18 |= FIELD_PREP(RR_CFGCH_BW, CFGCH_BW_80M);
+-		rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW0 | (path << 8), B_P0_CFCH_BW0, 0x2);
+-		rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW1 | (path << 8), B_P0_CFCH_BW1, 0xd);
++		if (!ap_fw) {
++			rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW0 | (path << 8), B_P0_CFCH_BW0, 0x2);
++			rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW1 | (path << 8), B_P0_CFCH_BW1, 0xd);
++		}
+ 		break;
+ 	case RTW89_CHANNEL_WIDTH_160:
+ 		rf_reg18 |= FIELD_PREP(RR_CFGCH_BW, CFGCH_BW_160M);
+-		rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW0 | (path << 8), B_P0_CFCH_BW0, 0x1);
+-		rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW1 | (path << 8), B_P0_CFCH_BW1, 0xb);
++		if (!ap_fw) {
++			rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW0 | (path << 8), B_P0_CFCH_BW0, 0x1);
++			rtw89_phy_write32_mask(rtwdev, R_P0_CFCH_BW1 | (path << 8), B_P0_CFCH_BW1, 0xb);
++		}
+ 		break;
+ 	default:
+ 		break;
+@@ -4046,28 +4789,73 @@ static void _lck_keep_thermal(struct rtw
+ 	int path;
+ 
+ 	for (path = 0; path < rtwdev->chip->rf_path_num; path++) {
+-		lck->thermal[path] =
++		lck->thermal[path] = rtw89_is_ap_fw(rtwdev) ?
++			_read_thermal(rtwdev, path) :
+ 			ewma_thermal_read(&rtwdev->phystat.avg_thermal[path]);
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK_TRACK,
+ 			    "[LCK] path=%d thermal=0x%x", path, lck->thermal[path]);
+ 	}
+ }
+ 
++static void _set_ch_lck(struct rtw89_dev *rtwdev, u8 path, u32 val)
++{
++	u32 reg;
++	int ret;
++
++	rtw89_write_rf(rtwdev, path, RR_LCK_TRG, RR_LCK_TRGSEL, 0x1);
++	rtw89_write_rf(rtwdev, path, RR_CFGCH, RFREG_MASK, val);
++	rtw89_write_rf(rtwdev, path, RR_LCK_TRG, RR_LCK_TRGSEL, 0x0);
++
++	ret = read_poll_timeout_atomic(rtw89_read_rf, reg, reg == 0,
++				       1, 1000, false, rtwdev, path,
++				       0xb7, BIT(8));
++	if (ret)
++		rtw89_warn(rtwdev, "[LCK] path %d LCK timeout\n", path);
++}
++
+ static void _lck(struct rtw89_dev *rtwdev)
+ {
+ 	u32 tmp18[2];
+-	int path = rtwdev->dbcc_en ? 2 : 1;
++	u32 tmp00[2];
+ 	int i;
+ 
+ 	rtw89_debug(rtwdev, RTW89_DBG_RFK_TRACK, "[LCK] DO LCK\n");
+ 
+-	tmp18[0] = rtw89_read_rf(rtwdev, RF_PATH_A, RR_CFGCH, RFREG_MASK);
+-	tmp18[1] = rtw89_read_rf(rtwdev, RF_PATH_B, RR_CFGCH, RFREG_MASK);
++	if (!rtw89_is_ap_fw(rtwdev)) {
++		int path = rtwdev->dbcc_en ? 2 : 1;
+ 
+-	for (i = 0; i < path; i++) {
+-		rtw89_write_rf(rtwdev, i, RR_LCK_TRG, RR_LCK_TRGSEL, 0x1);
+-		rtw89_write_rf(rtwdev, i, RR_CFGCH, RFREG_MASK, tmp18[i]);
+-		rtw89_write_rf(rtwdev, i, RR_LCK_TRG, RR_LCK_TRGSEL, 0x0);
++		tmp18[0] = rtw89_read_rf(rtwdev, RF_PATH_A, RR_CFGCH, RFREG_MASK);
++		tmp18[1] = rtw89_read_rf(rtwdev, RF_PATH_B, RR_CFGCH, RFREG_MASK);
++
++		for (i = 0; i < path; i++) {
++			rtw89_write_rf(rtwdev, i, RR_LCK_TRG, RR_LCK_TRGSEL, 0x1);
++			rtw89_write_rf(rtwdev, i, RR_CFGCH, RFREG_MASK, tmp18[i]);
++			rtw89_write_rf(rtwdev, i, RR_LCK_TRG, RR_LCK_TRGSEL, 0x0);
++		}
++	} else if (!rtwdev->dbcc_en) {
++		tmp00[0] = rtw89_read_rf(rtwdev, RF_PATH_A, RR_MOD, RFREG_MASK);
++		tmp00[1] = rtw89_read_rf(rtwdev, RF_PATH_B, RR_MOD, RFREG_MASK);
++		tmp18[0] = rtw89_read_rf(rtwdev, RF_PATH_A, RR_CFGCH, RFREG_MASK);
++
++		rtw89_write_rf(rtwdev, RF_PATH_A, RR_MOD, RR_MOD_MASK, RR_MOD_V_RX);
++		rtw89_write_rf(rtwdev, RF_PATH_B, RR_MOD, RR_MOD_MASK, RR_MOD_V_RX);
++		rtw89_write_rf(rtwdev, RF_PATH_A, RR_RSV1, RFREG_MASK, 0x0);
++		rtw89_write_rf(rtwdev, RF_PATH_B, RR_RSV1, RFREG_MASK, 0x0);
++		_set_ch_lck(rtwdev, RF_PATH_A, tmp18[0]);
++		rtw89_write_rf(rtwdev, RF_PATH_A, RR_MOD, RFREG_MASK, tmp00[0]);
++		rtw89_write_rf(rtwdev, RF_PATH_B, RR_MOD, RFREG_MASK, tmp00[1]);
++		rtw89_write_rf(rtwdev, RF_PATH_A, RR_RSV1, RFREG_MASK, 0x1);
++		rtw89_write_rf(rtwdev, RF_PATH_B, RR_RSV1, RFREG_MASK, 0x1);
++	} else {
++		for (i = 0; i < 2; i++) {
++			tmp00[i] = rtw89_read_rf(rtwdev, i, RR_MOD, RFREG_MASK);
++			tmp18[i] = rtw89_read_rf(rtwdev, i, RR_CFGCH, RFREG_MASK);
++			rtw89_write_rf(rtwdev, i, RR_MOD, RR_MOD_MASK, RR_MOD_V_RX);
++			rtw89_write_rf(rtwdev, i, RR_RSV1, RFREG_MASK, 0x0);
++			_set_ch_lck(rtwdev, i, tmp18[i]);
++			rtw89_write_rf(rtwdev, i, RR_MOD, RFREG_MASK, tmp00[i]);
++			rtw89_write_rf(rtwdev, i, RR_RSV1, RFREG_MASK, 0x1);
++		}
+ 	}
+ 
+ 	_lck_keep_thermal(rtwdev);
+@@ -4083,7 +4871,8 @@ void rtw8852c_lck_track(struct rtw89_dev
+ 	int path;
+ 
+ 	for (path = 0; path < rtwdev->chip->rf_path_num; path++) {
+-		cur_thermal =
++		cur_thermal = rtw89_is_ap_fw(rtwdev) ?
++			_read_thermal(rtwdev, path) :
+ 			ewma_thermal_read(&rtwdev->phystat.avg_thermal[path]);
+ 		delta = abs((int)cur_thermal - lck->thermal[path]);
+ 
+@@ -4103,13 +4892,99 @@ void rtw8852c_lck_init(struct rtw89_dev
+ 	_lck_keep_thermal(rtwdev);
+ }
+ 
++static void _ctrl_band_ch_bw_ap(struct rtw89_dev *rtwdev,
++				enum rtw89_phy_idx phy, u8 central_ch,
++				enum rtw89_band band, enum rtw89_bandwidth bw)
++{
++	static const u32 reg_addr[2] = {RR_CFGCH, RR_CFGCH_V1};
++	u32 rf_reg[2][2];
++	u8 kpath, path, i;
++
++	rf_reg[RF_PATH_A][0] = rtw89_read_rf(rtwdev, RF_PATH_A, reg_addr[0], RFREG_MASK);
++	rf_reg[RF_PATH_A][1] = rtw89_read_rf(rtwdev, RF_PATH_A, reg_addr[1], RFREG_MASK);
++	rf_reg[RF_PATH_B][0] = rtw89_read_rf(rtwdev, RF_PATH_B, reg_addr[0], RFREG_MASK);
++	rf_reg[RF_PATH_B][1] = rtw89_read_rf(rtwdev, RF_PATH_B, reg_addr[1], RFREG_MASK);
++
++	kpath = _kpath(rtwdev, phy);
++	for (path = 0; path < 2; path++) {
++		if (!(kpath & BIT(path)))
++			continue;
++
++		for (i = 0; i < 2; i++) {
++			rf_reg[path][i] &= ~0x3efff;
++			rf_reg[path][i] |= central_ch;
++
++			switch (band) {
++			case RTW89_BAND_2G:
++				break;
++			case RTW89_BAND_5G:
++				rf_reg[path][i] |= BIT(16) | BIT(8);
++				break;
++			case RTW89_BAND_6G:
++				rf_reg[path][i] |= BIT(17) | BIT(16);
++				break;
++			default:
++				break;
++			}
++
++			switch (bw) {
++			case RTW89_CHANNEL_WIDTH_5:
++			case RTW89_CHANNEL_WIDTH_10:
++			case RTW89_CHANNEL_WIDTH_20:
++				rf_reg[path][i] |= BIT(11) | BIT(10);
++				break;
++			case RTW89_CHANNEL_WIDTH_40:
++				rf_reg[path][i] |= BIT(11);
++				break;
++			case RTW89_CHANNEL_WIDTH_80:
++				rf_reg[path][i] |= BIT(10);
++				break;
++			case RTW89_CHANNEL_WIDTH_160:
++			default:
++				break;
++			}
++
++			rf_reg[path][i] = (rf_reg[path][i] & 0xf0fff) | BIT(12);
++			rtw89_write_rf(rtwdev, path, reg_addr[i], RFREG_MASK,
++				       rf_reg[path][i]);
++			fsleep(100);
++
++			if (!rtwdev->dbcc_en && path == RF_PATH_B &&
++			    rtwdev->hal.cv == CHIP_CAV) {
++				rtw89_write_rf(rtwdev, RF_PATH_B, RR_RSV1,
++					       RFREG_MASK, 0x0);
++				rtw89_write_rf(rtwdev, RF_PATH_B, RR_APK,
++					       RR_APK_MOD, 0x3);
++				rtw89_write_rf(rtwdev, RF_PATH_B, RR_CFGCH,
++					       RFREG_MASK, rf_reg[RF_PATH_A][0]);
++				fsleep(100);
++				rtw89_write_rf(rtwdev, RF_PATH_B, RR_RSV1,
++					       RFREG_MASK, 0x1);
++			}
++		}
++	}
++
++	rtw89_write_rf(rtwdev, RF_PATH_A, 0xdd, BIT(3), 0x1);
++	fsleep(20);
++	rtw89_write_rf(rtwdev, RF_PATH_A, 0xa0, BIT(6), 0x0);
++	fsleep(2);
++	rtw89_write_rf(rtwdev, RF_PATH_A, 0xa0, BIT(6), 0x1);
++	fsleep(2);
++	rtw89_write_rf(rtwdev, RF_PATH_A, 0xdd, BIT(3), 0x0);
++	fsleep(20);
++}
++
+ static
+ void rtw8852c_ctrl_bw_ch(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy,
+ 			 u8 central_ch, enum rtw89_band band,
+ 			 enum rtw89_bandwidth bw)
+ {
+-	_ctrl_ch(rtwdev, phy, central_ch, band);
+-	_ctrl_bw(rtwdev, phy, bw);
++	if (rtw89_is_ap_fw(rtwdev)) {
++		_ctrl_band_ch_bw_ap(rtwdev, phy, central_ch, band, bw);
++	} else {
++		_ctrl_ch(rtwdev, phy, central_ch, band);
++		_ctrl_bw(rtwdev, phy, bw);
++	}
+ 	_rxbb_bw(rtwdev, phy, bw);
+ }
+ 
+@@ -4210,10 +5085,15 @@ static void _rx_dck(struct rtw89_dev *rt
+ 		    RXDCK_VER_8852C, rtwdev->hal.cv);
+ 
+ 	for (path = 0; path < 2; path++) {
++		u32 rf_reg0 = 0;
++
+ 		rf_reg5 = rtw89_read_rf(rtwdev, path, RR_RSV1, RFREG_MASK);
+ 		if (!(kpath & BIT(path)))
+ 			continue;
+ 
++		if (!(rf_reg5 & BIT(0)))
++			rf_reg0 = rtw89_read_rf(rtwdev, path, RR_MOD, RFREG_MASK);
++
+ 		if (rtwdev->is_tssi_mode[path])
+ 			rtw89_phy_write32_mask(rtwdev, R_P0_TSSI_TRK + (path << 13),
+ 					       B_P0_TSSI_TRK_EN, 0x1);
+@@ -4224,9 +5104,6 @@ static void _rx_dck(struct rtw89_dev *rt
+ 		for (rek_cnt = 0; rek_cnt < retry_limit; rek_cnt++) {
+ 			_set_rx_dck(rtwdev, phy, path, is_afe);
+ 
+-			/* To reduce IO of dck_rek_check(), the last try is seen
+-			 * as failure always, and then do recovery procedure.
+-			 */
+ 			if (rek_cnt == retry_limit - 1) {
+ 				_rx_dck_recover(rtwdev, path);
+ 				break;
+@@ -4240,8 +5117,12 @@ static void _rx_dck(struct rtw89_dev *rt
+ 		rtw89_debug(rtwdev, RTW89_DBG_RFK, "[RX_DCK] rek_cnt[%d]=%d",
+ 			    path, rek_cnt);
+ 
+-		rx_dck->thermal[path] = ewma_thermal_read(&rtwdev->phystat.avg_thermal[path]);
++		rx_dck->thermal[path] = rtw89_is_ap_fw(rtwdev) ?
++			_read_thermal(rtwdev, path) :
++			ewma_thermal_read(&rtwdev->phystat.avg_thermal[path]);
+ 		rtw89_write_rf(rtwdev, path, RR_RSV1, RFREG_MASK, rf_reg5);
++		if (!(rf_reg5 & BIT(0)))
++			rtw89_write_rf(rtwdev, path, RR_MOD, RFREG_MASK, rf_reg0);
+ 
+ 		if (rtwdev->is_tssi_mode[path])
+ 			rtw89_phy_write32_mask(rtwdev, R_P0_TSSI_TRK + (path << 13),
+@@ -4251,7 +5132,9 @@ static void _rx_dck(struct rtw89_dev *rt
+ 
+ void rtw8852c_rx_dck(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy, bool is_afe)
+ {
+-	_rx_dck(rtwdev, phy, is_afe, 1);
++	u8 retry_limit = rtwdev->efuse.rfe_type >= 50 ? 4 : 1;
++
++	_rx_dck(rtwdev, phy, is_afe, retry_limit);
+ }
+ 
+ #define RTW8852C_RX_DCK_TH 12
+@@ -4276,7 +5159,8 @@ void rtw8852c_rx_dck_track(struct rtw89_
+ 		return;
+ 
+ 	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
+-		cur_thermal =
++		cur_thermal = rtw89_is_ap_fw(rtwdev) ?
++			_read_thermal(rtwdev, path) :
+ 			ewma_thermal_read(&rtwdev->phystat.avg_thermal[path]);
+ 		delta = abs((int)cur_thermal - rx_dck->thermal[path]);
+ 
+@@ -4294,31 +5178,913 @@ trigger_rx_dck:
+ 	rtw89_btc_ntfy_wl_rfk(rtwdev, phy_map, BTC_WRFKT_RXDCK, BTC_WRFK_START);
+ 	rtw89_chip_stop_sch_tx(rtwdev, phy_idx, &tx_en, RTW89_SCH_TX_SEL_ALL);
+ 
+-	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++	if (rtw89_is_ap_fw(rtwdev)) {
++		msleep(20);
++		_rx_dck(rtwdev, RTW89_PHY_0, false, 4);
++	} else {
+ 		dck_channel = _rx_dck_channel_calc(rtwdev, chan);
+ 		_ctrl_ch(rtwdev, RTW89_PHY_0, dck_channel, chan->band_type);
+-	}
+-
+-	_rx_dck(rtwdev, RTW89_PHY_0, false, 20);
+-
+-	for (path = 0; path < RF_PATH_NUM_8852C; path++)
++		_rx_dck(rtwdev, RTW89_PHY_0, false, 20);
+ 		_ctrl_ch(rtwdev, RTW89_PHY_0, chan->channel, chan->band_type);
++	}
+ 
+ 	rtw89_chip_resume_sch_tx(rtwdev, phy_idx, tx_en);
+ 	rtw89_btc_ntfy_wl_rfk(rtwdev, phy_map, BTC_WRFKT_RXDCK, BTC_WRFK_STOP);
+ }
+ 
++static const struct rtw89_reg3_def rtw8852c_pmac_ht20_mcs7_tbl[] = {
++	{0x4580, 0x0000ffff, 0x0},
++	{0x4580, 0xffff0000, 0x0},
++	{0x4584, 0x0000ffff, 0x0},
++	{0x4584, 0xffff0000, 0x0},
++	{0x4580, 0x0000ffff, 0x1},
++	{0x4578, 0x00ffffff, 0x2018b},
++	{0x4570, 0x03ffffff, 0x7},
++	{0x4574, 0x03ffffff, 0x32407},
++	{0x45b8, 0x00000010, 0x0},
++	{0x45b8, 0x00000100, 0x0},
++	{0x45b8, 0x00000080, 0x0},
++	{0x45b8, 0x00000008, 0x0},
++	{0x45a0, 0x0000ff00, 0x0},
++	{0x45a0, 0xff000000, 0x1},
++	{0x45a4, 0x0000ff00, 0x2},
++	{0x45a4, 0xff000000, 0x3},
++	{0x45b8, 0x00000020, 0x0},
++	{0x4568, 0xe0000000, 0x0},
++	{0x45b8, 0x00000002, 0x1},
++	{0x456c, 0xe0000000, 0x0},
++	{0x45b4, 0x00006000, 0x0},
++	{0x45b4, 0x00001800, 0x1},
++	{0x45b8, 0x00000040, 0x0},
++	{0x45b8, 0x00000004, 0x0},
++	{0x45b8, 0x00000200, 0x0},
++	{0x4598, 0xf8000000, 0x0},
++	{0x45b8, 0x00100000, 0x0},
++	{0x45a8, 0x00000fc0, 0x0},
++	{0x45b8, 0x00200000, 0x0},
++	{0x45b0, 0x00000038, 0x0},
++	{0x45b0, 0x000001c0, 0x0},
++	{0x45a0, 0x000000ff, 0x0},
++	{0x45b8, 0x00400000, 0x0},
++	{0x4590, 0x000007ff, 0x0},
++	{0x45b0, 0x00000e00, 0x0},
++	{0x45ac, 0x0000001f, 0x0},
++	{0x45b8, 0x00800000, 0x0},
++	{0x45a8, 0x0003f000, 0x0},
++	{0x45b8, 0x01000000, 0x0},
++	{0x45b0, 0x00007000, 0x0},
++	{0x45b0, 0x00038000, 0x0},
++	{0x45a0, 0x00ff0000, 0x0},
++	{0x45b8, 0x02000000, 0x0},
++	{0x4590, 0x003ff800, 0x0},
++	{0x45b0, 0x001c0000, 0x0},
++	{0x45ac, 0x000003e0, 0x0},
++	{0x45b8, 0x04000000, 0x0},
++	{0x45a8, 0x00fc0000, 0x0},
++	{0x45b8, 0x08000000, 0x0},
++	{0x45b0, 0x00e00000, 0x0},
++	{0x45b0, 0x07000000, 0x0},
++	{0x45a4, 0x000000ff, 0x0},
++	{0x45b8, 0x10000000, 0x0},
++	{0x4594, 0x000007ff, 0x0},
++	{0x45b0, 0x38000000, 0x0},
++	{0x45ac, 0x00007c00, 0x0},
++	{0x45b8, 0x20000000, 0x0},
++	{0x45a8, 0x3f000000, 0x0},
++	{0x45b8, 0x40000000, 0x0},
++	{0x45b4, 0x00000007, 0x0},
++	{0x45b4, 0x00000038, 0x0},
++	{0x45a4, 0x00ff0000, 0x0},
++	{0x45b8, 0x80000000, 0x0},
++	{0x4594, 0x003ff800, 0x0},
++	{0x45b4, 0x000001c0, 0x0},
++	{0x4598, 0xf8000000, 0x0},
++	{0x45b8, 0x00100000, 0x0},
++	{0x45a8, 0x00000fc0, 0x7},
++	{0x45b8, 0x00200000, 0x0},
++	{0x45b0, 0x00000038, 0x0},
++	{0x45b0, 0x000001c0, 0x0},
++	{0x45a0, 0x000000ff, 0x0},
++	{0x45b4, 0x06000000, 0x0},
++	{0x45b0, 0x00000007, 0x0},
++	{0x45b8, 0x00080000, 0x0},
++	{0x45a8, 0x0000003f, 0x0},
++	{0x457c, 0xffe00000, 0x1},
++	{0x4530, 0xffffffff, 0x0},
++	{0x4588, 0x00003fff, 0x0},
++	{0x4598, 0x000001ff, 0x0},
++	{0x4534, 0xffffffff, 0x0},
++	{0x4538, 0xffffffff, 0x0},
++	{0x453c, 0xffffffff, 0x0},
++	{0x4588, 0x0fffc000, 0x0},
++	{0x4598, 0x0003fe00, 0x0},
++	{0x4540, 0xffffffff, 0x0},
++	{0x4544, 0xffffffff, 0x0},
++	{0x4548, 0xffffffff, 0x0},
++	{0x458c, 0x00003fff, 0x0},
++	{0x4598, 0x07fc0000, 0x0},
++	{0x454c, 0xffffffff, 0x0},
++	{0x4550, 0xffffffff, 0x0},
++	{0x4554, 0xffffffff, 0x0},
++	{0x458c, 0x0fffc000, 0x0},
++	{0x459c, 0x000001ff, 0x0},
++	{0x4558, 0xffffffff, 0x0},
++	{0x455c, 0xffffffff, 0x0},
++	{0x4530, 0xffffffff, 0x4e790001},
++	{0x4588, 0x00003fff, 0x0},
++	{0x4598, 0x000001ff, 0x1},
++	{0x4534, 0xffffffff, 0x0},
++	{0x4538, 0xffffffff, 0x4b},
++	{0x45ac, 0x38000000, 0x7},
++	{0x4588, 0xf0000000, 0x0},
++	{0x459c, 0x7e000000, 0x0},
++	{0x45b8, 0x00040000, 0x0},
++	{0x45b8, 0x00020000, 0x0},
++	{0x4590, 0xffc00000, 0x0},
++	{0x45b8, 0x00004000, 0x0},
++	{0x4578, 0xff000000, 0x0},
++	{0x45b8, 0x00000400, 0x0},
++	{0x45b8, 0x00000800, 0x0},
++	{0x45b8, 0x00001000, 0x0},
++	{0x45b8, 0x00002000, 0x0},
++	{0x45b4, 0x00018000, 0x0},
++	{0x45ac, 0x07800000, 0x0},
++	{0x45b4, 0x00000600, 0x2},
++	{0x459c, 0x0001fe00, 0x80},
++	{0x45ac, 0x00078000, 0x3},
++	{0x459c, 0x01fe0000, 0x1},
++};
++
++static bool _edpk_is_supported(struct rtw89_dev *rtwdev)
++{
++	u8 rfe_type = rtwdev->efuse.rfe_type;
++	u32 rfa_fd, fem_id;
++
++	if (!rtwdev->dpk.edpk_en)
++		return false;
++
++	if (!rtw89_is_ap_fw(rtwdev) || rfe_type <= 50 || rfe_type >= 90)
++		return false;
++
++	rfa_fd = rtw89_read_rf(rtwdev, RF_PATH_A, 0xfd, RFREG_MASK);
++	if (((rfa_fd >> 8) & 0xff) != 0x54)
++		return false;
++
++	fem_id = (rfa_fd >> 16) & 0xf;
++	return fem_id == 4 || fem_id == 5 || fem_id == 6 ||
++	       fem_id == 7 || fem_id == 9;
++}
++
++static u8 _edpk_one_shot(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
++			 enum rtw8852c_dpk_id id)
++{
++	u32 dpk_cmd, val;
++	int ret1, ret2;
++
++	switch (id) {
++	case D_KIP_PRESET:
++		dpk_cmd = path == RF_PATH_A ? 0x2819 : 0x282b;
++		break;
++	case D_TXAGC:
++		dpk_cmd = path == RF_PATH_A ? 0x2919 : 0x292b;
++		break;
++	case D_SYNC:
++		dpk_cmd = path == RF_PATH_A ? 0x2b19 : 0x2b2b;
++		break;
++	case LBK_RXIQK:
++		dpk_cmd = path == RF_PATH_A ? 0x0619 : 0x0629;
++		break;
++	case D_GAIN_LOSS:
++		dpk_cmd = path == RF_PATH_A ? 0x2c19 : 0x2c2b;
++		break;
++	case D_MDPK_IDL:
++		dpk_cmd = path == RF_PATH_A ? 0x2d19 : 0x2d2b;
++		break;
++	case D_KIP_RESTORE:
++		dpk_cmd = path == RF_PATH_A ? 0x3119 : 0x312b;
++		break;
++	default:
++		dpk_cmd = ((u32)id << 8) | (0x19 + path * 0x12);
++		break;
++	}
++
++	if (rtw89_phy_read32_mask(rtwdev, 0xbff8, MASKBYTE0)) {
++		rtw89_phy_write32_mask(rtwdev, 0x8010, MASKBYTE0, 0x0);
++		udelay(1);
++	}
++
++	rtw89_phy_write32(rtwdev, 0x8000, dpk_cmd);
++	ret1 = read_poll_timeout_atomic(rtw89_phy_read32_mask, val, val == 0x55,
++					10, 20000, false, rtwdev, 0xbff8, MASKBYTE0);
++	udelay(1);
++	ret2 = read_poll_timeout_atomic(rtw89_phy_read32_mask, val, val == 0x8000,
++					1, 2000, false, rtwdev, 0x80fc, MASKLWORD);
++	udelay(1);
++	rtw89_phy_write32_mask(rtwdev, 0x8010, MASKBYTE0, 0x0);
++
++	return (ret1 || ret2) ? 1 : 0;
++}
++
++static void _edpk_bb_afe_setting(struct rtw89_dev *rtwdev, enum rtw89_rf_path path)
++{
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(16 + path), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(20 + path), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(24 + path), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(28 + path), 0x0);
++	rtw89_phy_write32(rtwdev, 0x5670 + (path << 13), 0xf801fffd);
++	rtw8852c_txck_force(rtwdev, path, true, DAC_960M);
++	rtw8852c_rxck_force(rtwdev, path, true, ADC_1920M);
++	rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(30) | BIT(29), 0x2);
++
++	rtw89_phy_write32_mask(rtwdev, 0x12a0 | (path << 13), 0xff800000, 0x49);
++	rtw89_phy_write32_mask(rtwdev, 0xc0d4 + (path << 8), 0x780, 0x8);
++	rtw89_phy_write32_mask(rtwdev, 0xc0d4 + (path << 8), 0x7800, 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0xc0c4, 0x003e0000, 0x6);
++	rtw89_phy_write32_mask(rtwdev, 0xc0e8 + (path << 8), 0xffff0000, 0x9);
++	rtw89_phy_write32_mask(rtwdev, 0xc0e4 + (path << 8), 0x00000030, 0x2);
++	rtw89_phy_write32_mask(rtwdev, 0xc0d4 + (path << 8), 0x0c000000, 0x2);
++	rtw89_phy_write32_mask(rtwdev, 0xc0d8 + (path << 8), 0x000001e0, 0x4);
++	rtw89_phy_write32_mask(rtwdev, 0xc0ec | (path << 8), 0x00006000, 0x0);
++
++	rtw89_phy_write32_mask(rtwdev, 0x12b8 + (path << 13), BIT(30), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x030c, MASKBYTE3, 0x1f);
++	rtw89_phy_write32_mask(rtwdev, 0x030c, MASKBYTE3, 0x13);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, MASKHWORD, 0x0001);
++	rtw89_phy_write32_mask(rtwdev, 0x032c, MASKHWORD, 0x0041);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(20 + path), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(28 + path), 0x1);
++}
++
++static void _edpk_bb_afe_restore(struct rtw89_dev *rtwdev, enum rtw89_rf_path path)
++{
++	rtw89_phy_write32_mask(rtwdev, 0x12b8 + (path << 13), BIT(30), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(16 + path), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(20 + path), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(24 + path), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(28 + path), 0x0);
++	rtw89_phy_write32(rtwdev, 0x5670 + (path << 13), 0x00000000);
++	rtw89_phy_write32_mask(rtwdev, 0x12a0 + (path << 13), 0x000ff000, 0x00);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(16 + path), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(24 + path), 0x0);
++}
++
++static void _edpk_efem_control(struct rtw89_dev *rtwdev, u8 rfe_type)
++{
++	if (rfe_type == 53 || rfe_type == 54) {
++		rtw89_phy_write32_mask(rtwdev, 0x5890, BIT(6), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x5890, BIT(7), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x5890, BIT(10), 0x0);
++	} else if (rfe_type == 51 || rfe_type == 52) {
++		rtw89_phy_write32_mask(rtwdev, 0x5890, BIT(6), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x5890, BIT(7), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x5890, BIT(10), 0x0);
++	}
++	rtw89_phy_write32(rtwdev, 0x5880, 0x77777777);
++	rtw89_phy_write32(rtwdev, 0x5884, 0x77777777);
++
++	if (rfe_type == 53 || rfe_type == 54) {
++		rtw89_phy_write32_mask(rtwdev, 0x7890, BIT(1), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x7890, BIT(2), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x7890, BIT(3), 0x1);
++	} else if (rfe_type == 51 || rfe_type == 52) {
++		rtw89_phy_write32_mask(rtwdev, 0x7890, BIT(1), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x7890, BIT(2), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x7890, BIT(3), 0x1);
++	}
++	rtw89_phy_write32(rtwdev, 0x7880, 0x77777777);
++	rtw89_phy_write32(rtwdev, 0x7884, 0x77777777);
++}
++
++static void _edpk_rf_setting(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
++			     u8 kidx)
++{
++	struct rtw89_dpk_info *dpk = &rtwdev->dpk;
++	enum rtw89_rf_path rx_path = path == RF_PATH_A ? RF_PATH_B : RF_PATH_A;
++	u32 rf00 = 0x50121 | BIT(rtwdev->dbcc_en ? 1 : 0);
++
++	rtw89_write_rf(rtwdev, path, RR_MOD, RFREG_MASK, rf00);
++	rtw89_write_rf(rtwdev, path, 0x10000, RR_MOD_MASK, RF_DPK);
++	rtw89_write_rf(rtwdev, rx_path, RR_MOD, RFREG_MASK, rf00);
++	rtw89_write_rf(rtwdev, rx_path, 0x10000, RR_MOD_MASK, RF_DPK);
++
++	rtw89_write_rf(rtwdev, rx_path, 0x8f, 0x00060,
++		       dpk->bp[path][kidx].bw == RTW89_CHANNEL_WIDTH_160 ? 0x0 : 0x2);
++
++	rtw89_write_rf(rtwdev, path, 0xa3, 0xf0000, 0xd);
++	rtw89_write_rf(rtwdev, rx_path, 0xa3, 0xf0000, 0xd);
++	rtw89_write_rf(rtwdev, rx_path, 0x02, 0x40000, 0x1);
++	rtw89_write_rf(rtwdev, rx_path, 0x02, 0x10000, 0x1);
++	rtw89_write_rf(rtwdev, rx_path, 0xdf, 0x01000, 0x1);
++	rtw89_write_rf(rtwdev, rx_path, 0x9e, 0x00100, 0x1);
++	rtw89_write_rf(rtwdev, rx_path, 0x8a, 0x80000, 0x1);
++	rtw89_write_rf(rtwdev, rx_path, 0x8d, 0x0000f, 0x1);
++	rtw89_write_rf(rtwdev, rx_path, 0x8d, 0x000f0, 0x1);
++	rtw89_write_rf(rtwdev, rx_path, 0x80, 0x00020, 0x0);
++}
++
++static void _edpk_kip_preset(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
++			     u8 kidx)
++{
++	rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x8104 + (path << 8), BIT(8), kidx);
++	_edpk_one_shot(rtwdev, path, D_KIP_PRESET);
++	rtw89_phy_write32(rtwdev, 0x8120, 0xce000a08);
++	rtw89_phy_write32(rtwdev, 0x8220, 0xce000a08);
++	rtw89_phy_write32_mask(rtwdev, 0x81a0 + (path << 8), 0x00000040, 0x1);
++}
++
++static void _edpk_kip_restore(struct rtw89_dev *rtwdev, enum rtw89_rf_path path)
++{
++	_edpk_one_shot(rtwdev, path, D_KIP_RESTORE);
++	rtw89_phy_write32(rtwdev, 0x8120, 0x10010000);
++	rtw89_phy_write32(rtwdev, 0x8220, 0x10010000);
++	rtw89_phy_write32(rtwdev, 0x8088, 0x80000000);
++	rtw89_phy_write32(rtwdev, 0x8008, 0x00000000);
++	rtw89_phy_write32_mask(rtwdev, 0x80f4, BIT(18), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x56cc + (path << 13), BIT(28), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x580c + (path << 13), BIT(15), 0x0);
++}
++
++static void _edpk_kip_set_txagc(struct rtw89_dev *rtwdev,
++				enum rtw89_rf_path path, u8 dbm)
++{
++	struct rtw89_dpk_info *dpk = &rtwdev->dpk;
++
++	rtw89_phy_write32_mask(rtwdev, 0x56cc + (path << 13), 0x0ff80000, dbm << 2);
++	_edpk_one_shot(rtwdev, path, D_TXAGC);
++	rtw89_phy_write32_mask(rtwdev, 0x81d4 + (path << 8), 0x003f0000, 0x10);
++	dpk->cur_k_set = rtw89_phy_read32_mask(rtwdev, 0x81fc + (path << 8),
++					       0xe0000000) - 1;
++}
++
++static void _edpk_lbk_rxiqk(struct rtw89_dev *rtwdev, enum rtw89_rf_path path)
++{
++	enum rtw89_rf_path rx_path = path == RF_PATH_A ? RF_PATH_B : RF_PATH_A;
++	u32 rf_11, reg_81cc;
++	u8 cur_rxbb;
++
++	rtw89_phy_write32_mask(rtwdev, 0x81a0 + (path << 8), BIT(7), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x8074, BIT(31), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x0);
++
++	rf_11 = rtw89_read_rf(rtwdev, path, 0x11, RFREG_MASK);
++	cur_rxbb = rtw89_read_rf(rtwdev, rx_path, RR_MOD, 0x003e0);
++	reg_81cc = rtw89_phy_read32_mask(rtwdev, 0x81cc + (path << 8),
++					 BIT(13) | BIT(12));
++
++	rtw89_write_rf(rtwdev, path, RR_MOD, 0xf0000, 0x5);
++	rtw89_write_rf(rtwdev, path, 0x11, BIT(1) | BIT(0), 0x0);
++	rtw89_write_rf(rtwdev, path, 0x11, BIT(6) | BIT(5) | BIT(4), 0x1);
++	rtw89_write_rf(rtwdev, path, 0x11, 0x1f000, 0xa);
++	rtw89_write_rf(rtwdev, rx_path, RR_MOD, 0x003e0, 0x1f);
++
++	rtw89_phy_write32_mask(rtwdev, 0x81cc + (path << 8), 0x0000003f, 0x12);
++	rtw89_phy_write32_mask(rtwdev, 0x81cc + (path << 8), BIT(13) | BIT(12), 0x3);
++	rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x1);
++	rtw89_phy_write32(rtwdev, 0x802c, 0x00250025);
++
++	_edpk_one_shot(rtwdev, path, LBK_RXIQK);
++
++	rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x0);
++	rtw89_write_rf(rtwdev, path, 0x11, RFREG_MASK, rf_11);
++	rtw89_write_rf(rtwdev, rx_path, RR_MOD, 0x003e0, cur_rxbb);
++	rtw89_phy_write32_mask(rtwdev, 0x81cc + (path << 8), BIT(13) | BIT(12), reg_81cc);
++	rtw89_phy_write32_mask(rtwdev, 0x8074, BIT(31), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x80d0, BIT(21) | BIT(20), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x81dc + (path << 8), BIT(1), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x1);
++}
++
++static bool _edpk_sync_check(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
++			     u8 kidx)
++{
++	struct rtw89_dpk_info *dpk = &rtwdev->dpk;
++	u16 dc_i, dc_q;
++	u8 corr_val, corr_idx;
++
++	rtw89_phy_write32_mask(rtwdev, 0x80d4, 0x003f0000, 0x0);
++	corr_idx = rtw89_phy_read32_mask(rtwdev, 0x80fc, 0x000000ff);
++	corr_val = rtw89_phy_read32_mask(rtwdev, 0x80fc, 0x0000ff00);
++	dpk->corr_idx[path][kidx] = corr_idx;
++	dpk->corr_val[path][kidx] = corr_val;
++
++	rtw89_phy_write32_mask(rtwdev, 0x80d4, 0x003f0000, 0x9);
++	dc_i = rtw89_phy_read32_mask(rtwdev, 0x80fc, 0x0fff0000);
++	dc_q = rtw89_phy_read32_mask(rtwdev, 0x80fc, 0x00000fff);
++	if (dc_i >> 11)
++		dc_i = 0x1000 - dc_i;
++	if (dc_q >> 11)
++		dc_q = 0x1000 - dc_q;
++	dpk->dc_i[path][kidx] = dc_i;
++	dpk->dc_q[path][kidx] = dc_q;
++
++	return corr_val < 0xbc;
++}
++
++static u8 _edpk_gainloss(struct rtw89_dev *rtwdev, enum rtw89_rf_path path)
++{
++	rtw89_phy_write32_mask(rtwdev, 0x81bc + (path << 8), 0x00800000, 0x1);
++	if (path == RF_PATH_A)
++		rtw89_phy_write32(rtwdev, 0x81ac, 0x3fa20400);
++	else
++		rtw89_phy_write32(rtwdev, 0x82ac, 0x3fca0400);
++
++	_edpk_one_shot(rtwdev, path, D_GAIN_LOSS);
++
++	rtw89_phy_write32_mask(rtwdev, 0x81f0 + (path << 8), 0x0003ffff, 0x0f078);
++	rtw89_phy_write32_mask(rtwdev, 0x81f0 + (path << 8), 0xf0000000, 0x0);
++
++	rtw89_phy_write32_mask(rtwdev, 0x80d4, 0x003f0000, 0x6);
++	rtw89_phy_write32_mask(rtwdev, 0x80bc, BIT(14), 0x1);
++
++	return rtw89_phy_read32_mask(rtwdev, 0x80fc, 0x000000f0);
++}
++
++static u8 _edpk_pas_check(struct rtw89_dev *rtwdev)
++{
++	u32 val1_i, val1_q, val2_i, val2_q;
++	u32 p1, p2;
++
++	rtw89_phy_write32_mask(rtwdev, 0x80d4, MASKBYTE2, 0x06);
++	rtw89_phy_write32_mask(rtwdev, 0x80bc, BIT(14), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x80c0, MASKBYTE2, 0x08);
++
++	rtw89_phy_write32_mask(rtwdev, 0x80c0, MASKBYTE3, 0x00);
++	val1_i = rtw89_phy_read32_mask(rtwdev, 0x80fc, MASKHWORD);
++	if (val1_i >= 0x800)
++		val1_i = 0x1000 - val1_i;
++	val1_q = rtw89_phy_read32_mask(rtwdev, 0x80fc, MASKLWORD);
++	if (val1_q >= 0x800)
++		val1_q = 0x1000 - val1_q;
++
++	rtw89_phy_write32_mask(rtwdev, 0x80c0, MASKBYTE3, 0x1f);
++	val2_i = rtw89_phy_read32_mask(rtwdev, 0x80fc, MASKHWORD);
++	if (val2_i >= 0x800)
++		val2_i = 0x1000 - val2_i;
++	val2_q = rtw89_phy_read32_mask(rtwdev, 0x80fc, MASKLWORD);
++	if (val2_q >= 0x800)
++		val2_q = 0x1000 - val2_q;
++
++	p1 = val1_i * val1_i + val1_q * val1_q;
++	p2 = val2_i * val2_i + val2_q * val2_q;
++
++	if (p1 < p2)
++		return 2;
++	if (p1 >= (p2 * 8 / 5))
++		return 1;
++	return 0;
++}
++
++static bool _edpk_agc(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
++		      u8 kidx, u8 init_xdbm)
++{
++	static const u16 dgain_bnd[15] = {
++		0x262, 0x2ac, 0x35e, 0x3c7, 0x43d,
++		0x4c1, 0x556, 0x5fc, 0x6b7, 0x789,
++		0x875, 0x97d, 0xaa5, 0xbf1, 0xffff,
++	};
++	static const s8 dgain_diff[15] = {
++		-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6,
++	};
++	struct rtw89_dpk_info *dpk = &rtwdev->dpk;
++	enum rtw89_rf_path rx_path = path == RF_PATH_A ? RF_PATH_B : RF_PATH_A;
++	s32 rxbb_base[2] = {0xc, 0x8};
++	u8 state = 0, agc_cnt = 0, goout = 0;
++	u8 tmp_dbm = init_xdbm, tmp_gl_idx = 0;
++	bool is_fail = false;
++
++	do {
++		switch (state) {
++		case 0: {
++			u16 dgain;
++			int j;
++
++			rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x0);
++			rtw89_write_rf(rtwdev, rx_path, RR_MOD, 0x003e0, rxbb_base[rx_path]);
++			rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x1);
++			_edpk_one_shot(rtwdev, path, D_SYNC);
++			is_fail = _edpk_sync_check(rtwdev, path, kidx);
++
++			rtw89_phy_write32_mask(rtwdev, 0x80d4, 0x003f0000, 0x0);
++			dgain = rtw89_phy_read32_mask(rtwdev, 0x80fc, 0x0fff0000);
++
++			if (is_fail) {
++				goout = 1;
++				break;
++			}
++			if (agc_cnt == 0 && dgain > dpk->edpk_dgain_thrs) {
++				is_fail = true;
++				goout = 1;
++				break;
++			}
++
++			for (j = 0; j < ARRAY_SIZE(dgain_bnd); j++) {
++				if (dgain < dgain_bnd[j]) {
++					rxbb_base[rx_path] += dgain_diff[j];
++					break;
++				}
++			}
++			rxbb_base[rx_path] = clamp(rxbb_base[rx_path], 0, 0x1f);
++
++			if (dgain > 0x5fc || dgain < 0x556) {
++				rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x0);
++				rtw89_write_rf(rtwdev, rx_path, RR_MOD, 0x003e0, rxbb_base[rx_path]);
++				rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x1);
++				_edpk_one_shot(rtwdev, path, D_SYNC);
++			}
++
++			if (agc_cnt == 0)
++				_edpk_lbk_rxiqk(rtwdev, path);
++
++			state = 1;
++			break;
++		}
++		case 1: {
++			u8 pas;
++
++			tmp_gl_idx = _edpk_gainloss(rtwdev, path);
++			pas = _edpk_pas_check(rtwdev);
++			if (pas == 2 && tmp_gl_idx > 0)
++				state = 3;
++			else if ((tmp_gl_idx == 0 && pas == 1) || tmp_gl_idx >= 7)
++				state = 2;
++			else if (tmp_gl_idx == 0)
++				state = 3;
++			else
++				state = 4;
++			break;
++		}
++		case 2:
++			if (tmp_dbm <= 7) {
++				goout = 1;
++			} else {
++				tmp_dbm = tmp_dbm - 3 <= 7 ? 7 : tmp_dbm - 3;
++				rtw89_phy_write32_mask(rtwdev, 0x81f0 + (path << 8), BIT(23), 0x0);
++				_edpk_kip_set_txagc(rtwdev, path, tmp_dbm);
++			}
++			state = 0;
++			agc_cnt++;
++			break;
++		case 3:
++			if (tmp_dbm >= 24) {
++				goout = 1;
++			} else {
++				tmp_dbm = tmp_dbm + 2 >= 24 ? 24 : tmp_dbm + 2;
++				rtw89_phy_write32_mask(rtwdev, 0x81f0 + (path << 8), BIT(23), 0x0);
++				_edpk_kip_set_txagc(rtwdev, path, tmp_dbm);
++			}
++			state = 0;
++			agc_cnt++;
++			break;
++		case 4: {
++			u8 tmp_rxbb;
++
++			_edpk_one_shot(rtwdev, path, D_TXAGC);
++			rtw89_phy_write32_mask(rtwdev, 0x81d4 + (path << 8), 0x003f0000, 0x10);
++			dpk->cur_k_set = rtw89_phy_read32_mask(rtwdev, 0x81fc + (path << 8),
++							       0xe0000000) - 1;
++
++			rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x0);
++			tmp_rxbb = rtw89_read_rf(rtwdev, rx_path, RR_MOD, 0x003e0);
++			tmp_rxbb = min_t(u8, tmp_rxbb + tmp_gl_idx, 0x1f);
++			rtw89_write_rf(rtwdev, rx_path, RR_MOD, 0x003e0, tmp_rxbb);
++			rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x1);
++			goout = 1;
++			break;
++		}
++		default:
++			goout = 1;
++			break;
++		}
++	} while (!goout && agc_cnt < 6);
++
++	return is_fail;
++}
++
++static void _edpk_idl_mpa(struct rtw89_dev *rtwdev, enum rtw89_rf_path path,
++			  u8 kidx)
++{
++	struct rtw89_dpk_info *dpk = &rtwdev->dpk;
++	u8 cnt = 0;
++	u8 ov;
++
++	rtw89_phy_write32_mask(rtwdev, 0x80a0, BIT(16), 0x1);
++	if (dpk->bp[path][kidx].bw == RTW89_CHANNEL_WIDTH_160)
++		_dpk_set_mdpd_para(rtwdev, 0x0);
++	else
++		_dpk_set_mdpd_para(rtwdev, 0x2);
++
++	rtw89_phy_write32_mask(rtwdev, 0x809c, BIT(8), 0x0);
++	fsleep(1000);
++
++	_edpk_one_shot(rtwdev, path, D_MDPK_IDL);
++
++	rtw89_phy_write32_mask(rtwdev, 0x80d4, 0x003f0000, 0xf);
++	ov = rtw89_phy_read32_mask(rtwdev, 0x80fc, BIT(30));
++	while (ov && cnt < 5) {
++		_edpk_one_shot(rtwdev, path, D_MDPK_IDL);
++		rtw89_phy_write32_mask(rtwdev, 0x80d4, 0x003f0000, 0xf);
++		ov = rtw89_phy_read32_mask(rtwdev, 0x80fc, BIT(30));
++		cnt++;
++	}
++
++	if (ov) {
++		_dpk_set_mdpd_para(rtwdev, 0x2);
++		_edpk_one_shot(rtwdev, path, D_MDPK_IDL);
++	}
++}
++
++static void _edpk_on(struct rtw89_dev *rtwdev, enum rtw89_rf_path path, u8 kidx)
++{
++	static const u32 reg[2][4] = {
++		{0x8190, 0x8194, 0x8198, 0x81a4},
++		{0x81a8, 0x81c4, 0x81c8, 0x81e8},
++	};
++	struct rtw89_dpk_info *dpk = &rtwdev->dpk;
++	u8 kset = min_t(u8, dpk->cur_k_set, 3);
++
++	rtw89_phy_write32_mask(rtwdev, 0x81dc + (path << 8), BIT(16), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x81dc + (path << 8), BIT(16), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x81bc + (path << 8) + (kidx << 2),
++			       BIT(26) | BIT(25) | BIT(24),
++			       _dpk_order_convert(rtwdev));
++
++	dpk->bp[path][kidx].path_ok |= BIT(kset);
++
++	rtw89_phy_write32_mask(rtwdev, 0x81bc + (path << 8), BIT(31), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x81f0 + (path << 8), 0x0003ffff, 0x0000f078);
++	rtw89_phy_write32_mask(rtwdev, 0x81f0 + (path << 8), 0xf0000000, 0x0);
++
++	rtw89_phy_write32_mask(rtwdev, reg[kidx][kset] + (path << 8), 0x0000007f, 0x5b);
++	dpk->bp[path][kidx].gs = rtw89_phy_read32_mask(rtwdev,
++						       reg[kidx][kset] + (path << 8),
++						       0x0000007f);
++}
++
++static void _edpk_pre_tx(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy,
++			 const struct rtw89_chan *chan)
++{
++	static const u32 bb_reg[5] = {0x49c0, 0x0d18, 0x0d80, 0x58e8, 0x78e8};
++	struct rtw89_dpk_info *dpk = &rtwdev->dpk;
++	bool tssi_status = rtwdev->is_tssi_mode[RF_PATH_A];
++	u32 bb_bkup[5];
++	u32 cur_tx_path, cur_tx_map, cur_tx_pwr;
++	u8 i;
++
++	cur_tx_path = rtw89_phy_read32_idx(rtwdev, 0x458c, 0xf0000000, phy);
++	cur_tx_map = rtw89_phy_read32_idx(rtwdev, 0x45b4, 0x1e0000, phy);
++	cur_tx_pwr = rtw89_phy_read32_idx(rtwdev, 0x4594, 0x7fc00000, phy);
++	for (i = 0; i < ARRAY_SIZE(bb_reg); i++)
++		bb_bkup[i] = rtw89_phy_read32(rtwdev, bb_reg[i]);
++
++	_tssi_enable(rtwdev, phy);
++	_tssi_set_efuse_to_de(rtwdev, phy, chan);
++
++	for (i = 0; i < ARRAY_SIZE(rtw8852c_pmac_ht20_mcs7_tbl); i++)
++		rtw89_phy_write32_mask(rtwdev,
++				       rtw8852c_pmac_ht20_mcs7_tbl[i].addr,
++				       rtw8852c_pmac_ht20_mcs7_tbl[i].mask,
++				       rtw8852c_pmac_ht20_mcs7_tbl[i].data);
++
++	rtw89_phy_write32_idx(rtwdev, 0x09a4, 0x1c, 0x7, RTW89_PHY_0);
++	rtw89_phy_write32_idx(rtwdev, 0x09a4, 0x1c, 0x7, RTW89_PHY_1);
++	rtw89_phy_write32(rtwdev, 0x458c,
++			  (rtw89_phy_read32(rtwdev, 0x458c) & ~0xf0000000) | 0x30000000);
++	rtw89_phy_write32_mask(rtwdev, 0x45b4, 0x1e0000, 0x4);
++	rtw89_phy_write32_mask(rtwdev, 0x58dc, BIT(31) | BIT(30), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x58dc, BIT(31) | BIT(30), 0x3);
++	rtw89_phy_write32_mask(rtwdev, 0x78dc, BIT(31) | BIT(30), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x78dc, BIT(31) | BIT(30), 0x3);
++
++	rtw89_phy_write32_idx(rtwdev, 0x09a4, BIT(16), 0x1, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x4594, 0x7fc00000, (20 * 4) & 0x1ff, phy);
++
++	rtw89_phy_write32_idx(rtwdev, 0x0980, BIT(0), 0x1, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x0980, BIT(16), 0x1, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x0988, 0x3f, 0x3f, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x0704, BIT(1), 0x0, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x0c3c, BIT(9), 0x1, phy);
++	rtw89_phy_write32_mask(rtwdev, 0x2320, BIT(0), 0x1);
++	rtw89_phy_write32_idx(rtwdev, 0x0704, BIT(1), 0x1, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x09c4, BIT(4), 0x1, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x09c4, 0xffffff00, 500, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x09c8, MASKDWORD, 4096, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x09c0, BIT(0), 0x1, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x09c0, BIT(0), 0x0, phy);
++
++	msleep(15);
++
++	rtw89_phy_write32_idx(rtwdev, 0x09c4, BIT(4), 0x0, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x0c3c, BIT(9), 0x0, phy);
++	if (chan->band_type == RTW89_BAND_2G)
++		rtw89_phy_write32_mask(rtwdev, 0x2320, BIT(0), 0x0);
++
++	for (i = 0; i < RF_PATH_NUM_8852C; i++) {
++		u8 kidx = dpk->cur_idx[i];
++		s8 txagc_base;
++
++		txagc_base = (s8)(rtw89_phy_read32_mask(rtwdev, 0x1c60 + (i << 13),
++							0xff000000) +
++				  0x78 - dpk->pwsf_df[i]);
++		dpk->bp[i][kidx].txagc_trk_base_edpk = txagc_base + 2;
++		dpk->bp[i][kidx].ther_trk_base_edpk = _read_thermal(rtwdev, i);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(bb_reg); i++)
++		rtw89_phy_write32(rtwdev, bb_reg[i], bb_bkup[i]);
++
++	rtw89_phy_write32_idx(rtwdev, 0x4594, 0x7fc00000, cur_tx_pwr, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x458c, 0xf0000000, cur_tx_path, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x45b4, 0x1e0000, cur_tx_map, phy);
++
++	rtw89_phy_write32_idx(rtwdev, 0x0980, BIT(0), 0x0, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x0980, BIT(16), 0x0, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x0988, 0xfff, 0x0, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x0994, 0xf0, 0x0, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x09a4, BIT(10), 0x0, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x09a4, 0x1c, 0x0, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x09a4, BIT(16), 0x0, phy);
++	rtw89_phy_write32_idx(rtwdev, 0x09a4, BIT(31), 0x0, phy);
++
++	if (!tssi_status)
++		_tssi_disable(rtwdev, phy);
++}
++
++static void _edpk(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy,
++		  enum rtw89_chanctx_idx chanctx_idx)
++{
++	static const u32 kip_reg[6] = {
++		0xc0e4, 0xc0ec, 0xc0e8, 0xc0d4, 0xc0d8, 0x813c,
++	};
++	static const u32 bb_reg[9] = {
++		0x5890, 0x5880, 0x5884, 0x7890, 0x7880, 0x7884,
++		0xc0c4, 0x12a0, 0x32a0,
++	};
++	static const u32 rf_reg[6] = {0xdf, 0x8f, 0x02, 0xa3, 0x5, 0x10005};
++	const struct rtw89_chan *chan = rtw89_chan_get(rtwdev, chanctx_idx);
++	struct rtw89_dpk_info *dpk = &rtwdev->dpk;
++	u32 kip_bkup[RF_PATH_NUM_8852C][6];
++	u32 rf_bkup[RF_PATH_NUM_8852C][6];
++	u32 bb_bkup[9];
++	u8 path, i;
++
++	for (i = 0; i < ARRAY_SIZE(bb_reg); i++)
++		bb_bkup[i] = rtw89_phy_read32(rtwdev, bb_reg[i]);
++
++	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++		u8 kidx = 0;
++
++		dpk->cur_idx[path] = kidx;
++		dpk->bp[path][kidx].path_ok = 0;
++		dpk->bp[path][kidx].band = chan->band_type;
++		dpk->bp[path][kidx].ch = chan->channel;
++		dpk->bp[path][kidx].bw = chan->band_width;
++
++		for (i = 0; i < ARRAY_SIZE(kip_reg); i++)
++			kip_bkup[path][i] = rtw89_phy_read32(rtwdev, kip_reg[i] + (path << 8));
++		for (i = 0; i < ARRAY_SIZE(rf_reg); i++)
++			rf_bkup[path][i] = rtw89_read_rf(rtwdev, path, rf_reg[i], RFREG_MASK);
++	}
++
++	_edpk_pre_tx(rtwdev, phy, chan);
++
++	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++		if (rtwdev->is_tssi_mode[path])
++			rtw89_phy_write32_mask(rtwdev, 0x5818 + (path << 13), BIT(30), 0x1);
++	}
++
++	_edpk_efem_control(rtwdev, rtwdev->efuse.rfe_type);
++
++	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++		rtw89_phy_write32_mask(rtwdev, 0x81ac + (path << 8), 0xfc0000, 0x2b);
++		rtw89_write_rf(rtwdev, path, 0x10005, BIT(0), 0x0);
++		rtw89_write_rf(rtwdev, path, 0x5, BIT(0), 0x0);
++	}
++
++	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++		enum rtw89_rf_path rx_path = path == RF_PATH_A ? RF_PATH_B : RF_PATH_A;
++		u8 kidx = dpk->cur_idx[path];
++		bool is_fail;
++
++		_edpk_bb_afe_setting(rtwdev, RF_PATH_A);
++		_edpk_bb_afe_setting(rtwdev, RF_PATH_B);
++
++		rtw89_write_rf(rtwdev, path, 0x10005, RFREG_MASK, 0x03ffd);
++		rtw89_write_rf(rtwdev, rx_path, 0x10005, RFREG_MASK, 0x03ffd);
++		_edpk_rf_setting(rtwdev, path, kidx);
++
++		_set_rx_dck(rtwdev, phy, rx_path, false);
++
++		rtw89_phy_write32(rtwdev, 0x8008, 0x00000080);
++		rtw89_phy_write32(rtwdev, 0x8088, 0x807f030a);
++		_edpk_kip_preset(rtwdev, path, kidx);
++
++		rtw89_phy_write32_mask(rtwdev, 0x56cc + (path << 13), BIT(28), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x580c + (path << 13), BIT(15), 0x1);
++		_edpk_kip_set_txagc(rtwdev, path, 20);
++		_dpk_tpg_sel(rtwdev, path, kidx);
++
++		is_fail = _edpk_agc(rtwdev, path, kidx, 20);
++		if (!is_fail) {
++			_edpk_idl_mpa(rtwdev, path, kidx);
++			_edpk_on(rtwdev, path, kidx);
++		} else {
++			rtw89_phy_write32_mask(rtwdev, 0x81bc + (path << 8),
++					       0xf0000000, 0x0);
++		}
++
++		rtw89_phy_write32_mask(rtwdev, 0x5670 + (path << 13), BIT(1), 0x0);
++		rtw89_write_rf(rtwdev, path, RR_MOD, RR_MOD_MASK, RF_RX);
++		_edpk_kip_restore(rtwdev, path);
++	}
++
++	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++		rtw89_phy_write32_mask(rtwdev, 0x81ac + (path << 8), 0xfc0000,
++				       dpk->bnd_dpd[path]);
++		rtw89_phy_write32_mask(rtwdev, 0x81f0 + (path << 8), 0x1ff,
++				       dpk->pwsf_df[path]);
++
++		for (i = 0; i < ARRAY_SIZE(rf_reg); i++)
++			rtw89_write_rf(rtwdev, path, rf_reg[i], RFREG_MASK,
++				       rf_bkup[path][i]);
++		_edpk_bb_afe_restore(rtwdev, path);
++
++		if (rtwdev->is_tssi_mode[path])
++			rtw89_phy_write32_mask(rtwdev, 0x5818 + (path << 13), BIT(30), 0x0);
++
++		for (i = 0; i < ARRAY_SIZE(kip_reg); i++)
++			rtw89_phy_write32(rtwdev, kip_reg[i] + (path << 8),
++					  kip_bkup[path][i]);
++	}
++
++	for (i = 0; i < ARRAY_SIZE(bb_reg); i++)
++		rtw89_phy_write32(rtwdev, bb_reg[i], bb_bkup[i]);
++}
++
++static void _edpk_track(struct rtw89_dev *rtwdev)
++{
++	struct rtw89_dpk_info *dpk = &rtwdev->dpk;
++	u8 path;
++
++	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++		u8 kidx = dpk->cur_idx[path];
++		s8 txagc_cur;
++		int delta_txagc;
++		u8 pwsf;
++
++		if (dpk->bp[path][kidx].band != RTW89_BAND_5G ||
++		    !dpk->bp[path][kidx].path_ok)
++			continue;
++
++		txagc_cur = (s8)rtw89_phy_read32_mask(rtwdev, 0x1c60 + (path << 13),
++						      0xff000000);
++		delta_txagc = clamp_t(int,
++				      (int)txagc_cur -
++				      (int)dpk->bp[path][kidx].txagc_trk_base_edpk,
++				      -48, 48);
++		pwsf = (u8)(dpk->pwsf_df[path] - delta_txagc);
++		rtw89_phy_write32_mask(rtwdev, 0x81f0 + (path << 8), 0x1ff, pwsf);
++	}
++}
++
+ void rtw8852c_dpk_init(struct rtw89_dev *rtwdev)
+ {
+ 	struct rtw89_dpk_info *dpk = &rtwdev->dpk;
++	u8 path;
+ 
+ 	dpk->is_dpk_enable = true;
+ 	dpk->is_dpk_reload_en = false;
++
++	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++		dpk->bnd_dpd[path] = rtw89_phy_read32_mask(rtwdev,
++							   0x81ac + (path << 8),
++							   0xfc0000);
++		dpk->pwsf_df[path] = rtw89_phy_read32_mask(rtwdev,
++							   0x81f0 + (path << 8),
++							   0x1ff);
++	}
++	dpk->edpk_dgain_thrs = 0xa00;
++	dpk->edpk_en = device_property_read_bool(rtwdev->dev, "realtek,pa-coupler");
++
++	if (rtw89_is_ap_fw(rtwdev) && rtwdev->efuse.rfe_type == 54) {
++		rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_0, 0xd22c,
++					     0x1f800000, 0x27);
++		rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_0, 0xd230,
++					     0x0003ffff, 0x24924);
++		if (rtwdev->dbcc_en) {
++			rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_1, 0xd22c,
++						     0x1f800000, 0x27);
++			rtw89_mac_txpwr_write32_mask(rtwdev, RTW89_PHY_1, 0xd230,
++						     0x0003ffff, 0x24924);
++		}
++	}
+ }
+ 
+ void rtw8852c_dpk(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy_idx,
+ 		  enum rtw89_chanctx_idx chanctx_idx)
+ {
++	const struct rtw89_chan *chan = rtw89_chan_get(rtwdev, chanctx_idx);
+ 	u32 tx_en;
+ 	u8 phy_map = rtw89_btc_phymap(rtwdev, phy_idx, 0, chanctx_idx);
+ 
+@@ -4326,7 +6092,10 @@ void rtw8852c_dpk(struct rtw89_dev *rtwd
+ 	rtw89_chip_stop_sch_tx(rtwdev, phy_idx, &tx_en, RTW89_SCH_TX_SEL_ALL);
+ 	_wait_rx_mode(rtwdev, _kpath(rtwdev, phy_idx));
+ 
+-	_dpk(rtwdev, phy_idx, false, chanctx_idx);
++	if (chan->band_type == RTW89_BAND_5G && _edpk_is_supported(rtwdev))
++		_edpk(rtwdev, phy_idx, chanctx_idx);
++	else
++		_dpk(rtwdev, phy_idx, false, chanctx_idx);
+ 
+ 	rtw89_chip_resume_sch_tx(rtwdev, phy_idx, tx_en);
+ 	rtw89_btc_ntfy_wl_rfk(rtwdev, phy_map, BTC_WRFKT_DPK, BTC_WRFK_STOP);
+@@ -4334,14 +6103,299 @@ void rtw8852c_dpk(struct rtw89_dev *rtwd
+ 
+ void rtw8852c_dpk_track(struct rtw89_dev *rtwdev)
+ {
++	if (_edpk_is_supported(rtwdev)) {
++		_edpk_track(rtwdev);
++		return;
++	}
++
+ 	_dpk_track(rtwdev);
+ }
+ 
++static void _tssi_alimentk_correct(struct rtw89_dev *rtwdev,
++				   enum rtw89_rf_path path, u32 addr,
++				   u32 mask, s32 corr)
++{
++	u32 reg = addr + (path << 13);
++	s32 val;
++
++	val = sign_extend32(rtw89_phy_read32_mask(rtwdev, reg, mask), 9) + corr;
++	val = clamp(val, -512, 511);
++	rtw89_phy_write32_mask(rtwdev, reg, mask, val & 0x3ff);
++}
++
++static int _tssi_alimentk_measure(struct rtw89_dev *rtwdev,
++				  enum rtw89_rf_path path, u32 *cw)
++{
++	u32 ofst = path << 13;
++	u32 val;
++	int ret;
++
++	rtw89_phy_write32_mask(rtwdev, 0x5820 + ofst, BIT(31), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x5820 + ofst, BIT(31), 0x1);
++	fsleep(1000);
++
++	ret = read_poll_timeout(rtw89_phy_read32, val, val & BIT(16),
++				500, 5000, false, rtwdev, 0x1c18 + ofst);
++	if (ret) {
++		rtw89_warn(rtwdev, "[TSSI] S%d alimentk measure timeout\n", path);
++		return ret;
++	}
++
++	*cw = rtw89_phy_read32(rtwdev, 0x1c18 + ofst) & 0x3ff;
++	return 0;
++}
++
++static void _tssi_alimentk_efem(struct rtw89_dev *rtwdev,
++				enum rtw89_rf_path path,
++				const struct rtw89_chan *chan)
++{
++	static const s16 pwr_2g[4] = {32, 4, 8, -8};
++	static const s16 pwr_5g[4] = {48, 40, 8, -8};
++	static const u32 bb_bkup_reg[4] = {0x12b8, 0x32b8, 0x030c, 0x032c};
++	const s16 *pwr = chan->band_type == RTW89_BAND_2G ? pwr_2g : pwr_5g;
++	u32 bb_bkup[4] = {};
++	u32 ofst = path << 13;
++	u32 cw[4] = {};
++	s32 corr;
++	int i, ret = 0;
++
++	if (chan->band_type != RTW89_BAND_2G) {
++		for (i = 0; i < ARRAY_SIZE(bb_bkup_reg); i++)
++			bb_bkup[i] = rtw89_phy_read32(rtwdev, bb_bkup_reg[i]);
++		rtw89_phy_write32_mask(rtwdev, 0x12b8, BIT(30), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x32b8, BIT(30), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x030c, 0xff000000, 0x1f);
++		rtw89_phy_write32_mask(rtwdev, 0x030c, 0xff000000, 0x13);
++		rtw89_phy_write32_mask(rtwdev, 0x032c, 0xffff0000, 0x0001);
++		rtw89_phy_write32_mask(rtwdev, 0x032c, 0xffff0000, 0x0041);
++	}
++
++	rtw89_phy_write32_mask(rtwdev, 0x2008, 0x01ffffff, 0xfffff);
++	rtw89_phy_write32_mask(rtwdev, 0x5688 + ofst, 0x03ff0000, 0x3a1);
++	rtw89_phy_write32_mask(rtwdev, 0x5680 + ofst, 0x000ffff0, 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x5680 + ofst, 0x07f00000, 0x7f);
++	rtw89_phy_write32_mask(rtwdev, 0x5680 + ofst, 0xf0000000, 0x2);
++	rtw89_phy_write32_mask(rtwdev, 0x5680 + ofst, BIT(27), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x5684 + ofst, 0x7f, 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x5684 + ofst, 0x007f0000, 0x8);
++	rtw89_phy_write32_mask(rtwdev, 0x5688 + ofst, BIT(30), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x120c + ofst, 0xf000, 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x56cc + ofst, BIT(28), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x56cc + ofst, 0x0ff80000, pwr[0] & 0x1ff);
++	rtw89_phy_write32_mask(rtwdev, 0x5864 + ofst, BIT(27), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x5680 + ofst, BIT(2), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x5680 + ofst, BIT(2), 0x0);
++	fsleep(2000);
++
++	for (i = 0; i < 4; i++) {
++		if (i)
++			rtw89_phy_write32_mask(rtwdev, 0x56cc + ofst, 0x0ff80000,
++					       pwr[i] & 0x1ff);
++		ret = _tssi_alimentk_measure(rtwdev, path, &cw[i]);
++		if (ret)
++			break;
++		if (i == 1) {
++			corr = (s32)cw[0] - (s32)cw[1] - (pwr[0] - pwr[1]) * 2;
++			_tssi_alimentk_correct(rtwdev, path, 0x5638, 0x3ff, corr);
++			_tssi_alimentk_correct(rtwdev, path, 0x5644, 0x3ff, corr);
++		} else if (i == 3) {
++			corr = (s32)cw[2] - (s32)cw[3] - (pwr[2] - pwr[3]) * 2;
++			_tssi_alimentk_correct(rtwdev, path, 0x5634, 0x3ff00000, corr);
++			_tssi_alimentk_correct(rtwdev, path, 0x5640, 0x3ff00000, corr);
++			_tssi_alimentk_correct(rtwdev, path, 0x5634, 0x000ffc00, corr);
++			_tssi_alimentk_correct(rtwdev, path, 0x5640, 0x000ffc00, corr);
++		}
++	}
++
++	rtw89_phy_write32_mask(rtwdev, 0x5680 + ofst, BIT(3), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x5684 + ofst, BIT(7), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x5684 + ofst, BIT(7), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x5864 + ofst, BIT(27), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x56cc + ofst, BIT(28), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x033c, 0xff000000, 0x1f);
++	rtw89_phy_write32_mask(rtwdev, 0x023c, 0xffff0000, 0x2001);
++	rtw89_phy_write32_mask(rtwdev, 0x5670 + ofst, BIT(0), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x02fc, BIT(16 + path), 0x1);
++	rtw89_phy_write32_mask(rtwdev, 0x02fc, BIT(20 + path), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x5670 + ofst, BIT(0), 0x0);
++	rtw89_phy_write32_mask(rtwdev, 0x02fc, BIT(16 + path), 0x0);
++
++	if (chan->band_type != RTW89_BAND_2G) {
++		for (i = 0; i < ARRAY_SIZE(bb_bkup_reg); i++)
++			rtw89_phy_write32(rtwdev, bb_bkup_reg[i], bb_bkup[i]);
++	}
++}
++
++static void _txgapk_one_shot(struct rtw89_dev *rtwdev, u8 path, u32 cmd)
++{
++	u32 val;
++
++	if (rtw89_phy_read32_mask(rtwdev, 0xbff8, MASKBYTE0)) {
++		rtw89_phy_write32_mask(rtwdev, 0x8010, MASKBYTE0, 0x0);
++		udelay(1);
++	}
++
++	rtw89_phy_write32(rtwdev, 0x8000, cmd + (path << 4));
++	read_poll_timeout_atomic(rtw89_phy_read32_mask, val, val == 0x55,
++				 10, 20000, false, rtwdev, 0xbff8, MASKBYTE0);
++	udelay(1);
++	read_poll_timeout_atomic(rtw89_phy_read32_mask, val, val == 0x8000,
++				 1, 2000, false, rtwdev, 0x80fc, MASKLWORD);
++	udelay(1);
++	rtw89_phy_write32_mask(rtwdev, 0x8010, MASKBYTE0, 0x0);
++}
++
++void rtw8852c_txgapk(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy_idx,
++		     enum rtw89_chanctx_idx chanctx_idx)
++{
++	static const u32 kip_reg[] = {
++		0x813c, 0x8124, 0x8120, 0xc0c4, 0xc0e8, 0xc0d4, 0xc0d8,
++	};
++	static const u32 rf_reg[] = {0x0, 0x10005, 0xdf};
++	const struct rtw89_chan *chan = rtw89_chan_get(rtwdev, chanctx_idx);
++	u32 kip_saved[RF_PATH_NUM_8852C][ARRAY_SIZE(kip_reg)];
++	u32 rf_saved[RF_PATH_NUM_8852C][ARRAY_SIZE(rf_reg)];
++	u32 tx_en;
++	u8 kpath = _kpath(rtwdev, phy_idx);
++	u8 path;
++	int i;
++
++	if (chan->band_type != RTW89_BAND_5G)
++		return;
++
++	rtw89_chip_stop_sch_tx(rtwdev, phy_idx, &tx_en, RTW89_SCH_TX_SEL_ALL);
++	_wait_rx_mode(rtwdev, kpath);
++
++	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++		if (!(kpath & BIT(path)))
++			continue;
++		rtw89_write_rf(rtwdev, path, 0x10055, BIT(19), 0x0);
++		for (i = 0; i < ARRAY_SIZE(kip_reg); i++)
++			kip_saved[path][i] =
++				rtw89_phy_read32(rtwdev, kip_reg[i] + (path << 8));
++		for (i = 0; i < ARRAY_SIZE(rf_reg); i++)
++			rf_saved[path][i] =
++				rtw89_read_rf(rtwdev, path, rf_reg[i], RFREG_MASK);
++	}
++
++	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++		u32 clk = 0x12a0 + (path << 13);
++		u32 ctrl = 0x5670 + (path << 13);
++		u32 itqt = 0x81cc + (path << 8);
++
++		if (!(kpath & BIT(path)))
++			continue;
++
++		rtw89_write_rf(rtwdev, path, 0xd3, 0x100, 0x0);
++		rtw89_write_rf(rtwdev, path, 0x18, BIT(19), 0x0);
++		rtw89_write_rf(rtwdev, path, 0x10018, BIT(19), 0x0);
++		rtw89_write_rf(rtwdev, path, 0xd3, 0x100, 0x1);
++		rtw8852c_disable_rxagc(rtwdev, path, 0x0);
++
++		rtw89_write_rf(rtwdev, path, 0x10005, BIT(0), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(16 + path), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(20 + path), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(24 + path), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(28 + path), 0x0);
++		rtw89_phy_write32(rtwdev, ctrl, 0xf801fffd);
++		rtw89_phy_write32_mask(rtwdev, clk, BIT(15), 0x0);
++		rtw89_phy_write32_mask(rtwdev, clk, 0x7000, 0x7);
++		rtw89_phy_write32_mask(rtwdev, clk, BIT(15), 0x1);
++		rtw8852c_rxck_force(rtwdev, path, true, ADC_1920M);
++		if (path == RF_PATH_B) {
++			rtw89_phy_write32_mask(rtwdev, 0xc1d4, 0x0c000000, 0x1);
++			rtw89_phy_write32_mask(rtwdev, 0xc1d8, 0x1e0, 0xb);
++		}
++		rtw89_phy_write32_mask(rtwdev, 0x12b8 + (path << 13), BIT(30), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x030c, 0xff000000, 0x1f);
++		rtw89_phy_write32_mask(rtwdev, 0x030c, 0xff000000, 0x13);
++		rtw89_phy_write32_mask(rtwdev, 0x032c, 0xffff0000, 0x0001);
++		rtw89_phy_write32_mask(rtwdev, 0x032c, 0xffff0000, 0x0041);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(20 + path), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(28 + path), 0x1);
++
++		rtw89_write_rf(rtwdev, path, 0x5, RFREG_MASK, 0x0);
++		rtw89_phy_write32(rtwdev, 0x8008, 0x80);
++		rtw89_phy_write32(rtwdev, 0x8088, 0x81ff010a);
++		rtw89_write_rf(rtwdev, path, 0x0, 0xf0000, 0x5);
++		rtw89_write_rf(rtwdev, path, 0x0, 0x3e0, 0x12);
++		rtw89_write_rf(rtwdev, path, 0xdf, 0x1000, 0x1);
++		rtw89_write_rf(rtwdev, path, 0x9e, 0x100, 0x0);
++		rtw89_write_rf(rtwdev, path, 0x8c, 0xf, 0x2);
++		rtw89_write_rf(rtwdev, path, 0x98, 0xf000, 0x3);
++		rtw89_write_rf(rtwdev, path, 0x92, BIT(0), 0x0);
++		rtw89_write_rf(rtwdev, path, 0x92, BIT(0), 0x1);
++		fsleep(100);
++		rtw89_write_rf(rtwdev, path, 0x92, BIT(0), 0x0);
++
++		rtw89_phy_write32_mask(rtwdev, 0x80e4, 0x3f, 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x801c, 0xe0000, 0x2);
++		rtw89_phy_write32_mask(rtwdev, 0x80e0, 0x1f0, 0x7);
++		rtw89_phy_write32_mask(rtwdev, 0x80e0, 0xf000, 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x8038, 0x3f0000, 0x24);
++		rtw89_phy_write32_mask(rtwdev, 0x8158 + (path << 8), 0x1fffff, 0x2aa8);
++		rtw89_phy_write32_mask(rtwdev, ctrl, BIT(1), 0x1);
++		rtw89_phy_write32_mask(rtwdev, itqt, 0x3f, 0x9);
++		rtw89_phy_write32_mask(rtwdev, 0x802c, 0x0fff0000, 0x9);
++		_txgapk_one_shot(rtwdev, path, 0x1019);
++		rtw89_phy_write32_mask(rtwdev, itqt, 0x3f, 0x3f);
++		_txgapk_one_shot(rtwdev, path, 0x1519);
++		rtw89_phy_write32_mask(rtwdev, ctrl, BIT(1), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x80e0, BIT(0), 0x0);
++
++		rtw89_phy_write32_mask(rtwdev, 0x80e0, 0x1f0, 0x7);
++		rtw89_phy_write32_mask(rtwdev, 0x8038, 0x3f0000, 0x9);
++		rtw89_phy_write32_mask(rtwdev, 0x8170 + (path << 8), 0x1fffff, 0x0);
++		rtw89_phy_write32_mask(rtwdev, ctrl, BIT(1), 0x1);
++		rtw89_phy_write32(rtwdev, itqt, 0x9);
++		rtw89_phy_write32_mask(rtwdev, 0x802c, 0x0fff0000, 0x9);
++		_txgapk_one_shot(rtwdev, path, 0x1119);
++		rtw89_phy_write32_mask(rtwdev, itqt, 0x3f, 0x3f);
++		_txgapk_one_shot(rtwdev, path, 0x1619);
++		rtw89_phy_write32_mask(rtwdev, ctrl, BIT(1), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x801c, 0xe0000, 0x0);
++
++		_txgapk_one_shot(rtwdev, path, 0x1219);
++		rtw89_phy_write32(rtwdev, 0x8008, 0x0);
++		rtw89_phy_write32(rtwdev, 0x8088, 0x80000000);
++		rtw89_write_rf(rtwdev, path, 0xef, BIT(2), 0x0);
++		rtw89_write_rf(rtwdev, path, 0x0, 0xf0000, 0x3);
++		rtw89_write_rf(rtwdev, path, 0x5, RFREG_MASK, 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x12b8 + (path << 13), BIT(30), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(16 + path), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(20 + path), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(24 + path), 0x1);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(28 + path), 0x0);
++		rtw89_phy_write32(rtwdev, ctrl, 0x0);
++		rtw89_phy_write32_mask(rtwdev, clk, 0xff000, 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(16 + path), 0x0);
++		rtw89_phy_write32_mask(rtwdev, 0x20fc, BIT(24 + path), 0x0);
++		rtw89_write_rf(rtwdev, path, 0x10005, BIT(0), 0x1);
++	}
++
++	for (path = 0; path < RF_PATH_NUM_8852C; path++) {
++		if (!(kpath & BIT(path)))
++			continue;
++		for (i = 0; i < ARRAY_SIZE(kip_reg); i++)
++			rtw89_phy_write32(rtwdev, kip_reg[i] + (path << 8),
++					  kip_saved[path][i]);
++		for (i = 0; i < ARRAY_SIZE(rf_reg); i++)
++			rtw89_write_rf(rtwdev, path, rf_reg[i], RFREG_MASK,
++				       rf_saved[path][i]);
++		rtw89_write_rf(rtwdev, path, 0x5, RFREG_MASK, 0x1);
++		rtw8852c_disable_rxagc(rtwdev, path, 0x1);
++	}
++
++	rtw89_chip_resume_sch_tx(rtwdev, phy_idx, tx_en);
++}
++
+ void rtw8852c_tssi(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy,
+ 		   enum rtw89_chanctx_idx chanctx_idx)
+ {
+ 	const struct rtw89_chan *chan = rtw89_chan_get(rtwdev, chanctx_idx);
++	bool efem = rtw8852c_rfk_ap_efem(rtwdev);
+ 	u32 i, path = RF_PATH_A, path_max = RF_PATH_NUM_8852C;
++	u32 tx_en;
+ 
+ 	rtw89_debug(rtwdev, RTW89_DBG_TSSI, "[TSSI] %s: phy=%d\n", __func__, phy);
+ 
+@@ -4368,6 +6422,13 @@ void rtw8852c_tssi(struct rtw89_dev *rtw
+ 		_tssi_set_aligk_default(rtwdev, phy, i, chan);
+ 		_tssi_set_slope(rtwdev, phy, i);
+ 		_tssi_run_slope(rtwdev, phy, i);
++		if (efem) {
++			_tssi_set_efuse_to_slope(rtwdev, phy, chan);
++			rtw89_chip_stop_sch_tx(rtwdev, phy, &tx_en,
++					       RTW89_SCH_TX_SEL_ALL);
++			_tssi_alimentk_efem(rtwdev, i, chan);
++			rtw89_chip_resume_sch_tx(rtwdev, phy, tx_en);
++		}
+ 	}
+ 
+ 	_tssi_enable(rtwdev, phy);
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk.h
+@@ -10,6 +10,8 @@
+ void rtw8852c_mcc_get_ch_info(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy);
+ void rtw8852c_rck(struct rtw89_dev *rtwdev);
+ void rtw8852c_dack(struct rtw89_dev *rtwdev, enum rtw89_chanctx_idx chanctx_idx);
++void rtw8852c_txgapk(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy_idx,
++		     enum rtw89_chanctx_idx chanctx_idx);
+ void rtw8852c_iqk(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy_idx,
+ 		  enum rtw89_chanctx_idx chanctx_idx);
+ void rtw8852c_rx_dck(struct rtw89_dev *rtwdev, enum rtw89_phy_idx phy_idx, bool is_afe);
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk_table.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk_table.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk_table.c
+@@ -779,3 +779,200 @@ static const struct rtw89_reg5_def rtw88
+ };
+ 
+ RTW89_DECLARE_RFK_TBL(rtw8852c_tssi_disable_defs_b);
++
++static const struct rtw89_reg5_def rtw8852c_tssi_sys_efem_defs[] = {
++	RTW89_DECL_RFK_WM(0x12bc, 0x000ffff0, 0xb5b5),
++	RTW89_DECL_RFK_WM(0x32bc, 0x000ffff0, 0xb5b5),
++	RTW89_DECL_RFK_WM(0x0300, 0xff000000, 0x16),
++	RTW89_DECL_RFK_WM(0x0304, 0x0000ffff, 0x1f19),
++	RTW89_DECL_RFK_WM(0x0308, 0xff000000, 0x1d),
++	RTW89_DECL_RFK_WM(0x0314, 0xffff0000, 0x2041),
++	RTW89_DECL_RFK_WM(0x0318, 0xffffffff, 0x20012041),
++	RTW89_DECL_RFK_WM(0x0324, 0xffff0000, 0x2001),
++	RTW89_DECL_RFK_WM(0x0020, 0x00006000, 0x3),
++	RTW89_DECL_RFK_WM(0x0024, 0x00006000, 0x3),
++	RTW89_DECL_RFK_WM(0x0704, 0xffff0000, 0x601e),
++	RTW89_DECL_RFK_WM(0x2704, 0xffff0000, 0x601e),
++	RTW89_DECL_RFK_WM(0x0700, 0xf0000000, 0x4),
++	RTW89_DECL_RFK_WM(0x2700, 0xf0000000, 0x4),
++	RTW89_DECL_RFK_WM(0x0650, 0x3c000000, 0x0),
++	RTW89_DECL_RFK_WM(0x2650, 0x3c000000, 0x0),
++};
++
++RTW89_DECLARE_RFK_TBL(rtw8852c_tssi_sys_efem_defs);
++
++static const struct rtw89_reg5_def rtw8852c_tssi_txpwr_ctrl_bb_efem_defs_a[] = {
++	RTW89_DECL_RFK_WM(0x566c, 0x00001000, 0x0),
++	RTW89_DECL_RFK_WM(0x5800, 0xffffffff, 0x003f807f),
++	RTW89_DECL_RFK_WM(0x580c, 0x0000007f, 0x40),
++	RTW89_DECL_RFK_WM(0x580c, 0x0fffff00, 0x00040),
++	RTW89_DECL_RFK_WM(0x5810, 0xffffffff, 0x59010000),
++	RTW89_DECL_RFK_WM(0x5814, 0x00000fff, 0x000),
++	RTW89_DECL_RFK_WM(0x5814, 0x00001000, 0x1),
++	RTW89_DECL_RFK_WM(0x5814, 0x00004000, 0x1),
++	RTW89_DECL_RFK_WM(0x5814, 0x00038000, 0x5),
++	RTW89_DECL_RFK_WM(0x5814, 0x01c00000, 0x0),
++	RTW89_DECL_RFK_WM(0x5814, 0xf8000000, 0x00),
++	RTW89_DECL_RFK_WM(0x5818, 0xffffffff, 0x002c18e8),
++	RTW89_DECL_RFK_WM(0x581c, 0x000fffff, 0x80280),
++	RTW89_DECL_RFK_WM(0x581c, 0x00100000, 0x0),
++	RTW89_DECL_RFK_WM(0x581c, 0x20000000, 0x1),
++	RTW89_DECL_RFK_WM(0x5820, 0xffffffff, 0x00000080),
++	RTW89_DECL_RFK_WM(0x58e8, 0x0000003f, 0x03),
++	RTW89_DECL_RFK_WM(0x5860, 0x80000000, 0x0),
++	RTW89_DECL_RFK_WM(0x5864, 0x07ffffff, 0x00801ff),
++	RTW89_DECL_RFK_WM(0x5898, 0xffffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x589c, 0xffffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x58a4, 0x000000ff, 0x16),
++	RTW89_DECL_RFK_WM(0x58b4, 0x7fffffff, 0x0a002000),
++	RTW89_DECL_RFK_WM(0x58b8, 0x7fffffff, 0x00007628),
++	RTW89_DECL_RFK_WM(0x58bc, 0x07ffffff, 0x7a7807f),
++	RTW89_DECL_RFK_WM(0x58c0, 0xfffe0000, 0x003f),
++	RTW89_DECL_RFK_WM(0x58c4, 0xffffffff, 0x0003ffff),
++	RTW89_DECL_RFK_WM(0x58c8, 0x00ffffff, 0x000000),
++	RTW89_DECL_RFK_WM(0x58c8, 0xf0000000, 0x0),
++	RTW89_DECL_RFK_WM(0x58cc, 0xffffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x58d0, 0x07ffffff, 0x2008101),
++	RTW89_DECL_RFK_WM(0x58d4, 0x000000ff, 0x00),
++	RTW89_DECL_RFK_WM(0x58d4, 0x0003fe00, 0x0ff),
++	RTW89_DECL_RFK_WM(0x58d4, 0x07fc0000, 0x100),
++	RTW89_DECL_RFK_WM(0x58dc, 0x0001ffff, 0x0807f),
++	RTW89_DECL_RFK_WM(0x58dc, 0xfff00000, 0xc00),
++	RTW89_DECL_RFK_WM(0x58f0, 0x0003ffff, 0x001ff),
++	RTW89_DECL_RFK_WM(0x58f4, 0x000fffff, 0x000),
++	RTW89_DECL_RFK_WM(0x58f8, 0x000fffff, 0x000),
++};
++
++RTW89_DECLARE_RFK_TBL(rtw8852c_tssi_txpwr_ctrl_bb_efem_defs_a);
++
++static const struct rtw89_reg5_def rtw8852c_tssi_txpwr_ctrl_bb_efem_defs_b[] = {
++	RTW89_DECL_RFK_WM(0x766c, 0x00001000, 0x0),
++	RTW89_DECL_RFK_WM(0x7800, 0xffffffff, 0x003f807f),
++	RTW89_DECL_RFK_WM(0x780c, 0x0000007f, 0x40),
++	RTW89_DECL_RFK_WM(0x780c, 0x0fffff00, 0x00040),
++	RTW89_DECL_RFK_WM(0x7810, 0xffffffff, 0x59010000),
++	RTW89_DECL_RFK_WM(0x7814, 0x00000fff, 0x000),
++	RTW89_DECL_RFK_WM(0x7814, 0x00001000, 0x1),
++	RTW89_DECL_RFK_WM(0x7814, 0x00004000, 0x1),
++	RTW89_DECL_RFK_WM(0x7814, 0x00038000, 0x5),
++	RTW89_DECL_RFK_WM(0x7814, 0x01c00000, 0x0),
++	RTW89_DECL_RFK_WM(0x7814, 0xf8000000, 0x00),
++	RTW89_DECL_RFK_WM(0x7818, 0xffffffff, 0x002c18e8),
++	RTW89_DECL_RFK_WM(0x781c, 0x000fffff, 0x80280),
++	RTW89_DECL_RFK_WM(0x781c, 0x00100000, 0x0),
++	RTW89_DECL_RFK_WM(0x781c, 0x20000000, 0x1),
++	RTW89_DECL_RFK_WM(0x7820, 0xffffffff, 0x00000080),
++	RTW89_DECL_RFK_WM(0x78e8, 0x0000003f, 0x03),
++	RTW89_DECL_RFK_WM(0x7860, 0x80000000, 0x0),
++	RTW89_DECL_RFK_WM(0x7864, 0x07ffffff, 0x00801ff),
++	RTW89_DECL_RFK_WM(0x7898, 0xffffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x789c, 0xffffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x78a4, 0x000000ff, 0x16),
++	RTW89_DECL_RFK_WM(0x78b4, 0x7fffffff, 0x0a002000),
++	RTW89_DECL_RFK_WM(0x78b8, 0x7fffffff, 0x00007628),
++	RTW89_DECL_RFK_WM(0x78bc, 0x07ffffff, 0x7a7807f),
++	RTW89_DECL_RFK_WM(0x78c0, 0xfffe0000, 0x003f),
++	RTW89_DECL_RFK_WM(0x78c4, 0xffffffff, 0x0003ffff),
++	RTW89_DECL_RFK_WM(0x78c8, 0x00ffffff, 0x000000),
++	RTW89_DECL_RFK_WM(0x78c8, 0xf0000000, 0x0),
++	RTW89_DECL_RFK_WM(0x78cc, 0xffffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x78d0, 0x07ffffff, 0x2008101),
++	RTW89_DECL_RFK_WM(0x78d4, 0x000000ff, 0x00),
++	RTW89_DECL_RFK_WM(0x78d4, 0x0003fe00, 0x0ff),
++	RTW89_DECL_RFK_WM(0x78d4, 0x07fc0000, 0x100),
++	RTW89_DECL_RFK_WM(0x78dc, 0x0001ffff, 0x0807f),
++	RTW89_DECL_RFK_WM(0x78dc, 0xfff00000, 0xc00),
++	RTW89_DECL_RFK_WM(0x78f0, 0x0003ffff, 0x001ff),
++	RTW89_DECL_RFK_WM(0x78f4, 0x000fffff, 0x000),
++	RTW89_DECL_RFK_WM(0x78f8, 0x000fffff, 0x000),
++};
++
++RTW89_DECLARE_RFK_TBL(rtw8852c_tssi_txpwr_ctrl_bb_efem_defs_b);
++
++static const struct rtw89_reg5_def rtw8852c_tssi_dck_efem_defs_5g_a[] = {
++	RTW89_DECL_RFK_WM(0x580c, 0x0fff0000, 0x000),
++	RTW89_DECL_RFK_WM(0x5814, 0x00001000, 0x1),
++	RTW89_DECL_RFK_WM(0x5814, 0x0003c000, 0xb),
++	RTW89_DECL_RFK_WM(0x5814, 0x18000000, 0x0),
++};
++
++RTW89_DECLARE_RFK_TBL(rtw8852c_tssi_dck_efem_defs_5g_a);
++
++static const struct rtw89_reg5_def rtw8852c_tssi_dck_efem_defs_5g_b[] = {
++	RTW89_DECL_RFK_WM(0x780c, 0x0fff0000, 0x000),
++	RTW89_DECL_RFK_WM(0x7814, 0x00001000, 0x1),
++	RTW89_DECL_RFK_WM(0x7814, 0x0003c000, 0xb),
++	RTW89_DECL_RFK_WM(0x7814, 0x18000000, 0x0),
++};
++
++RTW89_DECLARE_RFK_TBL(rtw8852c_tssi_dck_efem_defs_5g_b);
++
++static const struct rtw89_reg5_def rtw8852c_tssi_set_aligk_default_efem_defs_a[] = {
++	RTW89_DECL_RFK_WM(0x5604, 0x80000000, 0x1),
++	RTW89_DECL_RFK_WM(0x5600, 0x3fffffff, 0x000000),
++	RTW89_DECL_RFK_WM(0x5604, 0x003fffff, 0x210000),
++	RTW89_DECL_RFK_WM(0x5630, 0x3fffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x5634, 0x3fffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x5638, 0x000fffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x563c, 0x3fffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x5640, 0x3fffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x5644, 0x000fffff, 0x00000000),
++};
++
++RTW89_DECLARE_RFK_TBL(rtw8852c_tssi_set_aligk_default_efem_defs_a);
++
++static const struct rtw89_reg5_def rtw8852c_tssi_set_aligk_default_efem_defs_b[] = {
++	RTW89_DECL_RFK_WM(0x7604, 0x80000000, 0x1),
++	RTW89_DECL_RFK_WM(0x7600, 0x3fffffff, 0x000000),
++	RTW89_DECL_RFK_WM(0x7604, 0x003fffff, 0x210000),
++	RTW89_DECL_RFK_WM(0x7630, 0x3fffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x7634, 0x3fffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x7638, 0x000fffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x763c, 0x3fffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x7640, 0x3fffffff, 0x00000000),
++	RTW89_DECL_RFK_WM(0x7644, 0x000fffff, 0x00000000),
++};
++
++RTW89_DECLARE_RFK_TBL(rtw8852c_tssi_set_aligk_default_efem_defs_b);
++
++static const struct rtw89_reg5_def rtw8852c_tssi_slope_efem_defs_a[] = {
++	RTW89_DECL_RFK_WM(0x5820, 0x80000000, 0x0),
++	RTW89_DECL_RFK_WM(0x5818, 0x10000000, 0x0),
++	RTW89_DECL_RFK_WM(0x5814, 0x00000800, 0x1),
++	RTW89_DECL_RFK_WM(0x581c, 0x20000000, 0x1),
++	RTW89_DECL_RFK_WM(0x58e8, 0x0000003f, 0x0f),
++	RTW89_DECL_RFK_WM(0x581c, 0x000003ff, 0x280),
++	RTW89_DECL_RFK_WM(0x581c, 0x000ffc00, 0x200),
++	RTW89_DECL_RFK_WM(0x58b8, 0x007f0000, 0x00),
++	RTW89_DECL_RFK_WM(0x58b8, 0x7f000000, 0x00),
++	RTW89_DECL_RFK_WM(0x58b4, 0x7f000000, 0x0a),
++	RTW89_DECL_RFK_WM(0x58b8, 0x0000007f, 0x28),
++	RTW89_DECL_RFK_WM(0x58b8, 0x00007f00, 0x76),
++	RTW89_DECL_RFK_WM(0x5810, 0x20000000, 0x0),
++	RTW89_DECL_RFK_WM(0x5814, 0x20000000, 0x1),
++	RTW89_DECL_RFK_WM(0x580c, 0x10000000, 0x0),
++	RTW89_DECL_RFK_WM(0x580c, 0x40000000, 0x0),
++};
++
++RTW89_DECLARE_RFK_TBL(rtw8852c_tssi_slope_efem_defs_a);
++
++static const struct rtw89_reg5_def rtw8852c_tssi_slope_efem_defs_b[] = {
++	RTW89_DECL_RFK_WM(0x7820, 0x80000000, 0x0),
++	RTW89_DECL_RFK_WM(0x7818, 0x10000000, 0x0),
++	RTW89_DECL_RFK_WM(0x7814, 0x00000800, 0x1),
++	RTW89_DECL_RFK_WM(0x781c, 0x20000000, 0x1),
++	RTW89_DECL_RFK_WM(0x78e8, 0x0000003f, 0x0f),
++	RTW89_DECL_RFK_WM(0x781c, 0x000003ff, 0x280),
++	RTW89_DECL_RFK_WM(0x781c, 0x000ffc00, 0x200),
++	RTW89_DECL_RFK_WM(0x78b8, 0x007f0000, 0x00),
++	RTW89_DECL_RFK_WM(0x78b8, 0x7f000000, 0x00),
++	RTW89_DECL_RFK_WM(0x78b4, 0x7f000000, 0x0a),
++	RTW89_DECL_RFK_WM(0x78b8, 0x0000007f, 0x28),
++	RTW89_DECL_RFK_WM(0x78b8, 0x00007f00, 0x76),
++	RTW89_DECL_RFK_WM(0x7810, 0x20000000, 0x0),
++	RTW89_DECL_RFK_WM(0x7814, 0x20000000, 0x1),
++	RTW89_DECL_RFK_WM(0x780c, 0x10000000, 0x0),
++	RTW89_DECL_RFK_WM(0x780c, 0x40000000, 0x0),
++};
++
++RTW89_DECLARE_RFK_TBL(rtw8852c_tssi_slope_efem_defs_b);
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk_table.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk_table.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c_rfk_table.h
+@@ -63,5 +63,14 @@ extern const struct rtw89_rfk_tbl rtw885
+ extern const struct rtw89_rfk_tbl rtw8852c_tssi_enable_defs_b_tbl;
+ extern const struct rtw89_rfk_tbl rtw8852c_tssi_disable_defs_a_tbl;
+ extern const struct rtw89_rfk_tbl rtw8852c_tssi_disable_defs_b_tbl;
++extern const struct rtw89_rfk_tbl rtw8852c_tssi_sys_efem_defs_tbl;
++extern const struct rtw89_rfk_tbl rtw8852c_tssi_txpwr_ctrl_bb_efem_defs_a_tbl;
++extern const struct rtw89_rfk_tbl rtw8852c_tssi_txpwr_ctrl_bb_efem_defs_b_tbl;
++extern const struct rtw89_rfk_tbl rtw8852c_tssi_dck_efem_defs_5g_a_tbl;
++extern const struct rtw89_rfk_tbl rtw8852c_tssi_dck_efem_defs_5g_b_tbl;
++extern const struct rtw89_rfk_tbl rtw8852c_tssi_set_aligk_default_efem_defs_a_tbl;
++extern const struct rtw89_rfk_tbl rtw8852c_tssi_set_aligk_default_efem_defs_b_tbl;
++extern const struct rtw89_rfk_tbl rtw8852c_tssi_slope_efem_defs_a_tbl;
++extern const struct rtw89_rfk_tbl rtw8852c_tssi_slope_efem_defs_b_tbl;
+ 
+ #endif
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/reg.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/reg.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/reg.h
+@@ -10339,7 +10339,7 @@
+ #define B_DRCK_EN BIT(6)
+ #define B_DRCK_VAL GENMASK(4, 0)
+ #define R_DRCK_RES 0xC0C8
+-#define B_DRCK_RES GENMASK(19, 15)
++#define B_DRCK_RES GENMASK(14, 10)
+ #define B_DRCK_POL BIT(3)
+ #define R_DRCK_V1 0xC0CC
+ #define B_DRCK_V1_SEL BIT(9)

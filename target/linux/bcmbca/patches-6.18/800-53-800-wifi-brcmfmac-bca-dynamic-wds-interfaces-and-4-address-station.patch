@@ -1,0 +1,560 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: dynamic WDS interfaces and a 4-address station
+
+With "dwds" set on an access point (bca_dwds, patch 777), the firmware gives
+each 4-address peer an interface of its own once hostapd has authorized it,
+announced by a WLC_E_IF event with role WDS. Patch 761 only logged it. This
+gives each such interface a netdev:
+
+- named "<ap>.sta<ifidx>" ("wds<bss>.<ifidx>" when that does not fit), without
+  a wireless_dev: netifd adds a "<vif>.staN" device to the networks of its vif
+  by itself, as for mac80211's 4-address stations, once the interface is up,
+  so the driver brings it up as hostapd does for those;
+- found by brcmf_get_ifp() through a second table, ifidx to interface, so the
+  peer's received frames and TX completions reach it; its frames go out on
+  its ifidx with indirect addressing, one ring to the peer;
+- frames for the peer that the access point's netdev is given go out on the
+  peer's interface too, with their EAPOL counted there, where the completion
+  finds it.
+
+A peer that leaves only puts its netdev to sleep (out of the table, carrier
+off, queue stopped, rings deleted), and the same ifidx wakes it again; the
+netdevs are freed when the driver detaches, after events have stopped and the
+bus is down, so the receive and completion paths never meet one being freed.
+They are registered from a work item, as cfg80211 can hold the RTNL while it
+waits for an IF event.
+
+The other end: a 4-address station (iw ... 4addr on, OpenWrt's "option wds")
+sets "dwds" on its bsscfg before it joins, with the radio down as the firmware
+wants and only when the value changes; WIPHY_FLAG_4ADDR_STATION is announced
+on BCA firmware.
+
+Nothing changes while neither end asks for dynamic WDS. Built without
+warnings; not yet tested with a 4-address peer.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/Makefile
+@@ -25,7 +25,8 @@ brcmfmac-objs += \
+ 		btcoex.o \
+ 		vendor.o \
+ 		pno.o \
+-		xtlv.o
++		xtlv.o \
++		wds.o
+ brcmfmac-$(CONFIG_BRCMFMAC_PROTO_BCDC) += \
+ 		bcdc.o \
+ 		fwsignal.o
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.h
+@@ -118,6 +118,10 @@ struct brcmf_pub {
+ 	struct brcmf_if *iflist[BRCMF_MAX_IFS];
+ 	s32 if2bss[BRCMF_MAX_IFS];
+ 	struct brcmf_if *mon_if;
++	/* dynamic WDS peers' interfaces by firmware ifidx, under RCU (wds.c) */
++	struct brcmf_if __rcu *wds_if[BRCMF_MAX_IFS];
++	atomic_t wds_active;
++	struct brcmf_wds *wds;
+ 
+ 	struct mutex proto_block;
+ 	unsigned char proto_buf[BRCMF_DCMD_MAXLEN];
+@@ -202,6 +206,9 @@ struct brcmf_if {
+ 	struct in6_addr ipv6_addr_tbl[NDOL_MAX_ENTRIES];
+ 	u8 ipv6addr_idx;
+ 	bool fwil_fwerr;
++	/* a dynamic WDS peer's interface (wds.c), and that peer */
++	bool wds;
++	u8 wds_peer[ETH_ALEN];
+ };
+ 
+ int brcmf_netdev_wait_pend8021x(struct brcmf_if *ifp);
+@@ -211,6 +218,9 @@ char *brcmf_ifname(struct brcmf_if *ifp)
+ struct brcmf_if *brcmf_get_ifp(struct brcmf_pub *drvr, int ifidx);
+ void brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable);
+ int brcmf_net_attach(struct brcmf_if *ifp, bool locked);
++struct brcmf_wds;
++extern const struct net_device_ops brcmf_wds_netdev_ops;
++
+ struct brcmf_if *brcmf_add_if(struct brcmf_pub *drvr, s32 bsscfgidx, s32 ifidx,
+ 			      bool is_p2pdev, const char *name, u8 *mac_addr);
+ void brcmf_remove_interface(struct brcmf_if *ifp, bool locked);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -29,6 +29,7 @@
+ #include "proto.h"
+ #include "pcie.h"
+ #include "common.h"
++#include "wds.h"
+ 
+ #define MAX_WAIT_FOR_8021X_TX			msecs_to_jiffies(950)
+ 
+@@ -89,6 +90,8 @@ struct brcmf_if *brcmf_get_ifp(struct br
+ 	bsscfgidx = drvr->if2bss[ifidx];
+ 	if (bsscfgidx >= 0)
+ 		ifp = drvr->iflist[bsscfgidx];
++	else
++		ifp = brcmf_wds_get_ifp(drvr, ifidx);
+ 
+ 	return ifp;
+ }
+@@ -355,6 +358,16 @@ static netdev_tx_t brcmf_netdev_start_xm
+ 
+ 	eh = (struct ethhdr *)(skb->data);
+ 
++	/* a dynamic WDS peer's frames go out on its own interface, and its
++	 * EAPOL is counted there, where its completion finds it
++	 */
++	ifp = brcmf_wds_tx_ifp(ifp, eh->h_dest);
++	if (!ifp) {
++		dev_kfree_skb(skb);
++		ret = -ENOLINK;
++		goto done;
++	}
++
+ 	if (eh->h_proto == htons(ETH_P_PAE))
+ 		atomic_inc(&ifp->pend_8021x_cnt);
+ 
+@@ -642,6 +655,25 @@ static const struct net_device_ops brcmf
+ 	.ndo_set_rx_mode = brcmf_netdev_set_multicast_list
+ };
+ 
++/* a dynamic WDS peer's interface (wds.c): no firmware state of its own */
++static int brcmf_wds_open(struct net_device *ndev)
++{
++	netif_tx_start_all_queues(ndev);
++	return 0;
++}
++
++static int brcmf_wds_stop(struct net_device *ndev)
++{
++	netif_tx_stop_all_queues(ndev);
++	return 0;
++}
++
++const struct net_device_ops brcmf_wds_netdev_ops = {
++	.ndo_open = brcmf_wds_open,
++	.ndo_stop = brcmf_wds_stop,
++	.ndo_start_xmit = brcmf_netdev_start_xmit,
++};
++
+ int brcmf_net_attach(struct brcmf_if *ifp, bool locked)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+@@ -1440,6 +1472,7 @@ int brcmf_attach(struct device *dev)
+ 		drvr->if2bss[i] = BRCMF_BSSIDX_INVALID;
+ 
+ 	mutex_init(&drvr->proto_block);
++	brcmf_wds_attach(drvr);
+ 
+ 	/* Link to bus module */
+ 	drvr->hdrlen = 0;
+@@ -1594,6 +1627,7 @@ void brcmf_detach(struct device *dev)
+ 	brcmf_bus_stop(drvr->bus_if);
+ 
+ 	brcmf_fweh_detach(drvr);
++	brcmf_wds_detach(drvr);
+ 	brcmf_proto_detach(drvr);
+ 
+ 	if (drvr->mon_if) {
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
+@@ -16,6 +16,7 @@
+ #include "proto.h"
+ #include "bus.h"
+ #include "fwvid.h"
++#include "wds.h"
+ /**
+  * struct brcmf_fweh_queue_item - event item on event queue.
+  *
+@@ -160,21 +161,20 @@ static void brcmf_fweh_handle_if_event(s
+ 	}
+ 
+ 	/* The firmware gives a WDS (4-address) peer an interface of its own,
+-	 * on the bsscfg of the AP it came to. Without WDS support here that
+-	 * interface would take the AP's slot below and detach the AP's netdev.
+-	 * Leave the AP alone and say so; the event carries the peer's address
++	 * on the bsscfg of the AP it came to. Taken as an ordinary interface it
++	 * would take the AP's slot below and detach the AP's netdev; wds.c
++	 * gives it a netdev of its own. The event carries the peer's address
+ 	 * after the five bytes above when the firmware sends it.
+ 	 */
+ 	if (ifevent->role == BRCMF_E_IF_ROLE_WDS) {
+-		if (emsg->datalen >= sizeof(*ifevent) + ETH_ALEN)
+-			bphy_err(drvr, "WDS interface not supported, ignored: action %u ifidx %u bsscfgidx %u flags 0x%x peer %pM\n",
+-				 ifevent->action, ifevent->ifidx,
+-				 ifevent->bsscfgidx, ifevent->flags,
+-				 (u8 *)data + sizeof(*ifevent));
+-		else
+-			bphy_err(drvr, "WDS interface not supported, ignored: action %u ifidx %u bsscfgidx %u flags 0x%x\n",
+-				 ifevent->action, ifevent->ifidx,
+-				 ifevent->bsscfgidx, ifevent->flags);
++		const u8 *peer = emsg->datalen >= sizeof(*ifevent) + ETH_ALEN ?
++				 (u8 *)data + sizeof(*ifevent) : NULL;
++
++		brcmf_dbg(EVENT, "WDS interface: action %u ifidx %u bsscfgidx %u flags 0x%x\n",
++			  ifevent->action, ifevent->ifidx, ifevent->bsscfgidx,
++			  ifevent->flags);
++		brcmf_wds_if_event(drvr, ifevent->action, ifevent->ifidx,
++				   ifevent->bsscfgidx, peer);
+ 		return;
+ 	}
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -2605,6 +2605,29 @@ static void brcmf_set_join_pref(struct b
+ 		bphy_err(drvr, "Set join_pref error (%d)\n", err);
+ }
+ 
++/* A 4-address station (iw ... 4addr on, OpenWrt's "option wds 1") is a dynamic
++ * WDS one on BCA firmware: "dwds" on its bsscfg before it joins. The firmware
++ * takes it with the radio down only and keeps it, so it is written only when
++ * it changes.
++ */
++static void brcmf_bca_dwds_sta(struct brcmf_if *ifp, bool on)
++{
++	u32 cur = 0;
++	s32 err;
++
++	err = brcmf_fil_bsscfg_int_get(ifp, "dwds", &cur);
++	if (err ? !on : !!cur == on)
++		return;
++	brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
++	err = brcmf_fil_bsscfg_int_set(ifp, "dwds", on);
++	brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
++	if (err)
++		bphy_err(ifp->drvr, "dwds %d on the station: %d\n", on, err);
++	else
++		wiphy_info(ifp->drvr->wiphy, "4-address station (dynamic WDS) %s\n",
++			   on ? "on" : "off");
++}
++
+ static s32
+ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
+ 		       struct cfg80211_connect_params *sme)
+@@ -2634,6 +2657,9 @@ brcmf_cfg80211_connect(struct wiphy *wip
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	if (brcmf_bus_bca_ipc(drvr->bus_if))
++		brcmf_bca_dwds_sta(ifp, ndev->ieee80211_ptr->use_4addr);
++
+ 	if (sme->channel_hint)
+ 		chan = sme->channel_hint;
+ 
+@@ -10068,6 +10094,9 @@ static int brcmf_setup_wiphy(struct wiph
+ 			WIPHY_FLAG_HAVE_AP_SME |
+ 			WIPHY_FLAG_OFFCHAN_TX |
+ 			WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
++	/* a 4-address station is a dynamic WDS one on this firmware */
++	if (brcmf_bus_bca_ipc(ifp->drvr->bus_if))
++		wiphy->flags |= WIPHY_FLAG_4ADDR_STATION;
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_TDLS))
+ 		wiphy->flags |= WIPHY_FLAG_SUPPORTS_TDLS;
+ 	if (!ifp->drvr->settings->roamoff)
+--- /dev/null
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wds.h
+@@ -0,0 +1,21 @@
++// SPDX-License-Identifier: ISC
++/*
++ * Dynamic WDS on BCA firmware: the interfaces the firmware gives its
++ * 4-address peers (wds.c).
++ */
++#ifndef BRCMFMAC_WDS_H
++#define BRCMFMAC_WDS_H
++
++#include <linux/types.h>
++
++struct brcmf_pub;
++struct brcmf_if;
++
++void brcmf_wds_attach(struct brcmf_pub *drvr);
++void brcmf_wds_detach(struct brcmf_pub *drvr);
++void brcmf_wds_if_event(struct brcmf_pub *drvr, u8 action, u8 ifidx,
++			u8 bsscfgidx, const u8 *peer);
++struct brcmf_if *brcmf_wds_get_ifp(struct brcmf_pub *drvr, int ifidx);
++struct brcmf_if *brcmf_wds_tx_ifp(struct brcmf_if *ifp, const u8 *da);
++
++#endif /* BRCMFMAC_WDS_H */
+--- /dev/null
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/wds.c
+@@ -0,0 +1,279 @@
++// SPDX-License-Identifier: ISC
++/*
++ * Dynamic WDS (DWDS) on BCA firmware.
++ *
++ * With "dwds" set on an access point (module parameter bca_dwds), the firmware
++ * gives each 4-address peer an interface of its own once hostapd has
++ * authorized it: a WLC_E_IF event with role WDS, the peer's new ifidx, the
++ * access point's bsscfgidx and, after the five bytes of the event, the peer's
++ * address. The peer's frames then come and go on that ifidx; nothing else is
++ * asked of the host.
++ *
++ * Each such interface gets a netdev "<ap>.sta<ifidx>" without a wireless_dev.
++ * netifd adds a "<vif>.staN" device to the networks of its vif by itself, as
++ * it does for mac80211's 4-address stations. Frames for the peer that the
++ * access point's own netdev is given (EAPOL of a group rekey, unicast before
++ * the bridge has learned where the peer is) go out on the peer's ifidx too,
++ * see brcmf_wds_tx_ifp().
++ *
++ * A peer that leaves only puts its netdev to sleep: out of the lookup table,
++ * carrier off, queue stopped, rings deleted. The firmware can give the same
++ * ifidx again right away and the netdev is woken for it. The netdevs are freed
++ * when the driver detaches, once events have stopped and the bus is down, so
++ * the receive and completion paths never find one being freed.
++ *
++ * Registering takes the RTNL, so it is done in a work item and not in the
++ * event handler: cfg80211 can hold the RTNL while it waits for an IF event.
++ */
++#include <linux/etherdevice.h>
++#include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
++#include <linux/slab.h>
++#include <net/cfg80211.h>
++
++#include "core.h"
++#include "debug.h"
++#include "fweh.h"
++#include "proto.h"
++#include "wds.h"
++
++struct brcmf_wds_peer {
++	bool want;			/* the firmware has the interface */
++	u8 bsscfgidx;			/* of the access point */
++	u8 addr[ETH_ALEN];		/* zero when the event did not carry it */
++	struct brcmf_if *ifp;		/* its netdev, awake or asleep, or NULL */
++};
++
++struct brcmf_wds {
++	struct brcmf_pub *drvr;
++	struct work_struct work;
++	spinlock_t lock;		/* want, bsscfgidx, addr */
++	struct brcmf_wds_peer peer[BRCMF_MAX_IFS];
++};
++
++static struct brcmf_if *brcmf_wds_create(struct brcmf_pub *drvr,
++					 struct brcmf_if *ap, int ifidx)
++{
++	char name[IFNAMSIZ];
++	struct net_device *ndev;
++	struct brcmf_if *ifp;
++	int err;
++
++	/* "<ap>.staN" is what netifd bridges into the networks of the AP */
++	if (snprintf(name, sizeof(name), "%s.sta%d", ap->ndev->name, ifidx) >=
++	    sizeof(name))
++		snprintf(name, sizeof(name), "wds%d.%d", ap->bsscfgidx, ifidx);
++
++	ndev = alloc_netdev(sizeof(*ifp), name, NET_NAME_UNKNOWN, ether_setup);
++	if (!ndev)
++		return NULL;
++
++	ifp = netdev_priv(ndev);
++	ifp->ndev = ndev;
++	ifp->drvr = drvr;
++	ifp->ifidx = ifidx;
++	ifp->bsscfgidx = ap->bsscfgidx;
++	ifp->wds = true;
++	memcpy(ifp->mac_addr, ap->mac_addr, ETH_ALEN);
++	init_waitqueue_head(&ifp->pend_8021x_wait);
++	spin_lock_init(&ifp->netif_stop_lock);
++
++	ndev->netdev_ops = &brcmf_wds_netdev_ops;
++	ndev->needed_headroom += drvr->hdrlen;
++	eth_hw_addr_set(ndev, ap->mac_addr);
++	dev_net_set(ndev, dev_net(ap->ndev));
++	SET_NETDEV_DEV(ndev, ap->ndev->dev.parent);
++
++	err = register_netdev(ndev);
++	if (err) {
++		bphy_err(drvr, "dynamic WDS: %s not registered: %d\n", name,
++			 err);
++		free_netdev(ndev);
++		return NULL;
++	}
++	ndev->needs_free_netdev = true;
++	netif_carrier_off(ndev);
++	return ifp;
++}
++
++static void brcmf_wds_sleep(struct brcmf_pub *drvr, struct brcmf_wds_peer *p,
++			    int ifidx)
++{
++	struct brcmf_if *ifp = p->ifp;
++
++	RCU_INIT_POINTER(drvr->wds_if[ifidx], NULL);
++	atomic_dec(&drvr->wds_active);
++	/* no transmit path redirects to it any more ... */
++	synchronize_rcu();
++	netif_carrier_off(ifp->ndev);
++	/* ... and none is in its own */
++	netif_tx_disable(ifp->ndev);
++	brcmf_proto_delete_peer(drvr, ifidx, NULL);
++	wiphy_info(drvr->wiphy, "dynamic WDS: %s asleep, %pM left\n",
++		   ifp->ndev->name, ifp->wds_peer);
++}
++
++static void brcmf_wds_wake(struct brcmf_pub *drvr, struct brcmf_wds_peer *p,
++			   int ifidx, u8 bsscfgidx, const u8 *addr)
++{
++	struct brcmf_if *ap = bsscfgidx < BRCMF_MAX_IFS ?
++			      drvr->iflist[bsscfgidx] : NULL;
++	struct brcmf_if *ifp = p->ifp;
++	bool awake = ifp && rcu_access_pointer(drvr->wds_if[ifidx]);
++
++	if (awake && ifp->bsscfgidx == bsscfgidx &&
++	    ether_addr_equal(ifp->wds_peer, addr))
++		return;
++	if (!ap || !ap->ndev) {
++		bphy_err(drvr, "dynamic WDS: no access point at bsscfgidx %u for ifidx %d\n",
++			 bsscfgidx, ifidx);
++		return;
++	}
++	if (awake) {
++		/* the same ifidx for another peer: start over */
++		brcmf_wds_sleep(drvr, p, ifidx);
++	} else if (!ifp) {
++		ifp = brcmf_wds_create(drvr, ap, ifidx);
++		if (!ifp)
++			return;
++		p->ifp = ifp;
++	}
++
++	ifp->bsscfgidx = bsscfgidx;
++	memcpy(ifp->wds_peer, addr, ETH_ALEN);
++	/* all of its frames go to the one peer */
++	brcmf_proto_configure_addr_mode(drvr, ifidx, ADDR_INDIRECT);
++	atomic_inc(&drvr->wds_active);
++	rcu_assign_pointer(drvr->wds_if[ifidx], ifp);
++	netif_carrier_on(ifp->ndev);
++	netif_tx_wake_all_queues(ifp->ndev);
++	/* up, as hostapd brings up mac80211's 4-address interfaces: netifd
++	 * takes a device into the bridge only once it is up
++	 */
++	rtnl_lock();
++	if (!(ifp->ndev->flags & IFF_UP))
++		dev_open(ifp->ndev, NULL);
++	rtnl_unlock();
++	wiphy_info(drvr->wiphy, "dynamic WDS: %s for %pM\n", ifp->ndev->name,
++		   addr);
++}
++
++static void brcmf_wds_work(struct work_struct *work)
++{
++	struct brcmf_wds *wds = container_of(work, struct brcmf_wds, work);
++	struct brcmf_pub *drvr = wds->drvr;
++	u8 addr[ETH_ALEN];
++	u8 bsscfgidx;
++	bool want;
++	int i;
++
++	for (i = 1; i < BRCMF_MAX_IFS; i++) {
++		struct brcmf_wds_peer *p = &wds->peer[i];
++
++		spin_lock_bh(&wds->lock);
++		want = p->want;
++		bsscfgidx = p->bsscfgidx;
++		memcpy(addr, p->addr, ETH_ALEN);
++		spin_unlock_bh(&wds->lock);
++
++		if (want)
++			brcmf_wds_wake(drvr, p, i, bsscfgidx, addr);
++		else if (p->ifp && rcu_access_pointer(drvr->wds_if[i]))
++			brcmf_wds_sleep(drvr, p, i);
++	}
++}
++
++/* From the IF event handler: what the firmware has, for the work item. */
++void brcmf_wds_if_event(struct brcmf_pub *drvr, u8 action, u8 ifidx,
++			u8 bsscfgidx, const u8 *peer)
++{
++	struct brcmf_wds *wds = drvr->wds;
++	struct brcmf_wds_peer *p;
++
++	/* ifidx 0 is the primary interface, never a peer's */
++	if (!wds || !ifidx || ifidx >= BRCMF_MAX_IFS)
++		return;
++	p = &wds->peer[ifidx];
++
++	spin_lock_bh(&wds->lock);
++	if (action == BRCMF_E_IF_ADD) {
++		p->want = true;
++		p->bsscfgidx = bsscfgidx;
++		if (peer)
++			memcpy(p->addr, peer, ETH_ALEN);
++		else
++			eth_zero_addr(p->addr);
++	} else if (action == BRCMF_E_IF_DEL) {
++		p->want = false;
++	}
++	spin_unlock_bh(&wds->lock);
++
++	schedule_work(&wds->work);
++}
++
++/* The awake interface of a peer for a frame of the firmware's ifidx. Called
++ * from brcmf_get_ifp(); asleep ones are not found, freed ones do not exist
++ * before the driver detaches.
++ */
++struct brcmf_if *brcmf_wds_get_ifp(struct brcmf_pub *drvr, int ifidx)
++{
++	return rcu_dereference_check(drvr->wds_if[ifidx], 1);
++}
++
++/* The interface a frame given to ifp goes out on: a peer's own for one to the
++ * peer, NULL on a peer's interface that is asleep (the frame is dropped). From
++ * the transmit path, with bottom halves off, so synchronize_rcu() in
++ * brcmf_wds_sleep() waits for it.
++ */
++struct brcmf_if *brcmf_wds_tx_ifp(struct brcmf_if *ifp, const u8 *da)
++{
++	struct brcmf_pub *drvr = ifp->drvr;
++	struct brcmf_if *w;
++	int i;
++
++	if (ifp->wds)
++		return rcu_access_pointer(drvr->wds_if[ifp->ifidx]) == ifp ?
++		       ifp : NULL;
++	if (!atomic_read(&drvr->wds_active) || is_multicast_ether_addr(da))
++		return ifp;
++
++	for (i = 1; i < BRCMF_MAX_IFS; i++) {
++		w = rcu_dereference_check(drvr->wds_if[i], 1);
++		if (w && w->bsscfgidx == ifp->bsscfgidx &&
++		    ether_addr_equal_unaligned(w->wds_peer, da))
++			return w;
++	}
++	return ifp;
++}
++
++void brcmf_wds_attach(struct brcmf_pub *drvr)
++{
++	struct brcmf_wds *wds;
++
++	wds = kzalloc(sizeof(*wds), GFP_KERNEL);
++	if (!wds)
++		return;		/* no dynamic WDS, the rest works */
++	wds->drvr = drvr;
++	spin_lock_init(&wds->lock);
++	INIT_WORK(&wds->work, brcmf_wds_work);
++	drvr->wds = wds;
++}
++
++/* After the event handler has stopped and the bus is down. */
++void brcmf_wds_detach(struct brcmf_pub *drvr)
++{
++	struct brcmf_wds *wds = drvr->wds;
++	int i;
++
++	if (!wds)
++		return;
++	cancel_work_sync(&wds->work);
++	for (i = 0; i < BRCMF_MAX_IFS; i++)
++		RCU_INIT_POINTER(drvr->wds_if[i], NULL);
++	synchronize_rcu();
++	for (i = 0; i < BRCMF_MAX_IFS; i++)
++		if (wds->peer[i].ifp)
++			unregister_netdev(wds->peer[i].ifp->ndev);
++	drvr->wds = NULL;
++	kfree(wds);
++}

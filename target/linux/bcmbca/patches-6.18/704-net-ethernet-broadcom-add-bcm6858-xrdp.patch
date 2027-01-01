@@ -1,0 +1,29 @@
+From: BCM685xx Pure-Source Porting Team
+Subject: [PATCH] net: ethernet: broadcom: add shared bcm685xx XRDP core and bcm6858 XRDP driver
+
+Wire the shared bcm685xx_xrdp_core dispatch layer and pure-source
+bcm6858_xrdp Ethernet/LPORT/PMC driver into Broadcom Kconfig and Makefile
+cleanly alongside bcm6856_xrdp.
+
+--- a/drivers/net/ethernet/broadcom/Kconfig
++++ b/drivers/net/ethernet/broadcom/Kconfig
+@@ -264,6 +264,10 @@ config BCMASP
+ 	  This configuration enables the Broadcom ASP 2.0 Ethernet controller
+ 	  driver which is present in Broadcom STB SoCs such as 72165.
+ 
++config BCM685XX_XRDP_CORE
++	tristate
++
+ source "drivers/net/ethernet/broadcom/bcm6856_xrdp/Kconfig"
++source "drivers/net/ethernet/broadcom/bcm6858_xrdp/Kconfig"
+ 
+ endif # NET_VENDOR_BROADCOM
+--- a/drivers/net/ethernet/broadcom/Makefile
++++ b/drivers/net/ethernet/broadcom/Makefile
+@@ -19,4 +19,6 @@ obj-$(CONFIG_SYSTEMPORT) += bcmsysport.o
+ obj-$(CONFIG_BNXT) += bnxt/
+ obj-$(CONFIG_BCMASP) += asp2/
+ obj-$(CONFIG_BNGE) += bnge/
++obj-$(CONFIG_BCM685XX_XRDP_CORE) += bcm685xx_xrdp_core.o
+ obj-$(CONFIG_BCM6856_XRDP) += bcm6856_xrdp/
++obj-$(CONFIG_BCM6858_XRDP) += bcm6858_xrdp/

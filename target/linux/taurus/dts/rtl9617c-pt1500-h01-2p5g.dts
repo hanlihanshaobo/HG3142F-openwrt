@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "rtl9617c-pt1500.dtsi"
+
+/ {
+	model = "Youhua PT1500-H01 2.5G";
+	compatible = "youhua,pt1500-h01-2p5g", "realtek,rtl9617c";
+};
+
+&fxs {
+	status = "disabled";
+};

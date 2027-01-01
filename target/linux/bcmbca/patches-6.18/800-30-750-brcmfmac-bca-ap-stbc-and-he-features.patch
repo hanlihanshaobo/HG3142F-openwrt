@@ -1,0 +1,106 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Sep 2026 23:10:00 +0200
+Subject: [PATCH] wifi: brcmfmac: BCA firmware AP: STBC as the vendor sets it,
+ HE features parameter
+
+An AP on the BCM43684's BCA firmware starts with STBC off in both
+directions ("stbc_tx" and "stbc_rx" read 0), where the stock firmware runs
+stbc_tx auto and stbc_rx one stream: the space-time block code helps
+clients with a single spatial stream at range. Set the same before the
+radio comes up; bca_stbc=0 keeps it off.
+
+The firmware also has every HE feature on (he features 0x1f: OFDMA
+down and up, MU), while the vendors ship 3 (HE without OFDMA). Add
+he_features (default -1, the firmware's own) so the two can be compared.
+The firmware takes it only with the radio down (BCME_NOTDOWN otherwise),
+so it applies at the next AP start.
+
+Checked on the Archer AX6000 v1 by hand first: stbc_tx -1 / stbc_rx 1
+are accepted and the beacons' HT capabilities become 0x1ef (5 GHz) and
+0x11ef (2.4 GHz), byte for byte what the stock firmware sends.
+
+Sources: the stbc_tx and stbc_rx iovars as wl_cfg80211.c of Broadcom's
+impl87 DHD sets them and the HE feature bits of wlioctl.h
+(WL_HE_CMD_FEATURES), both ISC-licensed; the values from the stock
+firmware's beacons.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5738,6 +5738,67 @@ static void brcmf_dfs_start(struct brcmf
+ 				 msecs_to_jiffies(BRCMF_DFS_POLL_CAC_MS));
+ }
+ 
++/*
++ * An AP on BCA firmware (BCM43684) starts with STBC off in both directions,
++ * where the stock firmware runs stbc_tx auto and stbc_rx one stream: the
++ * space-time code helps clients with one spatial stream at range. HE
++ * features (OFDMA, MU) are all on in the firmware while the vendors ship
++ * he_features 3 (HE without OFDMA); he_features lets that be compared. Both
++ * are set with the radio down, before BRCMF_C_UP of the first BSS.
++ */
++static bool brcmf_bca_stbc = true;
++module_param_named(bca_stbc, brcmf_bca_stbc, bool, 0644);
++MODULE_PARM_DESC(bca_stbc,
++		 "BCA firmware AP: STBC as the vendor sets it, TX auto and RX one stream (default: on)");
++
++static int brcmf_bca_he_features = -1;
++module_param_named(he_features, brcmf_bca_he_features, int, 0644);
++MODULE_PARM_DESC(he_features,
++		 "BCA firmware AP: HE feature bits for the next AP start (-1: firmware default)");
++
++#define BRCMF_STBC_TX_AUTO		-1
++#define BRCMF_STBC_RX_ONE_STREAM	1
++/* "he" iovar sub-command (wl_he_cmd_t) */
++#define BRCMF_HE_CMD_FEATURES		1
++
++struct brcmf_he_xtlv_u32_le {
++	__le16 id;
++	__le16 len;
++	__le32 val;
++};
++
++static void brcmf_bca_ap_config(struct brcmf_if *ifp)
++{
++	struct brcmf_pub *drvr = ifp->drvr;
++	struct brcmf_he_xtlv_u32_le he;
++	int err;
++
++	if (drvr->bus_if->fwvid != BRCMF_FWVENDOR_BCA)
++		return;
++
++	err = brcmf_fil_iovar_int_set(ifp, "stbc_tx", brcmf_bca_stbc ?
++				      BRCMF_STBC_TX_AUTO : 0);
++	if (!err)
++		err = brcmf_fil_iovar_int_set(ifp, "stbc_rx", brcmf_bca_stbc ?
++					      BRCMF_STBC_RX_ONE_STREAM : 0);
++	if (err)
++		bphy_err(drvr, "STBC %s: %d (non-fatal)\n",
++			 brcmf_bca_stbc ? "on" : "off", err);
++
++	if (brcmf_bca_he_features < 0)
++		return;
++	he.id = cpu_to_le16(BRCMF_HE_CMD_FEATURES);
++	he.len = cpu_to_le16(sizeof(he.val));
++	he.val = cpu_to_le32(brcmf_bca_he_features);
++	err = brcmf_fil_iovar_data_set(ifp, "he", &he, sizeof(he));
++	if (err)
++		bphy_err(drvr, "he features 0x%x: %d (non-fatal)\n",
++			 brcmf_bca_he_features, err);
++	else
++		wiphy_info(drvr->wiphy, "he features 0x%x\n",
++			   brcmf_bca_he_features);
++}
++
+ /* The widest chandef around the primary channel of target that needs no DFS
+  * (36/160 -> 36/80). None when the primary channel itself needs DFS.
+  */
+@@ -6409,6 +6470,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 					       &dfs);
+ 			if (err < 0)
+ 				goto exit;
++			brcmf_bca_ap_config(ifp);
+ 		}
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_UP, 1);
+ 		if (err < 0) {

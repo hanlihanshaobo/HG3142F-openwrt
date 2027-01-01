@@ -1,0 +1,248 @@
+From: crysister <37686966+crysister@users.noreply.github.com>
+Subject: [PATCH] wifi: rtw89: add DT-driven AP GPIO LEDs and silence missing WoWLAN warning
+
+1. AP firmware images (rtw8852c_ap_fw.bin / rtw8192xb_ap_fw.bin) omit the
+   WoWLAN sub-image by design. Pass rtw89_is_ap_fw(rtwdev) as `nowarn` when
+   probing WoWLAN firmware so boot logs stay clean.
+2. Register AP-firmware Wi-Fi LEDs from the PCIe device-tree `leds` child
+   node (`reg`, `label`, `active-low`, `realtek,shared-led`) using
+   `led_classdev_register_ext()` with power-on and SER state guards.
+   When `realtek,shared-led` is set (boards where a single Wi-Fi panel LED
+   is wired to one radio's AON/SYSON GPIO and shared across bands), keep
+   the GPIO controllable while the host radio is powered down and preserve
+   the LED state across host radio start/stop transitions.
+
+---
+--- a/drivers/net/wireless/realtek/rtw89/core.c
++++ b/drivers/net/wireless/realtek/rtw89/core.c
+@@ -6662,6 +6662,9 @@
+ }
+ EXPORT_SYMBOL(rtw89_check_quirks);
+ 
++static void rtw89_ap_led_off(struct rtw89_dev *rtwdev);
++static void rtw89_ap_led_restore(struct rtw89_dev *rtwdev, bool shared_only);
++
+ int rtw89_core_start(struct rtw89_dev *rtwdev)
+ {
+ 	bool no_bbmcu = !rtwdev->chip->bbmcu_nr;
+@@ -6720,6 +6723,7 @@
+ 				 RTW89_TRACK_PS_WORK_PERIOD);
+ 
+ 	set_bit(RTW89_FLAG_RUNNING, rtwdev->flags);
++	rtw89_ap_led_restore(rtwdev, false);
+ 
+ 	rtw89_chip_rfk_init_late(rtwdev);
+ 	rtw89_btc_ntfy_radio_state(rtwdev, BTC_RFCTRL_WL_ON);
+@@ -6744,6 +6748,7 @@
+ 
+ 	rtw89_tas_fw_timer_enable(rtwdev, false);
+ 	rtw89_btc_ntfy_radio_state(rtwdev, BTC_RFCTRL_WL_OFF);
++	rtw89_ap_led_off(rtwdev);
+ 
+ 	clear_bit(RTW89_FLAG_RUNNING, rtwdev->flags);
+ 	synchronize_rcu();
+@@ -6776,6 +6781,7 @@
+ 	rtw89_hci_deinit(rtwdev);
+ 	rtw89_mac_pwr_off(rtwdev);
+ 	rtw89_hci_reset(rtwdev);
++	rtw89_ap_led_restore(rtwdev, true);
+ }
+ 
+ u8 rtw89_acquire_mac_id(struct rtw89_dev *rtwdev)
+@@ -7624,6 +7630,141 @@
+ 	ieee80211_unregister_hw(hw);
+ }
+ 
++#ifdef CONFIG_LEDS_CLASS
++static void rtw89_ap_led_apply_locked(struct rtw89_dev *rtwdev,
++				      enum led_brightness brightness)
++{
++	unsigned int bit;
++	u32 func_reg;
++	u8 func_mask;
++	bool drive_high;
++
++	if ((!rtwdev->ap_led_shared &&
++	     !test_bit(RTW89_FLAG_POWERON, rtwdev->flags)) ||
++	    test_bit(RTW89_FLAG_CRASH_SIMULATING, rtwdev->flags) ||
++	    test_bit(RTW89_FLAG_SER_HANDLING, rtwdev->flags))
++		return;
++
++	bit = rtwdev->ap_led_gpio - 8;
++	func_reg = R_AX_GPIO8_15_FUNC_SEL + (bit / 2);
++	func_mask = 0x0f << ((bit & 1) ? 4 : 0);
++	drive_high = rtwdev->ap_led_active_low ?
++		     (brightness == LED_OFF) : (brightness != LED_OFF);
++
++	rtw89_write8_set(rtwdev, func_reg, func_mask);
++	rtw89_write16_set(rtwdev, R_AX_GPIO_EXT_CTRL + 2,
++			  BIT(bit) | BIT(8 + bit));
++	if (drive_high)
++		rtw89_write8_set(rtwdev, R_AX_GPIO_EXT_CTRL + 1, BIT(bit));
++	else
++		rtw89_write8_clr(rtwdev, R_AX_GPIO_EXT_CTRL + 1, BIT(bit));
++}
++
++static int rtw89_ap_led_set_blocking(struct led_classdev *cdev,
++				     enum led_brightness brightness)
++{
++	struct rtw89_dev *rtwdev = container_of(cdev, struct rtw89_dev, ap_led);
++
++	mutex_lock(&rtwdev->ap_led_lock);
++	rtwdev->ap_led_brightness = brightness;
++	rtw89_ap_led_apply_locked(rtwdev, brightness);
++	mutex_unlock(&rtwdev->ap_led_lock);
++
++	return 0;
++}
++
++static void rtw89_ap_led_register(struct rtw89_dev *rtwdev)
++{
++	struct device_node *leds_np, *child;
++	struct led_init_data init_data = {};
++	const char *label = NULL;
++	u32 gpio = 0;
++	bool found = false;
++	int ret;
++
++	if (!rtw89_is_ap_fw(rtwdev) || !rtwdev->dev->of_node)
++		return;
++
++	leds_np = of_get_child_by_name(rtwdev->dev->of_node, "leds");
++	if (!leds_np)
++		return;
++
++	for_each_available_child_of_node(leds_np, child) {
++		if (!of_property_read_u32(child, "reg", &gpio) &&
++		    gpio >= 8 && gpio < 16) {
++			found = true;
++			break;
++		}
++	}
++	if (!found) {
++		of_node_put(leds_np);
++		return;
++	}
++
++	mutex_init(&rtwdev->ap_led_lock);
++	rtwdev->ap_led_gpio = gpio;
++	rtwdev->ap_led_active_low = of_property_read_bool(child, "active-low");
++	rtwdev->ap_led_shared = of_property_read_bool(child, "realtek,shared-led");
++	rtwdev->ap_led_brightness = LED_OFF;
++	if (of_property_read_string(child, "label", &label))
++		label = devm_kasprintf(rtwdev->dev, GFP_KERNEL,
++				       "rtw89-%s:wlan", dev_name(rtwdev->dev));
++
++	rtwdev->ap_led.name = label;
++	rtwdev->ap_led.max_brightness = 1;
++	rtwdev->ap_led.brightness = LED_OFF;
++	rtwdev->ap_led.brightness_set_blocking = rtw89_ap_led_set_blocking;
++	init_data.fwnode = of_fwnode_handle(child);
++	init_data.default_label = label;
++
++	ret = led_classdev_register_ext(rtwdev->dev, &rtwdev->ap_led, &init_data);
++	of_node_put(child);
++	of_node_put(leds_np);
++	if (ret) {
++		rtw89_warn(rtwdev, "failed to register LED %s: %d\n", label, ret);
++		return;
++	}
++	rtwdev->ap_led_registered = true;
++	if (rtwdev->ap_led_shared)
++		rtw89_ap_led_restore(rtwdev, true);
++}
++
++static void rtw89_ap_led_off(struct rtw89_dev *rtwdev)
++{
++	if (!rtwdev->ap_led_registered || rtwdev->ap_led_shared)
++		return;
++
++	mutex_lock(&rtwdev->ap_led_lock);
++	rtw89_ap_led_apply_locked(rtwdev, LED_OFF);
++	mutex_unlock(&rtwdev->ap_led_lock);
++}
++
++static void rtw89_ap_led_restore(struct rtw89_dev *rtwdev, bool shared_only)
++{
++	if (!rtwdev->ap_led_registered ||
++	    (shared_only && !rtwdev->ap_led_shared))
++		return;
++
++	mutex_lock(&rtwdev->ap_led_lock);
++	rtw89_ap_led_apply_locked(rtwdev, rtwdev->ap_led_brightness);
++	mutex_unlock(&rtwdev->ap_led_lock);
++}
++
++static void rtw89_ap_led_unregister(struct rtw89_dev *rtwdev)
++{
++	if (!rtwdev->ap_led_registered)
++		return;
++
++	led_classdev_unregister(&rtwdev->ap_led);
++	rtwdev->ap_led_registered = false;
++}
++#else
++static void rtw89_ap_led_off(struct rtw89_dev *rtwdev) {}
++static void rtw89_ap_led_restore(struct rtw89_dev *rtwdev, bool shared_only) {}
++static inline void rtw89_ap_led_register(struct rtw89_dev *rtwdev) {}
++static inline void rtw89_ap_led_unregister(struct rtw89_dev *rtwdev) {}
++#endif
++
+ int rtw89_core_register(struct rtw89_dev *rtwdev)
+ {
+ 	int ret;
+@@ -7636,6 +7777,7 @@
+ 
+ 	rtw89_phy_dm_init_data(rtwdev);
+ 	rtw89_debugfs_init(rtwdev);
++	rtw89_ap_led_register(rtwdev);
+ 
+ 	return 0;
+ }
+@@ -7643,6 +7785,7 @@
+ 
+ void rtw89_core_unregister(struct rtw89_dev *rtwdev)
+ {
++	rtw89_ap_led_unregister(rtwdev);
+ 	rtw89_core_unregister_hw(rtwdev);
+ 
+ 	rtw89_debugfs_deinit(rtwdev);
+--- a/drivers/net/wireless/realtek/rtw89/core.h
++++ b/drivers/net/wireless/realtek/rtw89/core.h
+@@ -10,6 +10,8 @@
+ #include <linux/dmi.h>
+ #include <linux/firmware.h>
+ #include <linux/iopoll.h>
++#include <linux/leds.h>
++#include <linux/of.h>
+ #include <linux/workqueue.h>
+ #include <net/mac80211.h>
+ 
+@@ -6626,6 +6628,16 @@
+ 	struct rtw89_debugfs *debugfs;
+ 	struct rtw89_vif *pure_monitor_mode_vif;
+ 
++#ifdef CONFIG_LEDS_CLASS
++	struct mutex ap_led_lock;
++	struct led_classdev ap_led;
++	enum led_brightness ap_led_brightness;
++	u8 ap_led_gpio;
++	bool ap_led_active_low;
++	bool ap_led_shared;
++	bool ap_led_registered;
++#endif
++
+ 	/* HCI related data, keep last */
+ 	u8 priv[] __aligned(sizeof(void *));
+ };
+--- a/drivers/net/wireless/realtek/rtw89/fw.c
++++ b/drivers/net/wireless/realtek/rtw89/fw.c
+@@ -1082,7 +1082,7 @@
+ 		return ret;
+ 
+ 	/* It still works if wowlan firmware isn't existing. */
+-	__rtw89_fw_recognize(rtwdev, wowlan_fw_type, false);
++	__rtw89_fw_recognize(rtwdev, wowlan_fw_type, rtw89_is_ap_fw(rtwdev));
+ 
+ 	/* It still works if log format file isn't existing. */
+ 	__rtw89_fw_recognize(rtwdev, RTW89_FW_LOGFMT, true);

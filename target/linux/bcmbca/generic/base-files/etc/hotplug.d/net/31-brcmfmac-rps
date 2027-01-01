@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Re-apply packet steering once brcmfmac AP interfaces appear or get renamed.
+
+case "$ACTION" in
+add | move) ;;
+*) exit 0 ;;
+esac
+
+case "$INTERFACE" in
+phy*-ap* | wlan*) ;;
+*) exit 0 ;;
+esac
+
+case "$(readlink -f "/sys/class/net/$INTERFACE/device/driver" 2>/dev/null)" in
+*/brcmfmac) ;;
+*) exit 0 ;;
+esac
+
+[ -x /etc/init.d/packet_steering ] && /etc/init.d/packet_steering reload

@@ -1,0 +1,45 @@
+From: lyq1996 <lyq123233@163.com>
+Subject: [PATCH] netfilter: flowtable: transmit through the topmost ethernet device
+
+A macvlan that reports its forward path resolves to the port underneath,
+and only VLAN and PPPoE entries pick the device the software path
+transmits through, so the flow ends up transmitting through that port.
+The flow then carries nothing of the macvlan: nothing tears it down when
+the macvlan goes away, and a software flowtable builds the ethernet
+header from the port's address instead of the macvlan's.
+
+An ethernet entry followed by another one forwards through a device
+below it.  Use it as the transmit device, the way the VLAN or PPPoE
+entry above it is used, and leave the hardware entry on the port.  The
+teardown of flows bound to a netdevice already looks at out.ifindex.
+If a bridge already sits above such an intermediate ethernet device,
+bail out instead of letting FDB GC repeatedly tear down the flow when
+hw_outdev is not the bridge port.
+
+Signed-off-by: lyq1996 <lyq123233@163.com>
+
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+index ce73cdbfb..59e062df2 100644
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -124,6 +124,20 @@
+ 			info->indev = path->dev;
+ 			if (is_zero_ether_addr(info->h_source))
+ 				memcpy(info->h_source, path->dev->dev_addr, ETH_ALEN);
++
++			/* An ethernet device that forwards through another one, a
++			 * macvlan for instance, is what the software path transmits
++			 * through.  The hardware entry still leaves through the port
++			 * below it.  Skip offloading when a bridge sits above it, as
++			 * FDB validation only walks VLANs up from hw_outdev.
++			 */
++			if (path->type == DEV_PATH_ETHERNET &&
++			    i + 1 < stack->num_paths) {
++				if (info->bridge_path)
++					return -1;
++				if (!info->outdev)
++					info->outdev = path->dev;
++			}
+ 
+ 			if (path->type == DEV_PATH_ETHERNET ||
+ 			    path->type == DEV_PATH_IEEE80211)

@@ -1,0 +1,92 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: an access point that stops or loses its link deletes its flowrings
+
+An access point has a flowring for each station and access category,
+and one for its broadcast and multicast frames. The rings of a station
+are deleted when it leaves, by brcmf_proto_delete_peer() with its
+address. Stopping the AP deletes none of them, and neither does a
+link-down event: delete_peer then gets the address of the event, which
+names no station; on a BCM43684 it is the BSSID of the AP. When the
+interface is started again as an AP, it keeps the old broadcast ring.
+
+Seen with a BCM43684 whose AP was stopped and started again at boot:
+the firmware no longer read the broadcast ring in use when the first
+start ended. The broadcasts of that BSS, ARP included, stayed in the
+ring, and once it was full flow control stopped the interface for all
+of its stations, until the ring was deleted hours later by a change of
+the interface type; the firmware then served new rings normally. The
+vendor driver deletes all the rings of an interface on a link-down
+event.
+
+Do the same, and delete them in brcmf_cfg80211_stop_ap() after
+BRCMF_C_DOWN: brcmf_flowring_delete_peer() without a peer now deletes
+every ring of the interface. An extra BSS of a BCA radio, taken down
+with the "bss" iovar instead, deletes them after that iovar.
+
+Fixes: 9a1bb60250d2 ("brcmfmac: Adding msgbuf protocol.")
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/flowring.c
+@@ -595,9 +595,10 @@ void brcmf_flowring_delete_peer(struct b
+ 	u16 flowid;
+ 	bool sta;
+ 
+-	sta = (flow->addr_mode[ifidx] == ADDR_INDIRECT);
++	/* No peer given: every ring of the interface. */
++	sta = (flow->addr_mode[ifidx] == ADDR_INDIRECT) || !peer;
+ 
+-	search = flow->tdls_entry;
++	search = peer ? flow->tdls_entry : NULL;
+ 	prev = NULL;
+ 	while (search) {
+ 		if (memcmp(search->mac, peer, ETH_ALEN) == 0) {
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -7027,6 +7027,8 @@ static int brcmf_cfg80211_stop_ap(struct
+ 			if (err < 0)
+ 				bphy_err(drvr, "bss %d down failed (%d)\n",
+ 					 ifp->bsscfgidx, err);
++			/* the BSS goes away, and so do all of its rings */
++			brcmf_proto_delete_peer(ifp->drvr, ifp->ifidx, NULL);
+ 			brcmf_vif_clear_mgmt_ies(ifp->vif);
+ 			clear_bit(BRCMF_VIF_STATUS_AP_CREATED,
+ 				  &ifp->vif->sme_state);
+@@ -7035,6 +7037,8 @@ static int brcmf_cfg80211_stop_ap(struct
+ 		}
+ 		if (ifp->vif->mbss) {
+ 			err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
++			/* the BSS goes away, and so do all of its rings */
++			brcmf_proto_delete_peer(ifp->drvr, ifp->ifidx, NULL);
+ 			return err;
+ 		}
+ 
+@@ -7050,6 +7054,10 @@ static int brcmf_cfg80211_stop_ap(struct
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_DOWN, 1);
+ 		if (err < 0)
+ 			bphy_err(drvr, "BRCMF_C_DOWN error %d\n", err);
++		/* the BSS goes away, and so do all of its rings: no station
++		 * deletes the one for broadcast and multicast frames
++		 */
++		brcmf_proto_delete_peer(ifp->drvr, ifp->ifidx, NULL);
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_AP, 0);
+ 		if (err < 0)
+ 			bphy_err(drvr, "setting AP mode failed %d\n", err);
+@@ -8580,7 +8588,16 @@ brcmf_notify_connect_status(struct brcmf
+ 	    (e->event_code == BRCMF_E_DEAUTH_IND) ||
+ 	    (e->event_code == BRCMF_E_DISASSOC_IND) ||
+ 	    ((e->event_code == BRCMF_E_LINK) && (!e->flags))) {
+-		brcmf_proto_delete_peer(ifp->drvr, ifp->ifidx, (u8 *)e->addr);
++		/* An access point without link has no use for any of its rings:
++		 * e->addr names no station, and DHD deletes them all here.
++		 */
++		if (e->event_code == BRCMF_E_LINK && brcmf_is_apmode(ifp->vif)) {
++			wiphy_info(cfg_to_wiphy(cfg), "%s: link down, deleting its flowrings\n",
++				   ifp->ndev ? ifp->ndev->name : "?");
++			brcmf_proto_delete_peer(ifp->drvr, ifp->ifidx, NULL);
++		} else {
++			brcmf_proto_delete_peer(ifp->drvr, ifp->ifidx, (u8 *)e->addr);
++		}
+ 	}
+ 
+ 	if (brcmf_is_apmode(ifp->vif)) {

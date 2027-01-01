@@ -1,0 +1,19 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 05 Jul 2026 12:00:00 +0200
+Subject: [PATCH] wifi: brcmfmac: add the raw PCI id of the BCM43684
+
+The BCM43684 enumerates on PCIe as 14e4:aaa4 (raw/pre-firmware id), not the
+per-radio 0x442a/0x442b. Add it so brcmfmac binds + recognises the chip.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -2759,6 +2759,7 @@ static const struct pci_device_id brcmf_pcie_devid_table[] = {
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4366_5G_DEVICE_ID, BCA),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_43684_5G_DEVICE_ID, BCA),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_43684_2G_DEVICE_ID, BCA),
++	BRCMF_PCIE_DEVICE(0xaaa4, BCA),	/* BCM43684 raw/pre-fw PCI id (14e4:aaa4, RE 2026-07-05) */
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4371_DEVICE_ID, WCC),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_43596_DEVICE_ID, CYW),
+ 	BRCMF_PCIE_DEVICE(BRCM_PCIE_4377_DEVICE_ID, WCC_SEED),

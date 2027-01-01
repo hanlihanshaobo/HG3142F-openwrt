@@ -1,0 +1,294 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: put the AX6000 bring-up diagnostics behind a flag
+
+The BCM43684 port accumulated a lot of console output while the datapath was
+being worked out: PCIe pre-init progress, ring layouts read back from TCM, the
+BCA host-memory handoff, the HWA event-mask negotiation, the raw sta_info reply.
+All of it went in at brcmf_err/pr_err level so it would always be visible, which
+was the right call then and is the wrong one now - it is not ratelimited, and it
+buries the messages that actually mean something.
+
+Gate it on BRCMF_AX6000_DIAG, a compile-time constant defaulting to 0, the same
+shape the WAN PHY driver already uses for BCM5499X_WAN_DIAG. A constant rather
+than #ifdef so the format strings keep being checked against their arguments
+even when the output is compiled out. Build with -DBRCMF_AX6000_DIAG=1 to get it
+all back.
+
+Two things are deliberately NOT gated:
+
+ - "DIAG-NVRAM: NULL - NOT loaded/parsed" stays at err level. Running the
+   firmware on default RF calibration is a real degradation and has to be
+   visible; only its success counterpart is noise.
+ - "invalid max_flowrings" and the other genuine failures are untouched.
+
+The event_msgs_ext read-back in fweh.c is gated as a whole rather than just its
+printk: it exists only in order to be logged, so leaving it in would mean a
+firmware round-trip on every attach whose result nobody reads.
+
+Also translates the one remaining Polish comment and log string in the sta_info
+block ("tak"/"NIE" -> "yes"/"no") - it is kernel output, not a source comment.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -3176,27 +3176,29 @@ brcmf_cfg80211_get_station(struct wiphy
+ 	sinfo->inactive_time = le32_to_cpu(sta_info_le.idle) * 1000;
+ 	sta_flags = le32_to_cpu(sta_info_le.flags);
+ 
+-	/* What this firmware actually returns - printed ONCE per association.
+-	 * Without it there is no telling whether missing MCS/RSSI means a flag that
+-	 * does not match, or a struct layout that drifted; both look identical
+-	 * (iw shows only inactive_time). */
+-	if (!ifp->vif->sta_info_logged) {
++	/* What the firmware really returns, printed once per association.
++	 *
++	 * This is what established that the missing MCS/RSSI is the firmware
++	 * declining to fill the block (it never sets WL_STA_SCBSTATS) rather than
++	 * a struct-layout mismatch on our side - from the decoded fields alone the
++	 * two are indistinguishable, since either way iw shows only inactive_time.
++	 * The offsets were checked against the vendor header (sta_info_v7_t plus
++	 * wl_rateset_t with WL_MAXRATES_IN_SET = 16) and match byte for byte:
++	 * tx_pkts@52, tx_rate@68, end of the common part @84 - exactly the len the
++	 * firmware reports, and the hexdump showed nothing beyond it.
++	 *
++	 * The question is answered, so this is off by default (task #77). It stays
++	 * because it is the fastest way to re-check the same thing against a new
++	 * firmware blob.
++	 */
++	if (BRCMF_AX6000_DIAG && !ifp->vif->sta_info_logged) {
+ 		ifp->vif->sta_info_logged = true;
+ 		brcmf_err("sta_info: ver=%u len=%u flags=0x%08x (SCBSTATS=%s) tx_rate=%u rx_rate=%u\n",
+ 			  le16_to_cpu(sta_info_le.ver),
+ 			  le16_to_cpu(sta_info_le.len), sta_flags,
+-			  (sta_flags & BRCMF_STA_SCBSTATS) ? "tak" : "NIE",
++			  (sta_flags & BRCMF_STA_SCBSTATS) ? "yes" : "no",
+ 			  le32_to_cpu(sta_info_le.tx_rate),
+ 			  le32_to_cpu(sta_info_le.rx_rate));
+-		/* Raw dump of the whole reply. The offsets were checked against the
+-		 * vendor header (sta_info_v7_t plus wl_rateset_t, WL_MAXRATES_IN_SET
+-		 * = 16) and they match this struct byte for byte: tx_pkts@52,
+-		 * tx_rate@68, end of the common part @84 - which is exactly the len
+-		 * the firmware reports. So the counters coming back as zero is NOT a
+-		 * layout mismatch. What is still open is whether the firmware leaves
+-		 * them zero (it does not set WL_STA_SCBSTATS) or fills more than the
+-		 * len it advertises. From the decoded fields alone those two look
+-		 * identical; anything non-zero past offset 84 settles it. */
+ 		print_hex_dump(KERN_ERR, "sta_info raw: ", DUMP_PREFIX_OFFSET, 16, 1,
+ 			       &sta_info_le, sizeof(sta_info_le), false);
+ 	}
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/debug.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/debug.h
+@@ -34,6 +34,27 @@
+ #undef pr_fmt
+ #define pr_fmt(fmt)		KBUILD_MODNAME ": " fmt
+ 
++/* AX6000 bring-up diagnostics.
++ *
++ * The BCM43684 port grew a fair amount of console output while the datapath was
++ * being reverse-engineered: PCIe pre-init progress, the BCA host-memory handoff,
++ * the HWA event-mask negotiation, the raw sta_info reply. All of it went in at
++ * brcmf_err/pr_err level so it would show up unconditionally, which was right at
++ * the time and is wrong now - it buries real errors and it is not ratelimited.
++ *
++ * Same shape as the WAN driver's BCM5499X_WAN_DIAG (task #51): a compile-time
++ * constant rather than #ifdef, so the format strings keep being type-checked
++ * against their arguments even when the output is compiled out. Build with
++ * -DBRCMF_AX6000_DIAG=1 to get it all back.
++ *
++ * Each call site keeps its own brcmf_err() flavour - pcie.c has a bus-taking
++ * variant of its own, cfg80211.c and fweh.c use the plain one - so this is
++ * deliberately just a flag, not a fourth logging macro.
++ */
++#ifndef BRCMF_AX6000_DIAG
++#define BRCMF_AX6000_DIAG 0
++#endif
++
+ struct brcmf_bus;
+ 
+ __printf(3, 4)
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
+@@ -481,9 +481,10 @@ int brcmf_fweh_activate_events(struct br
+ 	 * (dhd_linux.c ~l.12358): ver=EVENTMSGS_VER=1, command=EVENTMSGS_SET_MASK=3,
+ 	 * len=mask bytes, then the same mask (already carrying bit 181). Failure is
+ 	 * non-fatal - it only disables the HWA RX path, not normal wifi. */
+-	pr_err("brcmf HWA-DIAG: activate_events num_event_codes=%u mask_len=%u (181<n? %d)\n",
+-	       fweh->num_event_codes, fweh->event_mask_len,
+-	       181 < fweh->num_event_codes);
++	if (BRCMF_AX6000_DIAG)
++		pr_err("brcmf HWA-DIAG: activate_events num_event_codes=%u mask_len=%u (181<n? %d)\n",
++		       fweh->num_event_codes, fweh->event_mask_len,
++		       181 < fweh->num_event_codes);
+ 
+ 	if (181 < fweh->num_event_codes) {
+ 		u32 extlen = 4 + fweh->event_mask_len;
+@@ -501,8 +502,9 @@ int brcmf_fweh_activate_events(struct br
+ 
+ 			ext_err = brcmf_fil_iovar_data_set(ifp, "event_msgs_ext",
+ 							   ext, extlen);
+-			pr_err("brcmf HWA-DIAG: event_msgs_ext SET len=%u ret=%d\n",
+-			       fweh->event_mask_len, ext_err);
++			if (BRCMF_AX6000_DIAG)
++				pr_err("brcmf HWA-DIAG: event_msgs_ext SET len=%u ret=%d\n",
++				       fweh->event_mask_len, ext_err);
+ 			kfree(ext);
+ 		}
+ 
+@@ -511,7 +513,12 @@ int brcmf_fweh_activate_events(struct br
+ 		 * (byte 22, bit 5) in the returned mask. bit181=1 but fw still silent
+ 		 * => emission is gated deeper (Runner/DoR), not a subscription bug;
+ 		 * bit181=0 => the SET format/len is wrong and must be fixed. */
+-		rb = kzalloc(4 + fweh->event_mask_len, GFP_KERNEL);
++		/* The whole read-back is gated, not just its printk: it exists
++		 * only to be logged, so with diagnostics off it would be a
++		 * firmware round-trip on every attach whose result nobody looks
++		 * at. */
++		rb = BRCMF_AX6000_DIAG ?
++		     kzalloc(4 + fweh->event_mask_len, GFP_KERNEL) : NULL;
+ 		if (rb) {
+ 			int rberr;
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -34,6 +34,22 @@
+ 			__brcmf_err(bus, __func__, fmt, ##__VA_ARGS__);	\
+ 	} while (0)
+ 
++/* Bring-up diagnostics for the AX6000 port (task #77). Mirrors this file's own
++ * bus-taking brcmf_err() above rather than introducing a different logging
++ * convention, so it sits next to it - which means it is defined before
++ * debug.h is included, exactly as brcmf_err() is (debug.h guards its own
++ * definition with #ifndef, which is why pcie.c gets to go first). That is fine:
++ * BRCMF_AX6000_DIAG comes from debug.h and is only needed where brcmf_diag() is
++ * expanded, and every use is further down the file.
++ *
++ * The flag is 0 by default, so the compiler drops these calls while still
++ * type-checking their format strings against the arguments. */
++#define brcmf_diag(bus, fmt, ...)					\
++	do {								\
++		if (BRCMF_AX6000_DIAG)					\
++			brcmf_err(bus, fmt, ##__VA_ARGS__);		\
++	} while (0)
++
+ #include "debug.h"
+ #include "bus.h"
+ #include "commonring.h"
+@@ -1631,19 +1647,21 @@ brcmf_pcie_alloc_dma_and_ring(struct brc
+ 				      bca_item_type[ring_id]);
+ 
+ 		/* DIAG (task #53): read the ring_mem back so the log proves what the fw
+-		 * actually sees. REMOVE before a clean build. */
+-		dev_err(&devinfo->pdev->dev,
+-			  "DIAG ring_mem[%u]: id=%u type=%u item_type=%u max=%u isz=%u\n",
+-			  ring_id,
+-			  brcmf_pcie_read_tcm16(devinfo,
+-						tcm_ring_phys_addr + BRCMF_RING_ID_OFFSET),
+-			  brcmf_pcie_read_tcm8(devinfo, tcm_ring_phys_addr + 2),
+-			  brcmf_pcie_read_tcm8(devinfo,
+-					       tcm_ring_phys_addr + BRCMF_RING_ITEM_TYPE_OFFSET),
+-			  brcmf_pcie_read_tcm16(devinfo,
+-						tcm_ring_phys_addr + BRCMF_RING_MAX_ITEM_OFFSET),
+-			  brcmf_pcie_read_tcm16(devinfo,
+-						tcm_ring_phys_addr + BRCMF_RING_LEN_ITEMS_OFFSET));
++		 * actually sees. Kept rather than removed - it is the quickest way to
++		 * check a ring layout against a new firmware blob - but gated (#77). */
++		if (BRCMF_AX6000_DIAG)
++			dev_err(&devinfo->pdev->dev,
++				"DIAG ring_mem[%u]: id=%u type=%u item_type=%u max=%u isz=%u\n",
++				ring_id,
++				brcmf_pcie_read_tcm16(devinfo,
++						      tcm_ring_phys_addr + BRCMF_RING_ID_OFFSET),
++				brcmf_pcie_read_tcm8(devinfo, tcm_ring_phys_addr + 2),
++				brcmf_pcie_read_tcm8(devinfo,
++						     tcm_ring_phys_addr + BRCMF_RING_ITEM_TYPE_OFFSET),
++				brcmf_pcie_read_tcm16(devinfo,
++						      tcm_ring_phys_addr + BRCMF_RING_MAX_ITEM_OFFSET),
++				brcmf_pcie_read_tcm16(devinfo,
++						      tcm_ring_phys_addr + BRCMF_RING_LEN_ITEMS_OFFSET));
+ 	}
+ 
+ 	ring = kzalloc(sizeof(*ring), GFP_KERNEL);
+@@ -1837,7 +1855,7 @@ static int brcmf_pcie_init_ringbuffers(s
+ 			 * descriptor the dongle will consume from TCM + the index addrs.
+ 			 * The 43684 fw reads 0xdeaddead from this ring -> confirm whether
+ 			 * the desc (addr/size) or the w/r index location is the mismatch. */
+-			brcmf_err(bus,
++			brcmf_diag(bus,
+ 				  "DIAG ring0(ctrl-sub): tcm_desc=0x%08x max=%u itemsz=%u haddr=0x%08x_%08x w_idx@0x%08x r_idx@0x%08x idxsz=%u idxbuf_dma=0x%llx\n",
+ 				  ring_mem_ptr,
+ 				  brcmf_pcie_read_tcm16(devinfo, ring_mem_ptr + BRCMF_RING_MAX_ITEM_OFFSET),
+@@ -1945,7 +1963,7 @@ static int brcmf_pcie_init_scratchbuffer
+ 	/* DIAG (task #53): what does the fw itself publish here before we overwrite
+ 	 * it? A non-zero len would mean the dongle is REQUESTING a host_mem size. */
+ 	if (devinfo->bca_ipc)
+-		brcmf_err(bus, "DIAG host_mem PRE: len=%u lo=0x%08x hi=0x%08x\n",
++		brcmf_diag(bus, "DIAG host_mem PRE: len=%u lo=0x%08x hi=0x%08x\n",
+ 			  brcmf_pcie_read_tcm32(devinfo,
+ 				devinfo->shared.tcm_base_address +
+ 				BRCMF_SHARED_DMA_SCRATCH_LEN_OFFSET),
+@@ -1975,7 +1993,7 @@ static int brcmf_pcie_init_scratchbuffer
+ 	       BRCMF_SHARED_DMA_SCRATCH_LEN_OFFSET;
+ 	brcmf_pcie_write_tcm32(devinfo, addr, devinfo->scratch_len);
+ 	if (devinfo->bca_ipc)
+-		brcmf_err(bus, "BCA host_mem: %u bytes @ 0x%llx (SCB/cubby heap)\n",
++		brcmf_diag(bus, "BCA host_mem: %u bytes @ 0x%llx (SCB/cubby heap)\n",
+ 			  devinfo->scratch_len, (u64)devinfo->shared.scratch_dmahandle);
+ 
+ 	devinfo->shared.ringupd =
+@@ -2030,7 +2048,7 @@ static int brcmf_pcie_preinit(struct dev
+ 	pci_write_config_word(buspub->devinfo->pdev, PCI_COMMAND,
+ 			      cmd | PCI_COMMAND_MASTER);
+ 	pci_read_config_word(buspub->devinfo->pdev, PCI_COMMAND, &cmd);
+-	brcmf_err(bus_if, "DIAG preinit: PCI_COMMAND after force-master = 0x%04x\n",
++	brcmf_diag(bus_if, "DIAG preinit: PCI_COMMAND after force-master = 0x%04x\n",
+ 		  cmd);
+ 
+ 	/* DIAG host-readback: does our posted control-submit-ring data actually reach
+@@ -2045,7 +2063,7 @@ static int brcmf_pcie_preinit(struct dev
+ 			&buspub->devinfo->shared.commonrings[0]->commonring;
+ 		u32 *p = cr->buf_addr;
+ 
+-		brcmf_err(bus_if,
++		brcmf_diag(bus_if,
+ 			  "DIAG host-readback ring0: buf[0..3]=%08x %08x %08x %08x w_ptr=%u r_ptr=%u depth=%u\n",
+ 			  p[0], p[1], p[2], p[3], cr->w_ptr, cr->r_ptr, cr->depth);
+ 	}
+@@ -2091,10 +2109,10 @@ static int brcmf_pcie_preinit(struct dev
+ 
+ 	/* Link is stable now (fw's pciedev_link done + iDMA armed); raw BAR0 is safe. */
+ 	brcmf_pcie_intr_enable(buspub->devinfo);
+-	brcmf_err(bus_if, "DIAG preinit: intr_enable done, link_up=%d -> hostready\n",
++	brcmf_diag(bus_if, "DIAG preinit: intr_enable done, link_up=%d -> hostready\n",
+ 		  brcmf_pcie_link_up(buspub->devinfo));
+ 	brcmf_pcie_hostready(buspub->devinfo);
+-	brcmf_err(bus_if, "DIAG preinit: hostready done\n");
++	brcmf_diag(bus_if, "DIAG preinit: hostready done\n");
+ 
+ 	if (buspub->devinfo->bca_ipc) {
+ 		u32 pcictl = 0;
+@@ -2380,7 +2398,7 @@ static void brcmf_pcie_hwa_rxen_work(str
+ 					     "hwa_rx_en=1 failed, err=%d (try %u)\n",
+ 					     err, devinfo->hwa_rxen_tries);
+ 		else if (!devinfo->hwa_rx_enabled)
+-			brcmf_err(bus_if, "HWA hwa_rx_en=1 OK (try %u)\n",
++			brcmf_diag(bus_if, "HWA hwa_rx_en=1 OK (try %u)\n",
+ 				  devinfo->hwa_rxen_tries);
+ 		if (!err)
+ 			devinfo->hwa_rx_enabled = true;
+@@ -2754,8 +2772,13 @@ static int brcmf_pcie_download_fw_nvram(
+ 	brcmf_pcie_write_ram32(devinfo, devinfo->ci->ramsize - 4, 0);
+ 
+ 	if (nvram) {
+-		dev_err(&devinfo->pdev->dev, "DIAG-NVRAM: LOADED %s len=%u (RF-cal applied)\n",
+-			devinfo->nvram_name, nvram_len);
++		/* Success path - noise. The failure path below is NOT gated: running
++		 * on default calibration is a real degradation and has to be visible.
++		 */
++		if (BRCMF_AX6000_DIAG)
++			dev_err(&devinfo->pdev->dev,
++				"DIAG-NVRAM: LOADED %s len=%u (RF-cal applied)\n",
++				devinfo->nvram_name, nvram_len);
+ 		address = devinfo->ci->rambase + devinfo->ci->ramsize -
+ 			  nvram_len;
+ 		memcpy_toio(devinfo->tcm + address, nvram, nvram_len);

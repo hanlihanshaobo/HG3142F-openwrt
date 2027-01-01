@@ -1,0 +1,267 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sat, 03 Oct 2026 18:40:00 +0200
+Subject: [PATCH] wifi: brcmfmac: BCA: SAE (WPA3-Personal) as an access point
+
+The BCA firmware (BCM43684, 17.10.188) does SAE as an AP together with the
+host, as Broadcom's own cfg80211 driver runs it with hostapd: with SAE in
+wpa_auth it hands each SAE Authentication frame of a station up as event 3
+(WLC_E_AUTH) and sends the host's answers through WLC_SCB_AUTHENTICATE (325);
+when the station then associates, it reports the request as event 7/9 and
+waits for WLC_SCB_ASSOCIATE (327). brcmfmac handled none of this.
+
+- WLC_E_AUTH reaches hostapd as the Authentication frame it was, and
+  hostapd's Authentication frames go down through WLC_SCB_AUTHENTICATE.
+- hostapd, as the SAE side of a device AP SME, never sees (re)association
+  requests, so the driver accepts the association (WLC_SCB_ASSOCIATE with
+  status 0). The firmware answers the station and reports ASSOC_IND, where
+  hostapd checks the RSN element and runs the 4-way handshake with the PMK
+  from SAE, as it does for WPA2.
+- hostapd's RSN Extension element (H2E) goes to the firmware as iovar
+  rsnxe, as Broadcom's driver sets it: the firmware builds the RSN elements
+  of beacons itself, and a station that finds the element only in message
+  3/4 of the 4-way handshake leaves (downgrade protection).
+- The integrity group key (802.11w, which SAE requires) is set as BIP and not
+  as a primary key, as Broadcom's driver sets it.
+
+SAE offload (FEAT_SAE, for a station) stays off: the firmware has no
+sae_password. All of it only for BCA firmware.
+
+Sources: wl_cfg80211.c of Broadcom's impl87 DHD (WLC_SCB_AUTHENTICATE,
+WLC_SCB_ASSOCIATE, the rsnxe iovar, the BIP key) with the numbers of
+wlioctl_defs.h, both ISC-licensed (Broadcom-WL-IPTag/Open).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -3088,6 +3088,14 @@ brcmf_cfg80211_add_key(struct wiphy *wip
+ 		break;
+ 	case WLAN_CIPHER_SUITE_AES_CMAC:
+ 		key->algo = CRYPTO_ALGO_AES_CCM;
++		/* BCA firmware takes the integrity group key (802.11w, needed
++		 * by WPA3) as BIP and not as a primary key, the way Broadcom's
++		 * own driver sets it
++		 */
++		if (drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++			key->algo = CRYPTO_ALGO_BIP;
++			key->flags &= ~BRCMF_PRIMARY_KEY;
++		}
+ 		val = AES_ENABLED;
+ 		brcmf_dbg(CONN, "WLAN_CIPHER_SUITE_AES_CMAC\n");
+ 		break;
+@@ -5163,6 +5171,38 @@ exit:
+ 	return err;
+ }
+ 
++/* The BCA firmware builds the RSN elements of its beacons and probe responses
++ * itself and takes only vendor elements from the host, so the RSN Extension
++ * element of hostapd (H2E for SAE) has to reach it as iovar rsnxe, as Broadcom's
++ * own driver sets it. Without it a WPA3 station misses the element in the
++ * beacon, finds it in message 3/4 of the 4-way handshake and leaves (downgrade
++ * protection, reason 17); with H2E on, hostapd also turns away stations that
++ * support H2E but did not see it offered.
++ */
++static void brcmf_bca_config_rsnxe(struct brcmf_if *ifp,
++				   const struct cfg80211_beacon_data *beacon)
++{
++	const u8 *rsnxe = NULL;
++	u8 none = 0;
++	s32 err;
++
++	if (ifp->drvr->bus_if->fwvid != BRCMF_FWVENDOR_BCA)
++		return;
++
++	if (beacon->tail && beacon->tail_len)
++		rsnxe = cfg80211_find_ie(WLAN_EID_RSNX, beacon->tail,
++					 beacon->tail_len);
++	if (!rsnxe) {
++		/* nothing to advertise: clear what an earlier start set */
++		brcmf_fil_bsscfg_data_set(ifp, "rsnxe", &none, 0);
++		return;
++	}
++	err = brcmf_fil_bsscfg_data_set(ifp, "rsnxe", (void *)rsnxe,
++					rsnxe[1] + 2);
++	if (err)
++		bphy_err(ifp->drvr, "setting rsnxe failed: %d\n", err);
++}
++
+ static s32
+ brcmf_parse_vndr_ies(const u8 *vndr_ie_buf, u32 vndr_ie_len,
+ 		     struct parsed_vndr_ies *vndr_ies)
+@@ -6551,6 +6591,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			bphy_err(drvr, "brcmf_parse_configure_security error\n");
+ 			goto exit;
+ 		}
++		brcmf_bca_config_rsnxe(ifp, &settings->beacon);
+ 
+ 		/* On DOWN the firmware removes the WEP keys, reconfigure
+ 		 * them if they were set.
+@@ -6990,6 +7031,29 @@ brcmf_cfg80211_mgmt_tx(struct wiphy *wip
+ 					GFP_KERNEL);
+ free:
+ 		kfree(af_params);
++	} else if (ieee80211_is_auth(mgmt->frame_control) &&
++		   brcmf_is_apmode(vif) &&
++		   drvr->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		/* SAE as an AP (see brcmf_notify_sae_auth()): the firmware
++		 * sends hostapd's Authentication frame as it is. The command
++		 * writes its answer back into the buffer, so not into ours.
++		 */
++		u8 *frame = kmemdup(buf, len, GFP_KERNEL);
++
++		if (!frame) {
++			err = -ENOMEM;
++			goto exit;
++		}
++		err = brcmf_fil_cmd_data_set(vif->ifp, BRCMF_C_SCB_AUTHENTICATE,
++					     frame, len);
++		kfree(frame);
++		if (err) {
++			bphy_err(drvr, "SAE: authentication frame to %pM not sent: %d\n",
++				 mgmt->da, err);
++			goto exit;
++		}
++		cfg80211_mgmt_tx_status(wdev, *cookie, buf, len, true,
++					GFP_KERNEL);
+ 	} else {
+ 		brcmf_dbg(TRACE, "Unhandled, fc=%04x!!\n", mgmt->frame_control);
+ 		brcmf_dbg_hex_dump(true, buf, len, "payload, len=%zu\n", len);
+@@ -7100,6 +7164,100 @@ static s32 brcmf_notify_bsstrans_resp(st
+ 	return 0;
+ }
+ 
++/* SAE (WPA3-Personal) as an AP on BCA firmware, run the way Broadcom's own
++ * driver runs it: the firmware keeps the AP SME, hostapd does SAE.
++ *
++ * - With SAE in wpa_auth the firmware hands each SAE Authentication frame of a
++ *   station up as event 3 (WLC_E_AUTH, auth type 3, the frame body from the
++ *   algorithm number on) and waits; hostapd gets it as the frame it was.
++ * - hostapd's answers go down through WLC_SCB_AUTHENTICATE (mgmt_tx).
++ * - The station then associates with the firmware, which leaves the decision
++ *   to the host (event 7/9, WLC_E_ASSOC/REASSOC). hostapd does not see
++ *   (re)association requests with a device AP SME, so the driver says yes
++ *   (WLC_SCB_ASSOCIATE), the firmware answers the station and reports
++ *   ASSOC_IND, and hostapd checks the RSN element there and runs the 4-way
++ *   handshake with the PMK from SAE - as for WPA2, where the firmware decides
++ *   alone.
++ */
++#define BRCMF_AUTH_ALG_SAE	3
++
++static s32 brcmf_notify_sae_auth(struct brcmf_if *ifp,
++				 const struct brcmf_event_msg *e, void *data)
++{
++	struct brcmf_cfg80211_vif *vif = ifp->vif;
++	struct cfg80211_chan_def chandef = {};
++	struct ieee80211_mgmt *mgmt;
++	u32 len = e->datalen;
++	size_t frame_len;
++
++	if (!vif || !brcmf_is_apmode(vif) ||
++	    e->auth_type != BRCMF_AUTH_ALG_SAE ||
++	    !(vif->mgmt_rx_reg & BIT(IEEE80211_STYPE_AUTH >> 4)))
++		return 0;
++	/* algorithm number, sequence number and status code at least */
++	if (!data || len < 6 || len > IEEE80211_MAX_DATA_LEN)
++		return 0;
++
++	if (brcmf_cfg80211_get_channel(ifp->drvr->wiphy, &vif->wdev, 0,
++				       &chandef) || !chandef.chan)
++		chandef.chan = vif->wdev.links[0].ap.chandef.chan;
++	if (!chandef.chan)
++		return 0;
++
++	frame_len = offsetof(struct ieee80211_mgmt, u) + len;
++	mgmt = kzalloc(frame_len, GFP_KERNEL);
++	if (!mgmt)
++		return -ENOMEM;
++	mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
++					  IEEE80211_STYPE_AUTH);
++	memcpy(mgmt->da, ifp->mac_addr, ETH_ALEN);
++	memcpy(mgmt->sa, e->addr, ETH_ALEN);
++	memcpy(mgmt->bssid, ifp->mac_addr, ETH_ALEN);
++	memcpy(&mgmt->u, data, len);
++	brcmf_dbg(CONN, "SAE: authentication frame from %pM, sequence %u\n",
++		  e->addr, le16_to_cpu(mgmt->u.auth.auth_transaction));
++	cfg80211_rx_mgmt(&vif->wdev, chandef.chan->center_freq, 0, (u8 *)mgmt,
++			 frame_len, 0);
++	kfree(mgmt);
++	return 0;
++}
++
++static s32 brcmf_notify_sae_assoc(struct brcmf_if *ifp,
++				  const struct brcmf_event_msg *e, void *data)
++{
++	size_t len = offsetof(struct ieee80211_mgmt, u.assoc_resp.variable);
++	bool reassoc = e->event_code == BRCMF_E_REASSOC;
++	struct ieee80211_mgmt *resp;
++	s32 err;
++
++	if (!ifp->vif || !brcmf_is_apmode(ifp->vif) ||
++	    e->status != BRCMF_E_STATUS_SUCCESS)
++		return 0;
++
++	/* the firmware takes the station and the status code from a
++	 * (re)association response and answers the station itself
++	 */
++	resp = kzalloc(len, GFP_KERNEL);
++	if (!resp)
++		return -ENOMEM;
++	resp->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
++					  (reassoc ? IEEE80211_STYPE_REASSOC_RESP :
++						     IEEE80211_STYPE_ASSOC_RESP));
++	memcpy(resp->da, e->addr, ETH_ALEN);
++	memcpy(resp->sa, ifp->mac_addr, ETH_ALEN);
++	memcpy(resp->bssid, ifp->mac_addr, ETH_ALEN);
++	resp->u.assoc_resp.status_code = cpu_to_le16(WLAN_STATUS_SUCCESS);
++	err = brcmf_fil_cmd_data_set(ifp, BRCMF_C_SCB_ASSOCIATE, resp, len);
++	if (err)
++		bphy_err(ifp->drvr, "SAE: %sassociation of %pM not accepted: %d\n",
++			 reassoc ? "re" : "", e->addr, err);
++	else
++		brcmf_dbg(CONN, "SAE: %sassociation of %pM accepted (auth type %d)\n",
++			  reassoc ? "re" : "", e->addr, e->auth_type);
++	kfree(resp);
++	return 0;
++}
++
+ static int brcmf_cfg80211_set_cqm_rssi_range_config(struct wiphy *wiphy,
+ 						    struct net_device *ndev,
+ 						    s32 rssi_low, s32 rssi_high)
+@@ -8401,6 +8559,15 @@ static void brcmf_register_event_handler
+ 	if (cfg->pub->fweh->num_event_codes > BRCMF_E_BSSTRANS_RESP)
+ 		brcmf_fweh_register(cfg->pub, BRCMF_E_BSSTRANS_RESP,
+ 				    brcmf_notify_bsstrans_resp);
++	/* SAE as an AP, see brcmf_notify_sae_auth() */
++	if (cfg->pub->bus_if->fwvid == BRCMF_FWVENDOR_BCA) {
++		brcmf_fweh_register(cfg->pub, BRCMF_E_AUTH,
++				    brcmf_notify_sae_auth);
++		brcmf_fweh_register(cfg->pub, BRCMF_E_ASSOC,
++				    brcmf_notify_sae_assoc);
++		brcmf_fweh_register(cfg->pub, BRCMF_E_REASSOC,
++				    brcmf_notify_sae_assoc);
++	}
+ 
+ 	brcmf_fwvid_register_event_handlers(cfg->pub);
+ }
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fwil.h
+@@ -93,6 +93,8 @@
+ #define BRCMF_C_GET_VAR				262
+ #define BRCMF_C_SET_VAR				263
+ #define BRCMF_C_SET_WSEC_PMK			268
++#define BRCMF_C_SCB_AUTHENTICATE		325
++#define BRCMF_C_SCB_ASSOCIATE			327
+ 
+ s32 brcmf_fil_cmd_data_set(struct brcmf_if *ifp, u32 cmd, void *data, u32 len);
+ s32 brcmf_fil_cmd_data_get(struct brcmf_if *ifp, u32 cmd, void *data, u32 len);
+--- a/drivers/net/wireless/broadcom/brcm80211/include/brcmu_wifi.h
++++ b/drivers/net/wireless/broadcom/brcm80211/include/brcmu_wifi.h
+@@ -200,6 +200,7 @@ static inline bool ac_bitmap_tst(u8 bitm
+ #define CRYPTO_ALGO_AES_RESERVED1	5
+ #define CRYPTO_ALGO_AES_RESERVED2	6
+ #define CRYPTO_ALGO_NALG		7
++#define CRYPTO_ALGO_BIP			13	/* 802.11w BIP (AES-CMAC) */
+ 
+ /* wireless security bitvec */
+ 

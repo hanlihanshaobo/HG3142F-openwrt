@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+/dts-v1/;
+
+#include "broadcom/bcm6855.dtsi"
+
+/ {
+	model = "FiberHome HG3142F";
+	compatible = "fiberhome,hg3142f", "fiberhome,mb4784w", "brcm,bcm96855",
+		     "brcm,bcm6855", "brcm,bcmbca";
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "coherent_pool=2M console=ttyAMA0,115200 earlycon";
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0 0x20000000>;
+	};
+
+	/* OEM U-Boot leaves a CFE2 Runner and one negotiated GPHY. */
+	ethernet@82000000 {
+		compatible = "brcm,bcm6855-cfe2";
+		reg = <0x82000000 0x008ac000>;
+	};
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/* Bootloader reads the FIT. Linux must not attach or update the OEM UBI. */
+&nand_controller {
+	status = "disabled";
+};

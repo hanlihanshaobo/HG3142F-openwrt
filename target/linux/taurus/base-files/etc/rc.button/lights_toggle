@@ -1,0 +1,101 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Toggle panel LEDs stealth mode on boards with a physical LED button (e.g. TYFZA1, PT1570).
+
+[ "$ACTION" = "released" ] || exit 0
+
+uptime_cs() {
+	local up sec cs
+	read up _ < /proc/uptime || { echo 0; return; }
+	sec="${up%.*}"
+	cs="${up#*.}"
+	cs="${cs#0}"
+	echo $(( sec * 100 + ${cs:-0} ))
+}
+
+restore_phy_leds() {
+	local led dev phy_path net
+	for led in /sys/class/leds/*.mdio:*; do
+		[ -d "$led" ] || continue
+		[ -w "$led/trigger" ] || continue
+		grep -qw netdev "$led/trigger" 2>/dev/null || continue
+		printf 'netdev\n' > "$led/trigger" 2>/dev/null || continue
+		dev="$(cat "$led/device_name" 2>/dev/null || true)"
+		if [ -z "$dev" ] && [ -L "$led/device" ]; then
+			phy_path="$(readlink -f "$led/device" 2>/dev/null || true)"
+			for net in /sys/class/net/*; do
+				[ -L "$net/phydev" ] || continue
+				if [ "$(readlink -f "$net/phydev" 2>/dev/null || true)" = "$phy_path" ]; then
+					dev="$(basename "$net")"
+					printf '%s\n' "$dev" > "$led/device_name" 2>/dev/null || true
+					break
+				fi
+			done
+		fi
+		[ -w "$led/link" ] && printf '1\n' > "$led/link" 2>/dev/null || true
+		[ -w "$led/rx" ] && printf '1\n' > "$led/rx" 2>/dev/null || true
+		[ -w "$led/tx" ] && printf '1\n' > "$led/tx" 2>/dev/null || true
+	done
+}
+
+TS_FILE="/var/run/rtl9617c_lights_toggle.ts"
+now_cs="$(uptime_cs)"
+if [ -f "$TS_FILE" ]; then
+	last_cs="$(cat "$TS_FILE" 2>/dev/null)"
+	case "$last_cs" in
+	''|*[!0-9]*) last_cs=0 ;;
+	esac
+	if [ "$now_cs" -ge "$last_cs" ] && [ $(( now_cs - last_cs )) -lt 150 ]; then
+		logger -t button "LED button bounce ignored"
+		exit 0
+	fi
+fi
+printf '%s\n' "$now_cs" > "$TS_FILE"
+
+STATE_FILE="/var/run/rtl9617c_leds_off"
+
+if [ -f "$STATE_FILE" ]; then
+	usb_leds="$(cat "$STATE_FILE" 2>/dev/null)"
+	rm -f "$STATE_FILE"
+	if [ -w /sys/class/leds/LED_PWR_G/trigger ]; then
+		printf 'none\n' > /sys/class/leds/LED_PWR_G/trigger 2>/dev/null || true
+	fi
+	[ -w /sys/class/leds/LED_PWR_G/brightness ] && printf '1\n' > /sys/class/leds/LED_PWR_G/brightness
+	if [ -w /sys/class/leds/LED_FXS/trigger ] && grep -qw fxs0 /sys/class/leds/LED_FXS/trigger 2>/dev/null; then
+		printf 'fxs0\n' > /sys/class/leds/LED_FXS/trigger 2>/dev/null || true
+	fi
+	if [ -n "$usb_leds" ]; then
+		for uled in $usb_leds; do
+			[ -w "/sys/class/leds/$uled/trigger" ] && \
+				printf 'usbport\n' > "/sys/class/leds/$uled/trigger" 2>/dev/null || true
+		done
+	else
+		for uled in LED_USB0 LED_USB1; do
+			[ -w "/sys/class/leds/$uled/trigger" ] && \
+				printf 'usbport\n' > "/sys/class/leds/$uled/trigger" 2>/dev/null || true
+		done
+	fi
+	restore_phy_leds
+	[ -x /etc/init.d/led ] && /etc/init.d/led restart >/dev/null 2>&1 || true
+	[ -x /etc/init.d/pon-leds ] && /etc/init.d/pon-leds start >/dev/null 2>&1 || true
+	logger -t button "LED stealth mode disabled (panel LEDs restored)"
+else
+	usb_leds=""
+	for uled in LED_USB0 LED_USB1; do
+		if grep -q '\[usbport\]' "/sys/class/leds/$uled/trigger" 2>/dev/null; then
+			usb_leds="${usb_leds:+$usb_leds }$uled"
+		fi
+	done
+	printf '%s\n' "$usb_leds" > "$STATE_FILE"
+	[ -x /etc/init.d/pon-leds ] && /etc/init.d/pon-leds stop >/dev/null 2>&1 || true
+	for led in /sys/class/leds/*; do
+		[ -d "$led" ] || continue
+		[ -w "$led/trigger" ] && printf 'none\n' > "$led/trigger" 2>/dev/null || true
+		[ -w "$led/brightness" ] && printf '0\n' > "$led/brightness" 2>/dev/null || true
+	done
+	logger -t button "LED stealth mode enabled (panel LEDs off)"
+fi
+
+printf '%s\n' "$(uptime_cs)" > "$TS_FILE"
+
+exit 0

@@ -1,0 +1,81 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: bca: handle the answer to the D2H ring config
+
+The BCM43684 answers each soft-doorbell request sent at bring-up with a
+MSG_TYPE_D2H_RING_CONFIG_CMPLT (0x22) item on the control completion ring.
+The driver did not know the type, so every radio start logged
+"Unsupported msgtype 34" three times - on the AX11000 nine lines per boot,
+read as an error by everyone looking at the log.
+
+Handle the item: read its completion status, stay quiet when the firmware
+took the configuration and say so when it refused it, which the driver could
+not see before.
+
+The item type and ring_config_resp_t follow bcmmsgbuf.h of the vendor GPL
+release, an ISC-licensed file (Broadcom-WL-IPTag/Open); "GPL" in the comment
+names the release, not its licence.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -53,6 +53,7 @@
+  * so the fw's HWA delivers client RX/TX completions. Values from GPL bcmmsgbuf.h
+  * (MSG_TYPE_D2H_RING_CONFIG=0x20, D2H_RING_CONFIG_SUBTYPE_SOFT_DOORBELL=1). */
+ #define MSGBUF_TYPE_D2H_RING_CONFIG		0x20
++#define MSGBUF_TYPE_D2H_RING_CONFIG_CMPLT	0x22
+ #define MSGBUF_D2H_RING_CFG_SOFT_DOORBELL	1
+ /* TXPOST work-item type (tx_flowring_create_request_t.item_type == brcmfmac's
+  * msgbuf_tx_flowring_create_req.if_flags byte). The BCA/HWA 43684 fw uses CWI64
+@@ -226,6 +227,14 @@ struct msgbuf_flowring_delete_resp {
+ 	__le32				rsvd0[3];
+ };
+ 
++/* Answer to MSGBUF_TYPE_D2H_RING_CONFIG (GPL bcmmsgbuf.h ring_config_resp_t) */
++struct msgbuf_ring_config_resp {
++	struct msgbuf_common_hdr	msg;
++	struct msgbuf_completion_hdr	compl_hdr;
++	__le32				rsvd0[2];
++	__le32				marker;
++};
++
+ struct msgbuf_flowring_flush_resp {
+ 	struct msgbuf_common_hdr	msg;
+ 	struct msgbuf_completion_hdr	compl_hdr;
+@@ -1899,6 +1908,25 @@ brcmf_msgbuf_process_flow_ring_delete_re
+ }
+ 
+ 
++static void
++brcmf_msgbuf_process_ring_config_response(struct brcmf_msgbuf *msgbuf,
++					  void *buf)
++{
++	struct msgbuf_ring_config_resp *resp = buf;
++	u16 ring_id = le16_to_cpu(resp->compl_hdr.flow_ring_id);
++	s16 status = (s16)le16_to_cpu(resp->compl_hdr.status);
++
++	/* One answer per soft-doorbell request of
++	 * brcmf_msgbuf_config_soft_doorbell(); only a refusal is news.
++	 */
++	if (status)
++		bphy_err(msgbuf->drvr, "D2H ring %u config refused, status %d\n",
++			 ring_id, status);
++	else
++		brcmf_dbg(MSGBUF, "D2H ring %u config done\n", ring_id);
++}
++
++
+ static void brcmf_msgbuf_process_msgtype(struct brcmf_msgbuf *msgbuf, void *buf)
+ {
+ 	struct brcmf_pub *drvr = msgbuf->drvr;
+@@ -1941,6 +1969,10 @@ static void brcmf_msgbuf_process_msgtype
+ 		brcmf_dbg(MSGBUF, "MSGBUF_TYPE_RX_CMPLT\n");
+ 		brcmf_msgbuf_process_rx_complete(msgbuf, buf);
+ 		break;
++	case MSGBUF_TYPE_D2H_RING_CONFIG_CMPLT:
++		brcmf_dbg(MSGBUF, "MSGBUF_TYPE_D2H_RING_CONFIG_CMPLT\n");
++		brcmf_msgbuf_process_ring_config_response(msgbuf, buf);
++		break;
+ 	default:
+ 		bphy_err(drvr, "Unsupported msgtype %d\n", msg->msgtype);
+ 		break;

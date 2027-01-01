@@ -1,0 +1,59 @@
+From: Peter Bjursten <89664207+bjursten@users.noreply.github.com>
+Subject: [PATCH] wifi: brcmfmac: bca: survey: receive time from the busy time
+
+"iw survey dump" can show more time for receive and transmit together than
+the channel was busy. The obss total of "chanim_stats" had jumped: the
+transmit time and the four receive times together were 4294961769 us above
+busy_tm, which is 2^32 us less 5527.
+
+The firmware (17.10.188.75) keeps 64-bit totals. For each of them it takes
+the 32-bit difference between a counter and its last value and adds that
+without its sign (0xb92c4). A counter that reads lower than the last time
+adds 2^32 us less the difference, and the total stays 71 minutes too high.
+Run on a computer, this function of the firmware gives the same 2^32 - 5527
+when one counter starts over between two readings. The 5527 us are the first
+reading, which goes into busy_tm but not into the single totals.
+
+busy_tm is made in the same way, but from the sum of the five counters, so it
+jumps only when the whole sum reads lower. It did not jump here. Take the
+receive time as the busy time less the transmit time.
+
+Signed-off-by: Peter Bjursten <89664207+bjursten@users.noreply.github.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -10892,7 +10892,7 @@ static int brcmf_bca_dump_survey(struct wiphy *wiphy, 
+ 	struct brcmf_chanim_us_le *st;
+ 	struct ieee80211_channel *chan;
+ 	struct brcmu_chan ch;
+-	u64 rx, inbss;
++	u64 busy, tx, inbss;
+ 	u32 noise;
+ 	int err;
+ 
+@@ -10935,16 +10935,18 @@ static int brcmf_bca_dump_survey(struct wiphy *wiphy, 
+ 	}
+ 
+ 	inbss = le64_to_cpu(st->ccastats_us[BRCMF_CCA_INBSS]);
+-	rx = inbss + le64_to_cpu(st->ccastats_us[BRCMF_CCA_OBSS]) +
+-	     le64_to_cpu(st->ccastats_us[BRCMF_CCA_NOCTG]) +
+-	     le64_to_cpu(st->ccastats_us[BRCMF_CCA_NOPKT]);
++	/* busy_tm covers the transmit time and the four receive times. Do not
++	 * add those up here: a total jumps by 2^32 us, 71 minutes, when its
++	 * counter reads lower than the last time, and stays too high.
++	 */
++	busy = le64_to_cpu(st->busy_tm);
++	tx = le64_to_cpu(st->ccastats_us[BRCMF_CCA_TXDUR]);
+ 	memset(info, 0, sizeof(*info));
+ 	info->channel = chan;
+ 	info->time = div_u64(le64_to_cpu(st->total_tm), 1000);
+-	info->time_busy = div_u64(le64_to_cpu(st->busy_tm), 1000);
+-	info->time_tx = div_u64(le64_to_cpu(st->ccastats_us[BRCMF_CCA_TXDUR]),
+-				1000);
+-	info->time_rx = div_u64(rx, 1000);
++	info->time_busy = div_u64(busy, 1000);
++	info->time_tx = div_u64(tx, 1000);
++	info->time_rx = div_u64(busy > tx ? busy - tx : 0, 1000);
+ 	info->time_bss_rx = div_u64(inbss, 1000);
+ 	info->filled = SURVEY_INFO_IN_USE | SURVEY_INFO_TIME |
+ 		       SURVEY_INFO_TIME_BUSY | SURVEY_INFO_TIME_TX |

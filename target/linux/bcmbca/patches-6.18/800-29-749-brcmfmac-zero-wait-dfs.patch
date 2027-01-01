@@ -1,0 +1,732 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Sep 2026 21:45:00 +0200
+Subject: [PATCH] wifi: brcmfmac: zero-wait DFS through the firmware's
+ dfs_ap_move
+
+With DFS run by the firmware (the previous patch), an AP asked for a
+channel that spans radar channels - 36/160 covers 52-64 - stays silent for
+the whole 60 s CAC after every start. The BCM43684 can do better: it has a
+scan core that runs a CAC in the background while the radio serves on
+three chains ("3+1"), and the firmware moves the BSS once the CAC passes.
+The capability shows as "bgdfs" and "bgdfs160" in "cap", and the firmware
+takes the move through the dfs_ap_move iovar.
+
+When hostapd asks for such a channel and the firmware has the capability,
+start the AP at once on the widest part of the channel that needs no DFS
+(36/80) with 802.11h and the radar detector on, which the background CAC
+needs whatever the channel, and report that channel to cfg80211 as a
+channel switch: hostapd, which leaves DFS to the driver, completes its
+setup on it (AP-ENABLED). Five seconds later ask the firmware to move the
+AP to the whole channel (dfs_ap_move <chanspec>). Its CAC runs in the
+background; the driver polls dfs_ap_move and the channel, and reports the
+move to 160 MHz as another channel switch (AP-CSA-FINISHED). Nothing
+transmits on the radar channels before their CAC.
+
+A radar during the background CAC, or one in service later that makes the
+firmware fall back to 80 MHz, holds the next try for the 30 minute
+non-occupancy period; the firmware's REQ_BW_CHANGE event (185) brings it
+forward. Neither radar is reported to cfg80211: the firmware keeps the
+non-occupancy period itself, while cfg80211 would refuse the whole channel
+for 30 minutes, so a restart of hostapd in that time could not bring the
+AP up at all. Started narrow, the AP comes up and widens once the period
+is over. Other failures (refused, aborted, no move within the CAC time and
+30 s) are retried after 1, 2, 4 ... 30 minutes. While the AP runs on the
+narrow channel a radar event is the background CAC's and the CSA state of
+dfs_status may be the firmware widening the AP, so neither counts as a
+radar in service; once widened, only the radar event does.
+
+zero_wait_dfs=0 (module parameter, also writable at run time for the next
+AP start) restores the CAC before the start. debugfs: dfs_status shows the
+zero-wait state and the firmware's dfs_ap_move status per core,
+dfs_zero_wait takes "1" (try now) and "0" (abort), dfs_simulate_radar
+takes "3" for a radar on the scan core.
+
+The iovar is used the way wl_cfg80211_dfs_ap_move() in Broadcom's DHD
+uses it (wl_cfg80211.c of impl87): a chanspec to move to, -1 to abort,
+and wl_dfs_ap_move_status_v2_t on a get. The structures follow wlioctl.h
+(wl_dfs_ap_move_status_v2_t, wl_dfs_status_all_t, wl_dfs_sub_status_t,
+DFS_SCAN_S_*, WL_DFS_AP_MOVE_ABORT). Both files are ISC-licensed
+(Broadcom-WL-IPTag/Open). Two points follow the behaviour of the router's
+stock firmware, whose userland (wlconf, acsd) drives the same firmware:
+802.11h and the radar detector stay on whatever the channel, and the
+background CAC is started with dfs_ap_move. No code was taken from it.
+
+Tested on the Archer AX6000 v1 with the 17.10.188.75 firmware: AP-ENABLED on 36/80 as
+the AP started (instead of after the 60 s CAC), dfs_ap_move five seconds
+later, the scan core's CAC RADAR_FREE after 60.15 s, the firmware's move
+to 36/160 reported as AP-CSA-FINISHED. A client that associated five
+seconds after the start stayed connected through the widening and ran at
+1134 Mbit/s on 160 MHz afterwards. The main core's dfs_status reads
+PREISM_CAC during the background CAC as well, which is why the zero-wait
+state never takes it for a CAC of the AP's own.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5546,6 +5546,8 @@ brcmf_parse_configure_security(struct br
+ #define BRCMF_DFS_IDLE_POLLS		3
+ /* bit in dfs_events: the firmware sent RADAR_DETECTED or DFS_HIT */
+ #define BRCMF_DFS_EVT_RADAR		0
++/* bit in dfs_events: the firmware asks for a wider channel (REQ_BW_CHANGE) */
++#define BRCMF_DFS_EVT_BW_UPGRADE	1
+ 
+ /* dfs_status states (WL_DFS_CACSTATE_*) */
+ #define BRCMF_DFS_IDLE			0
+@@ -5559,6 +5561,8 @@ brcmf_parse_configure_security(struct br
+ #define BRCMF_RADAR_OFF			0
+ #define BRCMF_RADAR_ON			1
+ #define BRCMF_RADAR_SIMULATE		2
++/* a radar on the scan core, i.e. during a background CAC */
++#define BRCMF_RADAR_SIMULATE_SC		3
+ 
+ /* BRCMF_C_SET_SPECT_MANAGMENT value (SPECT_MNGMT_LOOSE_11H) */
+ #define BRCMF_SPECT_MNGMT_LOOSE_11H	1
+@@ -5570,6 +5574,65 @@ struct brcmf_dfs_status_le {
+ 	__le16 pad;
+ };
+ 
++/*
++ * Zero-wait DFS. An AP asked for a channel that needs DFS, 36/160 say,
++ * starts at once on the widest part of it that needs none (36/80). The
++ * firmware then runs the CAC of the rest on its scan core, with the radio
++ * in 3+1 mode, and moves the BSS to the whole channel when the CAC passes
++ * ("dfs_ap_move", as in Broadcom's ISC-licensed DHD). Nothing transmits
++ * on the radar channels before their CAC. hostapd, which leaves DFS to the
++ * driver, sees two channel switches: the first completes its setup
++ * (AP-ENABLED on 36/80), the second widens the AP (AP-CSA-FINISHED).
++ * A radar during the background CAC, or in service later, keeps the AP on
++ * the narrow channel until the 30 minute non-occupancy period is over; the
++ * firmware's REQ_BW_CHANGE event brings the next try forward.
++ */
++static bool brcmf_zero_wait_dfs = true;
++module_param_named(zero_wait_dfs, brcmf_zero_wait_dfs, bool, 0644);
++MODULE_PARM_DESC(zero_wait_dfs,
++		 "Start an AP asked for a DFS channel on its non-DFS part and widen it after a background CAC (default: on)");
++
++#define BRCMF_ZWD_OFF			0
++#define BRCMF_ZWD_START			1	/* AP up on the narrow channel */
++#define BRCMF_ZWD_WAIT			2	/* next dfs_ap_move at zwd_retry */
++#define BRCMF_ZWD_MOVING		3	/* background CAC running */
++#define BRCMF_ZWD_DONE			4	/* AP on the whole channel */
++
++/* the first dfs_ap_move, once the BSS runs */
++#define BRCMF_ZWD_FIRST_MS		5000
++/* on top of the CAC time, for the 3+1 mode switches and the move */
++#define BRCMF_ZWD_MARGIN_MS		30000
++#define BRCMF_ZWD_RETRY_MS		60000
++#define BRCMF_ZWD_RETRY_MAX_MS		(30 * 60 * 1000)
++/* after a radar: the non-occupancy period, and a minute */
++#define BRCMF_ZWD_NOP_MS		(31 * 60 * 1000)
++
++/* dfs_ap_move: SET abort, GET move_status (DFS_SCAN_S_*) */
++#define BRCMF_DFS_AP_MOVE_ABORT		-1
++#define BRCMF_DFS_SCAN_IDLE		-1
++#define BRCMF_DFS_SCAN_RADAR_FOUND	1
++#define BRCMF_DFS_SCAN_ABORTED		3
++
++struct brcmf_dfs_sub_status_le {
++	__le32 state;		/* BRCMF_DFS_* */
++	__le32 duration;	/* ms spent in the state */
++	__le16 chanspec;
++	__le16 chanspec_last_cleared;
++	__le16 sub_type;	/* 0 main core, 1 scan core */
++	__le16 pad;
++};
++
++/* wl_dfs_ap_move_status_v2_t (version 1) with wl_dfs_status_all_t */
++struct brcmf_dfs_ap_move_status_le {
++	s8 version;
++	s8 move_status;
++	__le16 chanspec;	/* the move's target */
++	__le16 all_version;
++	__le16 num_sub_status;
++	struct brcmf_dfs_sub_status_le sub[2];
++	u8 spare[16];		/* room for a third sub-status */
++};
++
+ static const char *brcmf_dfs_state_name(u32 state)
+ {
+ 	static const char * const names[] = {
+@@ -5580,16 +5643,36 @@ static const char *brcmf_dfs_state_name(
+ 	return state < ARRAY_SIZE(names) ? names[state] : "-";
+ }
+ 
++static const char *brcmf_dfs_move_name(s8 status)
++{
++	static const char * const names[] = {
++		"RADAR_FREE", "RADAR_FOUND", "IN_PROGRESS", "ABORTED",
++		"MODE_SWITCH"
++	};
++
++	if (status == BRCMF_DFS_SCAN_IDLE)
++		return "IDLE";
++	if (status < 0 || status >= (int)ARRAY_SIZE(names))
++		return "-";
++	return names[status];
++}
++
+ static int brcmf_cfg80211_get_channel(struct wiphy *wiphy,
+ 				      struct wireless_dev *wdev,
+ 				      unsigned int link_id,
+ 				      struct cfg80211_chan_def *chandef);
+ 
+-/* Called with the radio down, before BRCMF_C_UP of a non-MBSS AP. */
++/* Called with the radio down, before BRCMF_C_UP of a non-MBSS AP. With zwd
++ * the AP starts on the part of chandef that needs no DFS, but the background
++ * CAC needs 802.11h and the radar detector all the same (the stock firmware
++ * keeps both on whatever the channel).
++ */
+ static int brcmf_dfs_config(struct brcmf_if *ifp,
+-			    struct cfg80211_chan_def *chandef, bool *dfs)
++			    struct cfg80211_chan_def *chandef, bool zwd,
++			    bool *dfs)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
++	bool radar;
+ 	int err;
+ 
+ 	*dfs = false;
+@@ -5597,9 +5680,10 @@ static int brcmf_dfs_config(struct brcmf
+ 	    !brcmf_feat_is_enabled(ifp, BRCMF_FEAT_DOT11H))
+ 		return 0;
+ 
+-	*dfs = cfg80211_chandef_dfs_required(drvr->wiphy, chandef,
+-					     NL80211_IFTYPE_AP) > 0;
+-	if (*dfs) {
++	*dfs = !zwd && cfg80211_chandef_dfs_required(drvr->wiphy, chandef,
++						     NL80211_IFTYPE_AP) > 0;
++	radar = *dfs || zwd;
++	if (radar) {
+ 		err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_SPECT_MANAGMENT,
+ 					    BRCMF_SPECT_MNGMT_LOOSE_11H);
+ 		if (err) {
+@@ -5609,8 +5693,8 @@ static int brcmf_dfs_config(struct brcmf
+ 		}
+ 	}
+ 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_RADAR,
+-				    *dfs ? BRCMF_RADAR_ON : BRCMF_RADAR_OFF);
+-	if (err && *dfs) {
++				    radar ? BRCMF_RADAR_ON : BRCMF_RADAR_OFF);
++	if (err && radar) {
+ 		/* never beacon on a radar channel without radar detection */
+ 		bphy_err(drvr, "DFS: enabling radar detection failed (%d)\n",
+ 			 err);
+@@ -5648,11 +5732,166 @@ static void brcmf_dfs_start(struct brcmf
+ 	cfg->dfs_radar_reported = false;
+ 	clear_bit(BRCMF_DFS_EVT_RADAR, &cfg->dfs_events);
+ 	cfg->dfs_err_logged = false;
++	cfg->zwd_state = BRCMF_ZWD_OFF;
+ 	brcmf_dfs_cac_started(cfg, ndev);
+ 	wiphy_delayed_work_queue(cfg->wiphy, &cfg->dfs_work,
+ 				 msecs_to_jiffies(BRCMF_DFS_POLL_CAC_MS));
+ }
+ 
++/* The widest chandef around the primary channel of target that needs no DFS
++ * (36/160 -> 36/80). None when the primary channel itself needs DFS.
++ */
++static bool brcmf_zwd_fallback(struct brcmf_if *ifp,
++			       struct cfg80211_chan_def *target,
++			       struct cfg80211_chan_def *fb)
++{
++	struct wiphy *wiphy = ifp->drvr->wiphy;
++	int mhz;
++
++	if (!brcmf_zero_wait_dfs ||
++	    target->chan->band != NL80211_BAND_5GHZ ||
++	    !brcmf_feat_is_enabled(ifp, BRCMF_FEAT_DOT11H) ||
++	    !brcmf_feat_is_enabled(ifp, BRCMF_FEAT_BGDFS) ||
++	    (target->width == NL80211_CHAN_WIDTH_160 &&
++	     !brcmf_feat_is_enabled(ifp, BRCMF_FEAT_BGDFS160)) ||
++	    cfg80211_chandef_dfs_required(wiphy, target,
++					  NL80211_IFTYPE_AP) <= 0)
++		return false;
++
++	*fb = *target;
++	fb->punctured = 0;
++	while (cfg80211_chandef_dfs_required(wiphy, fb,
++					     NL80211_IFTYPE_AP) > 0) {
++		mhz = nl80211_chan_width_to_mhz(fb->width);
++		switch (fb->width) {
++		case NL80211_CHAN_WIDTH_160:
++			fb->width = NL80211_CHAN_WIDTH_80;
++			break;
++		case NL80211_CHAN_WIDTH_80:
++			fb->width = NL80211_CHAN_WIDTH_40;
++			break;
++		case NL80211_CHAN_WIDTH_40:
++			fb->width = NL80211_CHAN_WIDTH_20;
++			break;
++		default:
++			return false;
++		}
++		/* the half with the primary channel */
++		if (fb->chan->center_freq < fb->center_freq1)
++			fb->center_freq1 -= mhz / 4;
++		else
++			fb->center_freq1 += mhz / 4;
++	}
++	return cfg80211_chandef_valid(fb);
++}
++
++static void brcmf_zwd_start(struct brcmf_cfg80211_info *cfg,
++			    struct net_device *ndev,
++			    struct cfg80211_chan_def *target,
++			    struct cfg80211_chan_def *fb)
++{
++	cfg->dfs_ndev = ndev;
++	/* what cfg80211 holds for the AP: the first poll finds the AP on fb
++	 * and reports it as a channel switch, which completes hostapd's setup
++	 */
++	cfg->dfs_chandef = *target;
++	cfg->zwd_target = *target;
++	cfg->zwd_state = BRCMF_ZWD_START;
++	cfg->zwd_fails = 0;
++	cfg->dfs_state = BRCMF_DFS_UNKNOWN;
++	cfg->dfs_cac = false;
++	cfg->dfs_radar_reported = false;
++	clear_bit(BRCMF_DFS_EVT_RADAR, &cfg->dfs_events);
++	clear_bit(BRCMF_DFS_EVT_BW_UPGRADE, &cfg->dfs_events);
++	cfg->dfs_err_logged = false;
++	wiphy_info(cfg->wiphy, "DFS: %u MHz: zero-wait DFS, %d MHz now, %d MHz after a background CAC\n",
++		   target->chan->center_freq,
++		   nl80211_chan_width_to_mhz(fb->width),
++		   nl80211_chan_width_to_mhz(target->width));
++	wiphy_delayed_work_queue(cfg->wiphy, &cfg->dfs_work, 0);
++}
++
++static void brcmf_zwd_schedule(struct brcmf_cfg80211_info *cfg,
++			       unsigned int ms)
++{
++	cfg->zwd_state = BRCMF_ZWD_WAIT;
++	cfg->zwd_retry = jiffies + msecs_to_jiffies(ms);
++}
++
++/* not a radar: try again, less and less often */
++static void brcmf_zwd_failed(struct brcmf_cfg80211_info *cfg,
++			     const char *what)
++{
++	unsigned int ms = min_t(unsigned int,
++				BRCMF_ZWD_RETRY_MS << min_t(u8, cfg->zwd_fails, 5),
++				BRCMF_ZWD_RETRY_MAX_MS);
++
++	if (cfg->zwd_fails < U8_MAX)
++		cfg->zwd_fails++;
++	wiphy_warn(cfg->wiphy, "DFS: background CAC around %u MHz %s, next try in %u s\n",
++		   cfg->zwd_target.center_freq1, what, ms / 1000);
++	brcmf_zwd_schedule(cfg, ms);
++}
++
++static void brcmf_zwd_move(struct brcmf_cfg80211_info *cfg,
++			   struct brcmf_if *ifp)
++{
++	u16 chanspec = chandef_to_chanspec(&cfg->d11inf, &cfg->zwd_target);
++	unsigned int cac_ms;
++	int err;
++
++	err = brcmf_fil_iovar_int_set(ifp, "dfs_ap_move", chanspec);
++	if (err) {
++		wiphy_warn(cfg->wiphy, "DFS: dfs_ap_move 0x%04x: %d\n",
++			   chanspec, err);
++		brcmf_zwd_failed(cfg, "refused");
++		return;
++	}
++	cac_ms = max_t(unsigned int, IEEE80211_DFS_MIN_CAC_TIME_MS,
++		       cfg80211_chandef_dfs_cac_time(cfg->wiphy,
++						     &cfg->zwd_target));
++	cfg->zwd_state = BRCMF_ZWD_MOVING;
++	cfg->zwd_move_status = BRCMF_DFS_SCAN_IDLE;
++	cfg->zwd_deadline = jiffies +
++			    msecs_to_jiffies(cac_ms + BRCMF_ZWD_MARGIN_MS);
++	wiphy_info(cfg->wiphy, "DFS: background CAC for %d MHz around %u MHz (%u s)\n",
++		   nl80211_chan_width_to_mhz(cfg->zwd_target.width),
++		   cfg->zwd_target.center_freq1, cac_ms / 1000);
++}
++
++static void brcmf_zwd_poll(struct brcmf_cfg80211_info *cfg,
++			   struct brcmf_if *ifp)
++{
++	struct brcmf_dfs_ap_move_status_le mv = {};
++	int err;
++
++	err = brcmf_fil_iovar_data_get(ifp, "dfs_ap_move", &mv, sizeof(mv));
++	if (!err && mv.version == 1) {
++		if (mv.move_status != cfg->zwd_move_status) {
++			wiphy_info(cfg->wiphy, "DFS: background CAC %s (scan core %s, %u ms)\n",
++				   brcmf_dfs_move_name(mv.move_status),
++				   brcmf_dfs_state_name(le32_to_cpu(mv.sub[1].state)),
++				   le32_to_cpu(mv.sub[1].duration));
++			cfg->zwd_move_status = mv.move_status;
++		}
++		if (mv.move_status == BRCMF_DFS_SCAN_RADAR_FOUND) {
++			wiphy_info(cfg->wiphy, "DFS: radar during the background CAC, next try in %u min\n",
++				   BRCMF_ZWD_NOP_MS / 60000);
++			brcmf_zwd_schedule(cfg, BRCMF_ZWD_NOP_MS);
++			return;
++		}
++		if (mv.move_status == BRCMF_DFS_SCAN_ABORTED) {
++			brcmf_zwd_failed(cfg, "aborted by the firmware");
++			return;
++		}
++	}
++	if (time_after(jiffies, cfg->zwd_deadline)) {
++		brcmf_fil_iovar_int_set(ifp, "dfs_ap_move",
++					BRCMF_DFS_AP_MOVE_ABORT);
++		brcmf_zwd_failed(cfg, "timed out");
++	}
++}
++
+ static void brcmf_dfs_stop(struct brcmf_cfg80211_info *cfg,
+ 			   struct net_device *ndev)
+ {
+@@ -5663,6 +5902,10 @@ static void brcmf_dfs_stop(struct brcmf_
+ 	if (cfg->dfs_cac)
+ 		cfg80211_cac_event(ndev, &cfg->dfs_chandef,
+ 				   NL80211_RADAR_CAC_ABORTED, GFP_KERNEL, 0);
++	if (cfg->zwd_state == BRCMF_ZWD_MOVING)
++		brcmf_fil_iovar_int_set(netdev_priv(ndev), "dfs_ap_move",
++					BRCMF_DFS_AP_MOVE_ABORT);
++	cfg->zwd_state = BRCMF_ZWD_OFF;
+ 	cfg->dfs_cac = false;
+ 	cfg->dfs_ndev = NULL;
+ }
+@@ -5674,6 +5917,7 @@ static void brcmf_dfs_work(struct wiphy
+ 	struct net_device *ndev = cfg->dfs_ndev;
+ 	struct cfg80211_chan_def now = {};
+ 	struct brcmf_dfs_status_le st;
++	bool radar, bw_upgrade;
+ 	struct brcmf_if *ifp;
+ 	u32 state;
+ 	int err;
+@@ -5699,12 +5943,26 @@ static void brcmf_dfs_work(struct wiphy
+ 		cfg->dfs_state = state;
+ 	}
+ 
++	radar = test_and_clear_bit(BRCMF_DFS_EVT_RADAR, &cfg->dfs_events);
++	bw_upgrade = test_and_clear_bit(BRCMF_DFS_EVT_BW_UPGRADE,
++					&cfg->dfs_events);
++
+ 	/* A radar in service shows as CSA while the firmware announces the move;
+ 	 * one during the CAC goes straight back to IDLE, but the firmware sends
+-	 * its RADAR_DETECTED event (160) then.
++	 * its RADAR_DETECTED event (160) then. With the zero-wait DFS a radar
++	 * on the narrow channel is the background CAC's, and CSA may be the
++	 * firmware widening the AP: there only the event counts.
+ 	 */
+-	if ((test_and_clear_bit(BRCMF_DFS_EVT_RADAR, &cfg->dfs_events) ||
+-	     state == BRCMF_DFS_CSA) && !cfg->dfs_radar_reported) {
++	if (cfg->zwd_state != BRCMF_ZWD_OFF &&
++	    cfg->zwd_state != BRCMF_ZWD_DONE) {
++		if (radar && cfg->zwd_state == BRCMF_ZWD_MOVING) {
++			wiphy_info(wiphy, "DFS: radar during the background CAC, next try in %u min\n",
++				   BRCMF_ZWD_NOP_MS / 60000);
++			brcmf_zwd_schedule(cfg, BRCMF_ZWD_NOP_MS);
++		}
++	} else if ((radar || (state == BRCMF_DFS_CSA &&
++			      cfg->zwd_state == BRCMF_ZWD_OFF)) &&
++		   !cfg->dfs_radar_reported) {
+ 		wiphy_info(wiphy, "DFS: radar on %u MHz\n",
+ 			   cfg->dfs_chandef.chan->center_freq);
+ 		cfg->dfs_radar_reported = true;
+@@ -5714,8 +5972,14 @@ static void brcmf_dfs_work(struct wiphy
+ 					   GFP_KERNEL, 0);
+ 			cfg->dfs_cac = false;
+ 		}
+-		__cfg80211_radar_event(wiphy, &cfg->dfs_chandef, false,
+-				       GFP_KERNEL);
++		/* With the zero-wait DFS the firmware falls back to the narrow
++		 * channel and keeps the non-occupancy period itself. Reported,
++		 * the radar would make cfg80211 refuse the whole channel for
++		 * 30 minutes, and hostapd could not restart the AP at all.
++		 */
++		if (cfg->zwd_state == BRCMF_ZWD_OFF)
++			__cfg80211_radar_event(wiphy, &cfg->dfs_chandef, false,
++					       GFP_KERNEL);
+ 	}
+ 
+ 	/* ...and continues elsewhere, with a CAC of its own if needed */
+@@ -5737,6 +6001,35 @@ static void brcmf_dfs_work(struct wiphy
+ 		if (state == BRCMF_DFS_PREISM_CAC ||
+ 		    state == BRCMF_DFS_POSTISM_CAC)
+ 			brcmf_dfs_cac_started(cfg, ndev);
++		if (cfg->zwd_state == BRCMF_ZWD_MOVING ||
++		    cfg->zwd_state == BRCMF_ZWD_DONE) {
++			if (cfg80211_chandef_identical(&now, &cfg->zwd_target)) {
++				wiphy_info(wiphy, "DFS: background CAC passed\n");
++				cfg->zwd_state = BRCMF_ZWD_DONE;
++				cfg->zwd_fails = 0;
++			} else {
++				/* narrow again: the firmware fell back
++				 * after a radar in service
++				 */
++				brcmf_zwd_schedule(cfg, BRCMF_ZWD_NOP_MS);
++			}
++		}
++	}
++
++	switch (cfg->zwd_state) {
++	case BRCMF_ZWD_START:
++		/* once hostapd has the narrow channel */
++		if (!cfg80211_chandef_identical(&cfg->dfs_chandef,
++						&cfg->zwd_target))
++			brcmf_zwd_schedule(cfg, BRCMF_ZWD_FIRST_MS);
++		break;
++	case BRCMF_ZWD_WAIT:
++		if (bw_upgrade || time_after_eq(jiffies, cfg->zwd_retry))
++			brcmf_zwd_move(cfg, ifp);
++		break;
++	case BRCMF_ZWD_MOVING:
++		brcmf_zwd_poll(cfg, ifp);
++		break;
+ 	}
+ 
+ 	if (cfg->dfs_cac && state == BRCMF_DFS_IDLE &&
+@@ -5775,6 +6068,9 @@ void brcmf_cfg80211_dfs_fwevent(struct b
+ 	/* RADAR_DETECTED, DFS_HIT */
+ 	if (code == 160 || code == 182)
+ 		set_bit(BRCMF_DFS_EVT_RADAR, &cfg->dfs_events);
++	/* REQ_BW_CHANGE: the firmware would widen the AP again */
++	if (code == 185)
++		set_bit(BRCMF_DFS_EVT_BW_UPGRADE, &cfg->dfs_events);
+ 	/* have the state polled now rather than at the next tick */
+ 	if (READ_ONCE(cfg->dfs_ndev))
+ 		wiphy_delayed_work_queue(cfg->wiphy, &cfg->dfs_work, 0);
+@@ -5782,10 +6078,15 @@ void brcmf_cfg80211_dfs_fwevent(struct b
+ 
+ static int brcmf_dfs_status_show(struct seq_file *s, void *data)
+ {
++	static const char * const zwd_names[] = {
++		"off", "start", "waiting", "background CAC", "done"
++	};
+ 	struct brcmf_cfg80211_info *cfg = s->private;
++	struct brcmf_dfs_ap_move_status_le mv = {};
+ 	struct brcmf_dfs_status_le st;
+ 	s32 radar = -1, spect = -1;
+ 	struct brcmf_if *ifp;
++	unsigned int i;
+ 	int err;
+ 
+ 	wiphy_lock(cfg->wiphy);
+@@ -5812,26 +6113,57 @@ static int brcmf_dfs_status_show(struct
+ 			   cfg->dfs_chandef.center_freq1, cfg->dfs_cac);
+ 	else
+ 		seq_puts(s, "ap: none on a radar channel\n");
++	if (cfg->zwd_state != BRCMF_ZWD_OFF) {
++		seq_printf(s, "zero_wait_dfs: %s, target %d MHz around %u MHz, failed tries %u\n",
++			   zwd_names[cfg->zwd_state],
++			   nl80211_chan_width_to_mhz(cfg->zwd_target.width),
++			   cfg->zwd_target.center_freq1, cfg->zwd_fails);
++		if (cfg->zwd_state == BRCMF_ZWD_WAIT)
++			seq_printf(s, "next_try_s: %u\n",
++				   time_after(cfg->zwd_retry, jiffies) ?
++				   jiffies_to_msecs(cfg->zwd_retry - jiffies) /
++				   1000 : 0);
++	}
++	err = brcmf_fil_iovar_data_get(ifp, "dfs_ap_move", &mv, sizeof(mv));
++	if (!err && mv.version == 1) {
++		seq_printf(s, "dfs_ap_move: %s, target 0x%04x\n",
++			   brcmf_dfs_move_name(mv.move_status),
++			   le16_to_cpu(mv.chanspec));
++		for (i = 0; i < min_t(u16, le16_to_cpu(mv.num_sub_status),
++				      ARRAY_SIZE(mv.sub)); i++)
++			seq_printf(s, "core %u: %s, %u ms, chanspec 0x%04x, cleared 0x%04x\n",
++				   le16_to_cpu(mv.sub[i].sub_type),
++				   brcmf_dfs_state_name(le32_to_cpu(mv.sub[i].state)),
++				   le32_to_cpu(mv.sub[i].duration),
++				   le16_to_cpu(mv.sub[i].chanspec),
++				   le16_to_cpu(mv.sub[i].chanspec_last_cleared));
++	}
+ 	wiphy_unlock(cfg->wiphy);
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(brcmf_dfs_status);
+ 
+-/* For testing: have the radar detector report a radar once. */
++/* For testing: have the radar detector report a radar once; "3" puts it on
++ * the scan core, i.e. into a background CAC.
++ */
+ static ssize_t brcmf_dfs_simulate_write(struct file *file,
+ 					const char __user *ubuf, size_t count,
+ 					loff_t *ppos)
+ {
+ 	struct brcmf_cfg80211_info *cfg = file->private_data;
++	unsigned int val = BRCMF_RADAR_SIMULATE;
+ 	int err = -ENOLINK;
+ 
++	if (kstrtouint_from_user(ubuf, count, 0, &val) ||
++	    val != BRCMF_RADAR_SIMULATE_SC)
++		val = BRCMF_RADAR_SIMULATE;
++
+ 	wiphy_lock(cfg->wiphy);
+ 	if (cfg->dfs_ndev) {
+ 		err = brcmf_fil_cmd_int_set(netdev_priv(cfg->dfs_ndev),
+-					    BRCMF_C_SET_RADAR,
+-					    BRCMF_RADAR_SIMULATE);
+-		wiphy_info(cfg->wiphy, "DFS: simulated radar requested (%d)\n",
+-			   err);
++					    BRCMF_C_SET_RADAR, val);
++		wiphy_info(cfg->wiphy, "DFS: simulated radar %u requested (%d)\n",
++			   val, err);
+ 		if (!err)
+ 			wiphy_delayed_work_queue(cfg->wiphy, &cfg->dfs_work,
+ 						 msecs_to_jiffies(200));
+@@ -5847,6 +6179,43 @@ static const struct file_operations brcm
+ 	.llseek = default_llseek,
+ };
+ 
++/* For testing: "1" starts the next background CAC now, "0" stops one. */
++static ssize_t brcmf_dfs_zwd_write(struct file *file, const char __user *ubuf,
++				   size_t count, loff_t *ppos)
++{
++	struct brcmf_cfg80211_info *cfg = file->private_data;
++	unsigned int val;
++	int err;
++
++	err = kstrtouint_from_user(ubuf, count, 0, &val);
++	if (err)
++		return err;
++
++	wiphy_lock(cfg->wiphy);
++	err = -ENOLINK;
++	if (cfg->dfs_ndev && cfg->zwd_state != BRCMF_ZWD_OFF) {
++		err = 0;
++		if (val && cfg->zwd_state == BRCMF_ZWD_WAIT) {
++			cfg->zwd_retry = jiffies;
++		} else if (!val && cfg->zwd_state == BRCMF_ZWD_MOVING) {
++			brcmf_fil_iovar_int_set(netdev_priv(cfg->dfs_ndev),
++						"dfs_ap_move",
++						BRCMF_DFS_AP_MOVE_ABORT);
++			brcmf_zwd_schedule(cfg, BRCMF_ZWD_RETRY_MAX_MS);
++		}
++		wiphy_delayed_work_queue(cfg->wiphy, &cfg->dfs_work, 0);
++	}
++	wiphy_unlock(cfg->wiphy);
++	return err ? err : count;
++}
++
++static const struct file_operations brcmf_dfs_zwd_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = brcmf_dfs_zwd_write,
++	.llseek = default_llseek,
++};
++
+ static void brcmf_dfs_debugfs_init(struct brcmf_cfg80211_info *cfg)
+ {
+ 	struct dentry *dir = cfg->wiphy->debugfsdir;
+@@ -5857,6 +6226,8 @@ static void brcmf_dfs_debugfs_init(struc
+ 			    &brcmf_dfs_status_fops);
+ 	debugfs_create_file("dfs_simulate_radar", 0200, dir, cfg,
+ 			    &brcmf_dfs_simulate_fops);
++	debugfs_create_file("dfs_zero_wait", 0200, dir, cfg,
++			    &brcmf_dfs_zwd_fops);
+ }
+ 
+ static void brcmf_dfs_detach(struct brcmf_cfg80211_info *cfg)
+@@ -5891,7 +6262,8 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 	int is_11d;
+ 	bool supports_11d;
+ 	bool closednet;
+-	bool dfs = false;
++	struct cfg80211_chan_def zwd_fb = {};
++	bool dfs = false, zwd = false;
+ 
+ 	brcmf_dbg(TRACE, "ctrlchn=%d, center=%d, bw=%d, beacon_interval=%d, dtim_period=%d,\n",
+ 		  settings->chandef.chan->hw_value,
+@@ -6019,6 +6391,11 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			goto exit;
+ 		}
+ 		if (!mbss) {
++			zwd = brcmf_zwd_fallback(ifp, &settings->chandef,
++						 &zwd_fb);
++			if (zwd)
++				chanspec = chandef_to_chanspec(&cfg->d11inf,
++							       &zwd_fb);
+ 			/* Firmware 10.x requires setting channel after enabling
+ 			 * AP and before bringing interface up.
+ 			 */
+@@ -6028,7 +6405,8 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 					 chanspec, err);
+ 				goto exit;
+ 			}
+-			err = brcmf_dfs_config(ifp, &settings->chandef, &dfs);
++			err = brcmf_dfs_config(ifp, &settings->chandef, zwd,
++					       &dfs);
+ 			if (err < 0)
+ 				goto exit;
+ 		}
+@@ -6129,6 +6507,8 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 
+ 		if (dfs)
+ 			brcmf_dfs_start(cfg, ndev, &settings->chandef);
++		else if (zwd)
++			brcmf_zwd_start(cfg, ndev, &settings->chandef, &zwd_fb);
+ 
+ 		brcmf_dbg(TRACE, "AP mode configuration complete\n");
+ 	} else if (dev_role == NL80211_IFTYPE_P2P_GO) {
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -422,6 +422,15 @@ struct brcmf_cfg80211_info {
+ 	 */
+ 	char fw_ccode[3];
+ 	bool fw_ccode_pending;
++	/* zero-wait DFS: the channel hostapd asked for, while the AP runs
++	 * on the part of it that needs no DFS
++	 */
++	struct cfg80211_chan_def zwd_target;
++	unsigned long zwd_retry;
++	unsigned long zwd_deadline;
++	u8 zwd_state;
++	u8 zwd_fails;
++	s8 zwd_move_status;
+ };
+ 
+ /**
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+@@ -45,6 +45,9 @@ static const struct brcmf_feat_fwcap brc
+ 	{ BRCMF_FEAT_SAE, "sae " },
+ 	{ BRCMF_FEAT_FWAUTH, "idauth" },
+ 	{ BRCMF_FEAT_SAE_EXT, "sae_ext" },
++	/* with the space: "bgdfs" alone would match "bgdfs160" too */
++	{ BRCMF_FEAT_BGDFS, "bgdfs " },
++	{ BRCMF_FEAT_BGDFS160, "bgdfs160 " },
+ };
+ 
+ #ifdef DEBUG
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.h
+@@ -33,6 +33,8 @@
+  * SCAN_V2: Version 2 scan params
+  * SAE_EXT: SAE authentication handled by user-space supplicant
+  * VNDR_IE_V2: vndr_ie entries carry a station address (vndr_ie_ver 2)
++ * BGDFS: firmware can run a CAC in the background and move an AP (zero-wait DFS)
++ * BGDFS160: ... also to a 160 MHz channel
+  */
+ #define BRCMF_FEAT_LIST \
+ 	BRCMF_FEAT_DEF(MBSS) \
+@@ -61,7 +63,9 @@
+ 	BRCMF_FEAT_DEF(PMKID_V2) \
+ 	BRCMF_FEAT_DEF(PMKID_V3) \
+ 	BRCMF_FEAT_DEF(SAE_EXT) \
+-	BRCMF_FEAT_DEF(VNDR_IE_V2)
++	BRCMF_FEAT_DEF(VNDR_IE_V2) \
++	BRCMF_FEAT_DEF(BGDFS) \
++	BRCMF_FEAT_DEF(BGDFS160)
+ 
+ /*
+  * Quirks:
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/fweh.c
+@@ -431,9 +431,9 @@ void brcmf_fweh_unregister(struct brcmf_
+ }
+ 
+ /* Firmware event codes of DFS/CAC (bcmevent.h): DFS_AP_STOP, DFS_AP_RESUME,
+- * RADAR_DETECTED, AP_CHAN_CHANGE, DFS_HIT, CAC_STATE_CHANGE.
++ * RADAR_DETECTED, AP_CHAN_CHANGE, DFS_HIT, CAC_STATE_CHANGE, REQ_BW_CHANGE.
+  */
+-static const u32 brcmf_fweh_dfs_codes[] = { 65, 66, 160, 170, 182, 184 };
++static const u32 brcmf_fweh_dfs_codes[] = { 65, 66, 160, 170, 182, 184, 185 };
+ 
+ /**
+  * brcmf_fweh_activate_events() - enables firmware events registered.

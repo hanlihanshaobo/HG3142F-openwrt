@@ -1,0 +1,36 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: never use packet id 0
+
+brcmfmac's pktid allocator wraps to slot 0 once it has gone round the
+pool, so id 0 is handed to the dongle like any other. Broadcom's BCA HWA
+treats host_pktid 0 as an empty slot (HWA_HOST_PKTID_NULL, bcmmsgbuf.h),
+and Broadcom's own DHD keeps its ids in [1..MAX] with 0 reserved as
+DHD_PKTID_INVALID. Classic msgbuf firmware only echoes the id back, so it
+never mattered; with the HWA datapath (task #88) an RxPost or TxPost item
+carrying 0 would be skipped by the hardware.
+
+Wrap to 1 instead. It costs one slot of each pool.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -369,11 +369,17 @@ brcmf_msgbuf_alloc_pktid(struct device *
+ 
+ 	*idx = pktids->last_allocated_idx;
+ 
++	/* Never hand out id 0. The BCA HWA treats host_pktid 0 as an empty
++	 * slot (HWA_HOST_PKTID_NULL in bcmmsgbuf.h), and Broadcom's own DHD
++	 * keeps its ids in [1..MAX] with 0 as DHD_PKTID_INVALID. Classic
++	 * firmware just echoes the id back, so this costs one slot and changes
++	 * nothing there; with the HWA an item carrying 0 would be skipped.
++	 */
+ 	count = 0;
+ 	do {
+ 		(*idx)++;
+ 		if (*idx == pktids->array_size)
+-			*idx = 0;
++			*idx = 1;
+ 		if (array[*idx].allocated.counter == 0)
+ 			if (atomic_cmpxchg(&array[*idx].allocated, 0, 1) == 0)
+ 				break;

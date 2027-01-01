@@ -1,0 +1,72 @@
+From: BCM685xx OpenWrt Contributors <dev@openwrt.org>
+Subject: [PATCH] net: phy: motorcomm: configure 2.5G advertisement in yt8821_config_aneg
+
+Mainline drivers/net/phy/motorcomm.c wires YT8821 (.config_aneg) to
+genphy_config_aneg(), which only updates Clause 22 MII_ADVERTISE and
+MII_CTRL1000 and never updates MDIO_MMD_AN:MDIO_AN_10GBT_CTRL
+(MDIO_AN_10GBT_CTRL_ADV2_5G).
+
+As a result, disabling 2500baseT/Full via ethtool (e.g. "ethtool -s eth0
+advertise 0x020 autoneg on" or "speed 1000 duplex full autoneg off") has
+no effect on YT8821C hardware and the PHY keeps advertising and linking
+at 2500 Mbps.
+
+Implement yt8821_config_aneg() (matching yt8824_config_aneg() in the same
+file) to select UTP space, update MDIO_AN_10GBT_CTRL_ADV2_5G according to
+phydev->advertising (or fixed speed when autoneg is disabled), and chain
+into __genphy_config_aneg() so autoneg is restarted whenever 2.5G
+advertisement changes.
+
+Signed-off-by: BCM685xx OpenWrt Contributors <dev@openwrt.org>
+---
+--- a/drivers/net/phy/motorcomm.c
++++ b/drivers/net/phy/motorcomm.c
+@@ -3642,6 +3642,39 @@ static int yt8821_aneg_done(struct phy_d
+ }
+ 
+ /**
++ * yt8821_config_aneg() - config auto-negotiation including 2.5G advertisement
++ * @phydev: a pointer to a &struct phy_device
++ *
++ * Returns: 0 or negative errno code
++ */
++static int yt8821_config_aneg(struct phy_device *phydev)
++{
++	int phy_ctrl = 0;
++	int ret;
++
++	ret = ytphy_write_ext_with_lock(phydev,
++					YT8521_REG_SPACE_SELECT_REG,
++					YT8521_RSSR_UTP_SPACE);
++	if (ret < 0)
++		return ret;
++
++	if (phydev->autoneg == AUTONEG_ENABLE) {
++		if (linkmode_test_bit(ETHTOOL_LINK_MODE_2500baseT_Full_BIT,
++				      phydev->advertising))
++			phy_ctrl = MDIO_AN_10GBT_CTRL_ADV2_5G;
++	} else if (phydev->speed == SPEED_2500) {
++		phy_ctrl = MDIO_AN_10GBT_CTRL_ADV2_5G;
++	}
++
++	ret = phy_modify_mmd_changed(phydev, MDIO_MMD_AN, MDIO_AN_10GBT_CTRL,
++				     MDIO_AN_10GBT_CTRL_ADV2_5G, phy_ctrl);
++	if (ret < 0)
++		return ret;
++
++	return __genphy_config_aneg(phydev, ret);
++}
++
++/**
+  * yt8821_serdes_init() - serdes init
+  * @phydev: a pointer to a &struct phy_device
+  *
+@@ -4670,7 +4703,7 @@ static struct phy_driver motorcomm_phy_d
+ 		.write_page		= yt8521_write_page,
+ 		.get_wol		= ytphy_get_wol,
+ 		.set_wol		= ytphy_set_wol,
+-		.config_aneg		= genphy_config_aneg,
++		.config_aneg		= yt8821_config_aneg,
+ 		.aneg_done		= yt8821_aneg_done,
+ 		.config_init		= yt8821_config_init,
+ 		.get_rate_matching	= yt8821_get_rate_matching,

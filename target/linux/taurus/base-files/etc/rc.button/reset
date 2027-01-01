@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Stock-aligned Reset button for RTL9617C / Tianyi TYFZA1:
+#   < 2s  : ignore (prevent accidental touch)
+#   2-4s  : clean reboot
+#   >= 5s : factory reset (with LED_PWR_G fast blink warning at 5s timeout)
+
+. /lib/functions.sh
+
+OVERLAY="$(grep ' /overlay ' /proc/mounts)"
+
+case "$ACTION" in
+pressed)
+	[ -z "$OVERLAY" ] && return 0
+	return 5
+	;;
+timeout)
+	# Ensure operator sees the 5-second factory-reset warning even in stealth LED mode.
+	rm -f /var/run/rtl9617c_leds_off
+	. /etc/diag.sh
+	set_state failsafe
+	;;
+released)
+	if [ "${SEEN:-0}" -lt 2 ]; then
+		logger -t button "Reset button ignored (${SEEN:-0}s < 2s)"
+	elif [ "${SEEN:-0}" -lt 5 ]; then
+		logger -t button "Reset button reboot (${SEEN}s)"
+		echo "REBOOT" > /dev/console
+		sync
+		reboot
+	elif [ -n "$OVERLAY" ]; then
+		logger -t button "Reset button factory reset (${SEEN}s)"
+		echo "FACTORY RESET" > /dev/console
+		factoryreset -y && reboot &
+	fi
+	;;
+esac
+
+return 0

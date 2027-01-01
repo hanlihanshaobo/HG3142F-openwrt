@@ -1,0 +1,55 @@
+From: lyq1996 <lyq123233@163.com>
+Subject: [PATCH] crypto: add Realtek Taurus AES crypto engine driver
+
+Add the drivers/crypto/realtek Kconfig and Makefile glue for the
+Taurus AES crypto engine driver, whose source is provided via
+files-6.18, and hook the directory into the crypto subsystem.
+
+Signed-off-by: lyq1996 <lyq123233@163.com>
+
+diff --git a/drivers/crypto/Kconfig b/drivers/crypto/Kconfig
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -874,5 +874,6 @@ source "drivers/crypto/aspeed/Kconfig"
+ source "drivers/crypto/starfive/Kconfig"
+ source "drivers/crypto/inside-secure/eip93/Kconfig"
+ source "drivers/crypto/ti/Kconfig"
++source "drivers/crypto/realtek/Kconfig"
+ 
+ endif # CRYPTO_HW
+diff --git a/drivers/crypto/Makefile b/drivers/crypto/Makefile
+--- a/drivers/crypto/Makefile
++++ b/drivers/crypto/Makefile
+@@ -49,3 +49,4 @@ obj-y += intel/
+ obj-y += starfive/
+ obj-y += cavium/
+ obj-y += ti/
++obj-$(CONFIG_CRYPTO_DEV_REALTEK_TAURUS) += realtek/
+diff --git a/drivers/crypto/realtek/Kconfig b/drivers/crypto/realtek/Kconfig
+new file mode 100644
+index 0000000000..cc0f3874c98f8c1374fd714d51ae002a19b453ea
+--- /dev/null
++++ b/drivers/crypto/realtek/Kconfig
+@@ -0,0 +1,13 @@
++config CRYPTO_DEV_REALTEK_TAURUS
++	tristate "Realtek Taurus IPsec Crypto Engine"
++	depends on ARCH_REALTEK_TAURUS || COMPILE_TEST
++	select CRYPTO_AEAD
++	select CRYPTO_AES
++	select CRYPTO_GCM
++	select CRYPTO_SKCIPHER
++	help
++	  Support for the hardware cryptographic accelerator (AES-CBC and
++	  AES-GCM/RFC4106) found on Realtek Taurus (RTL9617C) SoCs.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called rtk-taurus-crypto.
+
+diff --git a/drivers/crypto/realtek/Makefile b/drivers/crypto/realtek/Makefile
+new file mode 100644
+index 0000000000..f10ceea81b1d6eeb6a349aacd28655522f908074
+--- /dev/null
++++ b/drivers/crypto/realtek/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_CRYPTO_DEV_REALTEK_TAURUS) += rtk-taurus-crypto.o

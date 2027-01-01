@@ -1,0 +1,287 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: advertise HE capabilities to nl80211
+
+The BCM43684 is a Wi-Fi 6 part and its firmware already builds a correct HE
+capabilities element into every beacon - a capture of our own AP decodes to MAC
+0x100012000009 and a PHY channel-width set of 0x06, i.e. 40/80 MHz plus 160 MHz
+on 5 GHz. The data plane works; clients associate and reach 903 Mbit/s on a
+160 MHz channel.
+
+What was missing is the declaration to nl80211. brcmfmac fills in HT and VHT but
+nothing else, so `iw phy phy0 info` shows no HE section at all, hostapd sees a
+plain 802.11ac radio, and userspace labels the card Wi-Fi 5.
+
+Query the firmware for HE the way Broadcom's own DHD does - the "he" iovar takes
+a Broadcom XTLV header {u16 id, u16 len} as its argument and answers ENAB with a
+single byte - and, when it is on, publish an iftype_data entry per band. The DHD
+does this in wl_cfg80211.c with wldev_xtlv_getint(dev, "he", WL_HE_CMD_ENAB, ...)
+(wldev_common.c); both files and wlioctl.h, where the command IDs come from, are
+ISC-licensed (Broadcom-WL-IPTag/Open), e.g. in the impl87 DHD of the ASUS
+GPL source (release/src-rt-5.04axhnd.675x). No code was copied.
+
+The capabilities are built from what the driver has already asked the firmware
+at runtime (bw_cap, nchain) rather than copied from the capture. This is
+deliberately a subset of what the beacon carries: peers negotiate downwards, so
+under-advertising costs throughput at worst, while claiming a feature the
+firmware does not implement breaks associations in ways that are miserable to
+diagnose. The capture is kept in the port documentation as the reference to diff
+against - if this ever advertises more than the beacon does, this code is wrong.
+
+Firmware without HE answers -EOPNOTSUPP, which is simply "no" and leaves the
+band with HT and VHT only, as before.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -7561,6 +7561,151 @@ static __le16 brcmf_get_mcs_map(u32 ncha
+ 	return cpu_to_le16(mcs_map);
+ }
+ 
++/* Subcommand IDs for the "he" iovar. From the vendor header
++ * (wlioctl.h, "HE top level command IDs"); only the two we use are copied here.
++ */
++#define BRCMF_HE_CMD_ENAB	0
++#define BRCMF_HE_CMD_CAP	7
++
++/* Ask the firmware whether HE is switched on.
++ *
++ * The wire format is Broadcom's XTLV: a {u16 id, u16 len} header is passed as
++ * the iovar argument and the reply lands in the same buffer - for ENAB it is a
++ * single byte, as wldev_xtlv_getint() in Broadcom's ISC-licensed DHD does.
++ *
++ * Firmware that predates HE answers -EOPNOTSUPP, which is a perfectly good "no"
++ * rather than an error worth logging.
++ */
++static bool brcmf_he_get_enab(struct brcmf_if *ifp)
++{
++	union {
++		struct {
++			__le16 id;
++			__le16 len;
++		} req;
++		u8 reply[16];
++	} he = { };
++
++	he.req.id = cpu_to_le16(BRCMF_HE_CMD_ENAB);
++	he.req.len = 0;
++
++	if (brcmf_fil_iovar_data_get(ifp, "he", &he, sizeof(he)))
++		return false;
++
++	/* The reply overwrites the request; enab is a single byte at offset 0.
++	 * Read exactly that byte - treating the first 16 bits as the answer
++	 * would turn stray data in byte 1 into a false "HE is on".
++	 */
++	return he.reply[0] != 0;
++}
++
++/* Tell nl80211 the band can do HE.
++ *
++ * Why this is needed at all: the firmware already builds a correct HE
++ * capabilities element into its beacons - a capture of our own AP shows MAC
++ * 0x100012000009 and a PHY channel-width set of 0x06, i.e. 40/80 MHz plus
++ * 160 MHz on 5 GHz. The data plane is fine. What was missing is the
++ * declaration, so `iw phy info` showed no HE at all and the card looked like
++ * plain 802.11ac.
++ *
++ * The capabilities here are built from what the driver has already queried at
++ * runtime (bw_cap, nchain), NOT copied from that capture. Deliberately a
++ * subset: under-advertising is safe because peers negotiate down, whereas
++ * claiming a feature the firmware does not implement breaks associations in
++ * ways that are painful to trace. The capture is kept in the docs as a
++ * reference to diff against - if what we advertise ever exceeds what the
++ * beacon carries, this function is wrong.
++ */
++static void brcmf_update_he_cap(struct ieee80211_supported_band *band,
++				u32 bw_cap[2], u32 nchain,
++				struct ieee80211_sband_iftype_data *iftd)
++{
++	struct ieee80211_sta_he_cap *he = &iftd->he_cap;
++	__le16 mcs_map;
++	int i;
++
++	iftd->types_mask = BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_STATION);
++	he->has_he = true;
++
++	/* +HTC HE is the one MAC capability the firmware definitely sets. */
++	he->he_cap_elem.mac_cap_info[0] = IEEE80211_HE_MAC_CAP0_HTC_HE;
++
++	if (band->band == NL80211_BAND_2GHZ) {
++		if (bw_cap[NL80211_BAND_2GHZ] & WLC_BW_40MHZ_BIT)
++			he->he_cap_elem.phy_cap_info[0] |=
++				IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
++	} else {
++		if (bw_cap[NL80211_BAND_5GHZ] & WLC_BW_80MHZ_BIT)
++			he->he_cap_elem.phy_cap_info[0] |=
++				IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
++		if (bw_cap[NL80211_BAND_5GHZ] & WLC_BW_160MHZ_BIT)
++			he->he_cap_elem.phy_cap_info[0] |=
++				IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
++	}
++
++	he->he_cap_elem.phy_cap_info[1] =
++		IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
++
++	/* Two bits per spatial stream, low stream first: 0-11 for the chains the
++	 * radio actually has, "not supported" for the rest.
++	 */
++	mcs_map = cpu_to_le16(0xffff);
++	for (i = 0; i < nchain && i < 8; i++)
++		mcs_map = cpu_to_le16((le16_to_cpu(mcs_map) << 2) |
++				      IEEE80211_HE_MCS_SUPPORT_0_11);
++
++	he->he_mcs_nss_supp.rx_mcs_80 = mcs_map;
++	he->he_mcs_nss_supp.tx_mcs_80 = mcs_map;
++	if (he->he_cap_elem.phy_cap_info[0] &
++	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) {
++		he->he_mcs_nss_supp.rx_mcs_160 = mcs_map;
++		he->he_mcs_nss_supp.tx_mcs_160 = mcs_map;
++	} else {
++		he->he_mcs_nss_supp.rx_mcs_160 = cpu_to_le16(0xffff);
++		he->he_mcs_nss_supp.tx_mcs_160 = cpu_to_le16(0xffff);
++	}
++	he->he_mcs_nss_supp.rx_mcs_80p80 = cpu_to_le16(0xffff);
++	he->he_mcs_nss_supp.tx_mcs_80p80 = cpu_to_le16(0xffff);
++
++	/* PPE thresholds are optional and the bit that says "present" is left
++	 * clear, so none are supplied. The beacon does carry them; adding them
++	 * here would mean re-deriving the packed format, and getting it wrong is
++	 * worse than omitting an optional field.
++	 */
++}
++
++/* Add "40 MHz in 2.4 GHz" to the HE capabilities after the fact.
++ *
++ * This cannot be done in brcmf_update_he_cap() because at that point the answer
++ * is not known yet. The firmware reports 2.4 GHz as 20 MHz only in bw_cap - as
++ * the upstream comment in brcmf_cfg80211_attach() puts it, "firmware defaults to
++ * 40MHz disabled in 2G band". Whether 40 MHz actually works is settled later, by
++ * brcmf_enable_bw40_2g() probing it, and only the caller knows that result.
++ *
++ * Without this the HE and HT capabilities disagree: HT would offer 40 MHz while
++ * HE claimed 20 MHz only, which caps an HE client on 2.4 GHz at half the rate
++ * for no reason. Called only when the probe succeeded, so this stays tied to a
++ * firmware confirmation rather than an assumption.
++ */
++static void brcmf_he_enable_40mhz_2g(struct wiphy *wiphy)
++{
++	struct ieee80211_supported_band *band = wiphy->bands[NL80211_BAND_2GHZ];
++	struct ieee80211_sband_iftype_data *iftd;
++
++	if (!band || !band->iftype_data || !band->n_iftype_data)
++		return;
++
++	/* We allocated this in brcmf_setup_wiphybands() and own it; cfg80211
++	 * only marks the pointer const for its readers.
++	 */
++	iftd = (struct ieee80211_sband_iftype_data *)band->iftype_data;
++	if (!iftd->he_cap.has_he)
++		return;
++
++	iftd->he_cap.he_cap_elem.phy_cap_info[0] |=
++		IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
++}
++
+ static void brcmf_update_vht_cap(struct ieee80211_supported_band *band,
+ 				 u32 bw_cap[2], u32 nchain, u32 txstreams,
+ 				 u32 txbf_bfe_cap, u32 txbf_bfr_cap)
+@@ -7610,25 +7755,28 @@ static int brcmf_setup_wiphybands(struct
+ 	struct wiphy *wiphy = cfg_to_wiphy(cfg);
+ 	u32 nmode;
+ 	u32 vhtmode = 0;
++	bool hemode;
+ 	u32 bw_cap[2] = { WLC_BW_20MHZ_BIT, WLC_BW_20MHZ_BIT };
+ 	u32 rxchain;
+ 	u32 nchain;
+ 	int err;
+ 	s32 i;
+ 	struct ieee80211_supported_band *band;
++	struct ieee80211_sband_iftype_data *iftd;
+ 	u32 txstreams = 0;
+ 	u32 txbf_bfe_cap = 0;
+ 	u32 txbf_bfr_cap = 0;
+ 
+ 	(void)brcmf_fil_iovar_int_get(ifp, "vhtmode", &vhtmode);
++	hemode = brcmf_he_get_enab(ifp);
+ 	err = brcmf_fil_iovar_int_get(ifp, "nmode", &nmode);
+ 	if (err) {
+ 		bphy_err(drvr, "nmode error (%d)\n", err);
+ 	} else {
+ 		brcmf_get_bwcap(ifp, bw_cap);
+ 	}
+-	brcmf_dbg(INFO, "nmode=%d, vhtmode=%d, bw_cap=(%d, %d)\n",
+-		  nmode, vhtmode, bw_cap[NL80211_BAND_2GHZ],
++	brcmf_dbg(INFO, "nmode=%d, vhtmode=%d, hemode=%d, bw_cap=(%d, %d)\n",
++		  nmode, vhtmode, hemode, bw_cap[NL80211_BAND_2GHZ],
+ 		  bw_cap[NL80211_BAND_5GHZ]);
+ 
+ 	err = brcmf_fil_iovar_int_get(ifp, "rxchain", &rxchain);
+@@ -7670,6 +7818,28 @@ static int brcmf_setup_wiphybands(struct
+ 		if (vhtmode)
+ 			brcmf_update_vht_cap(band, bw_cap, nchain, txstreams,
+ 					     txbf_bfe_cap, txbf_bfr_cap);
++
++		if (!hemode)
++			continue;
++
++		/* One entry per band, kept for the lifetime of the wiphy and
++		 * released alongside the band in brcmf_free_wiphy(). Failing to
++		 * allocate just means no HE on this band - the rest of the
++		 * setup is still valid, so it is not worth failing the probe.
++		 */
++		iftd = kzalloc(sizeof(*iftd), GFP_KERNEL);
++		if (!iftd) {
++			bphy_err(drvr, "no memory for HE caps on band %d\n", i);
++			continue;
++		}
++
++		brcmf_update_he_cap(band, bw_cap, nchain, iftd);
++		band->iftype_data = iftd;
++		band->n_iftype_data = 1;
++
++		brcmf_dbg(INFO, "HE band %d: phy_cap0=0x%02x mcs80=0x%04x\n", i,
++			  iftd->he_cap.he_cap_elem.phy_cap_info[0],
++			  le16_to_cpu(iftd->he_cap.he_mcs_nss_supp.rx_mcs_80));
+ 	}
+ 
+ 	return 0;
+@@ -8580,11 +8750,18 @@ static void brcmf_free_wiphy(struct wiph
+ 			kfree(wiphy->iface_combinations[i].limits);
+ 	}
+ 	kfree(wiphy->iface_combinations);
++	/* iftype_data carries the HE capabilities and is allocated per band in
++	 * brcmf_setup_wiphybands(); it has to go with the band or it leaks on
++	 * every detach. The cast drops the __iftd/const annotation cfg80211 puts
++	 * on the pointer for readers - we are the owner here.
++	 */
+ 	if (wiphy->bands[NL80211_BAND_2GHZ]) {
++		kfree((void *)wiphy->bands[NL80211_BAND_2GHZ]->iftype_data);
+ 		kfree(wiphy->bands[NL80211_BAND_2GHZ]->channels);
+ 		kfree(wiphy->bands[NL80211_BAND_2GHZ]);
+ 	}
+ 	if (wiphy->bands[NL80211_BAND_5GHZ]) {
++		kfree((void *)wiphy->bands[NL80211_BAND_5GHZ]->iftype_data);
+ 		kfree(wiphy->bands[NL80211_BAND_5GHZ]->channels);
+ 		kfree(wiphy->bands[NL80211_BAND_5GHZ]);
+ 	}
+@@ -8696,11 +8873,17 @@ struct brcmf_cfg80211_info *brcmf_cfg802
+ 	 */
+ 	if (cap && (*cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40)) {
+ 		err = brcmf_enable_bw40_2g(cfg);
+-		if (!err)
++		if (!err) {
++			/* The probe just confirmed 40 MHz works in 2.4 GHz, so
++			 * let the HE capabilities say so too - see the comment
++			 * on the helper for why it cannot be set earlier.
++			 */
++			brcmf_he_enable_40mhz_2g(wiphy);
+ 			err = brcmf_fil_iovar_int_set(ifp, "obss_coex",
+ 						      BRCMF_OBSS_COEX_AUTO);
+-		else
++		} else {
+ 			*cap &= ~IEEE80211_HT_CAP_SUP_WIDTH_20_40;
++		}
+ 	}
+ 
+ 	err = brcmf_fweh_activate_events(ifp);

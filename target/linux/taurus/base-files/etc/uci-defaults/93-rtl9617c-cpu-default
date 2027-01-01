@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Default Realtek Taurus (RTL9617C/9615C/9607DM) CPU policy to a fixed
+# (userspace) OPP on first boot so aged or lower-bin silicon stays stable
+# without jumping to 1200 MHz.  The TYFCA1 (RTL9607DM) drops the higher OPPs
+# and gets a lower fixed default (700 MHz) than the rest of the target.
+
+board=$(cat /tmp/sysinfo/board_name 2>/dev/null)
+case "$board" in
+tianyi,tyfca1*)
+	frequency=700000
+	;;
+*)
+	frequency=1000000
+	;;
+esac
+
+uci -q get system.cpu >/dev/null && exit 0
+
+uci -q set system.cpu=cpu
+uci -q set system.cpu.governor='userspace'
+uci -q set system.cpu.frequency="$frequency"
+uci -q commit system
+
+POLICY=/sys/devices/system/cpu/cpufreq/policy0
+if [ -w "$POLICY/scaling_governor" ] && [ -r "$POLICY/scaling_available_frequencies" ]; then
+	read -r avail < "$POLICY/scaling_available_frequencies"
+	case " $avail " in
+		*" $frequency "*)
+			printf 'userspace\n' > "$POLICY/scaling_governor" 2>/dev/null
+			printf '%s\n' "$frequency" > "$POLICY/scaling_setspeed" 2>/dev/null
+			;;
+	esac
+fi
+
+exit 0

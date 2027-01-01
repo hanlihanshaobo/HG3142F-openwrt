@@ -1,0 +1,41 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Ensure Sony NSD-G3000T 10G RJ45 GPIO LEDs (GPIO 81 left green = Link,
+# GPIO 80 right amber = Link + RX/TX Activity) are configured in
+# /etc/config/system even across sysupgrade preserving prior config.
+
+. /lib/functions.sh
+
+[ "$(board_name)" = "sony,nsd-g3000t" ] || exit 0
+[ -f /etc/config/system ] || exit 0
+
+changed=0
+
+if [ -z "$(uci -q get system.led_lan10g_link)" ]; then
+	uci -q batch <<-EOF
+		set system.led_lan10g_link='led'
+		set system.led_lan10g_link.name='LAN 10G Link'
+		set system.led_lan10g_link.sysfs='green:lan10g'
+		set system.led_lan10g_link.trigger='netdev'
+		set system.led_lan10g_link.mode='link'
+		set system.led_lan10g_link.dev='eth3'
+	EOF
+	changed=1
+fi
+
+if [ -z "$(uci -q get system.led_lan10g_act)" ]; then
+	uci -q batch <<-EOF
+		set system.led_lan10g_act='led'
+		set system.led_lan10g_act.name='LAN 10G Activity'
+		set system.led_lan10g_act.sysfs='amber:lan10g'
+		set system.led_lan10g_act.trigger='netdev'
+		set system.led_lan10g_act.mode='link tx rx'
+		set system.led_lan10g_act.dev='eth3'
+	EOF
+	changed=1
+fi
+
+[ "$changed" = "1" ] && uci commit system
+
+exit 0

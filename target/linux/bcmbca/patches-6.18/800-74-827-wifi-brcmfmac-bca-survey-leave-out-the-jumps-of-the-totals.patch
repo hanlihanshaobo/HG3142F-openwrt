@@ -1,0 +1,140 @@
+From: Peter Bjursten <89664207+bjursten@users.noreply.github.com>
+Subject: [PATCH] wifi: brcmfmac: bca: survey: leave out the jumps of the totals
+
+busy_tm of "chanim_stats" jumps too, not only the single totals: a survey
+showed a 2.4 GHz channel busy for 108.6 percent of the time, while over one
+minute it was busy for 41 percent.
+
+The firmware (17.10.188.75) reads a counter of the radio as two halves of 16
+bits (0x8b192). If the low half has gone over to zero and the high half has
+not followed yet, the value is 65536 us too low. When it is then lower than
+the last time, 2^32 us, 71 minutes, too much are added. For a single counter
+this needs less than 65 ms of its traffic between two readings, which is
+normal for most of them. For the sum of all five the readings have to be
+close: 0.15 s at 41 percent, 0.5 s at 12 percent. The firmware reads them
+once a second and for each survey, so the surveys of usteer make it happen
+more often.
+
+After a restart of the radio, busy_tm can also begin with the busy time of
+before.
+
+Add up the increases since the last survey in the driver and leave out what
+is longer than the time that has passed. This needs a survey at least every
+71 minutes, otherwise a jump cannot be told from busy time.
+
+With this patch a 2.4 GHz radio shows 39.4 percent since its start, while the
+total of the firmware has jumped and gives 1388 percent.
+
+Signed-off-by: Peter Bjursten <89664207+bjursten@users.noreply.github.com>
+[mlody1212: start over with each start of the radio, and take a total that is
+ lower than last time as one that has started over: its difference would wrap,
+ and the loop would run up to 2^32 times, 4.8 s on the router]
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -7130,6 +7130,9 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 			bphy_err(drvr, "BRCMF_C_UP error (%d)\n", err);
+ 			goto exit;
+ 		}
++		/* the totals of the survey start over too */
++		if (!mbss)
++			cfg->bca_chanspec = 0;
+ 
+ 		if (crypto->psk) {
+ 			brcmf_dbg(INFO, "using PSK offload\n");
+@@ -10884,6 +10887,26 @@ struct brcmf_chanim_us_le {
+ 	__le16 chanspec;
+ } __packed;
+ 
++/*
++ * The increase of one of the firmware's totals since the last survey. A total
++ * jumps ahead by 2^32 us, 71 minutes, when its counter reads lower than the
++ * time before, and it can start with a value from before a restart of the
++ * radio. An increase longer than the time that has passed is one of these.
++ */
++static u64 brcmf_bca_survey_step(__le64 total, u64 *last, u64 elapsed)
++{
++	u64 now = le64_to_cpu(total);
++	/* one that is lower than last time has started over */
++	u64 step = now >= *last ? now - *last : now;
++
++	*last = now;
++	while (step > elapsed && step > U32_MAX)
++		step -= BIT_ULL(32);
++	if (step > elapsed)
++		step = step > S32_MAX ? 0 : elapsed;
++	return step;
++}
++
+ static int brcmf_bca_dump_survey(struct wiphy *wiphy, struct net_device *ndev,
+ 				 int idx, struct survey_info *info)
+ {
+@@ -10892,7 +10915,7 @@ static int brcmf_bca_dump_survey(struct
+ 	struct brcmf_chanim_us_le *st;
+ 	struct ieee80211_channel *chan;
+ 	struct brcmu_chan ch;
+-	u64 busy, tx, inbss;
++	u64 total, elapsed;
+ 	u32 noise;
+ 	int err;
+ 
+@@ -10934,20 +10957,31 @@ static int brcmf_bca_dump_survey(struct
+ 		goto out;
+ 	}
+ 
+-	inbss = le64_to_cpu(st->ccastats_us[BRCMF_CCA_INBSS]);
+-	/* busy_tm covers the transmit time and the four receive times. Do not
+-	 * add those up here: a total jumps by 2^32 us, 71 minutes, when its
+-	 * counter reads lower than the last time, and stays too high.
+-	 */
+-	busy = le64_to_cpu(st->busy_tm);
+-	tx = le64_to_cpu(st->ccastats_us[BRCMF_CCA_TXDUR]);
++	/* the times start over with a new channel and with the radio */
++	total = le64_to_cpu(st->total_tm);
++	if (total < cfg->bca_total || st->chanspec != cfg->bca_chanspec) {
++		cfg->bca_total = 0;
++		memset(&cfg->bca_last, 0, sizeof(cfg->bca_last));
++		memset(&cfg->bca_sum, 0, sizeof(cfg->bca_sum));
++		cfg->bca_chanspec = st->chanspec;
++	}
++	elapsed = total - cfg->bca_total;
++	cfg->bca_total = total;
++	cfg->bca_sum.busy += brcmf_bca_survey_step(st->busy_tm,
++						   &cfg->bca_last.busy, elapsed);
++	cfg->bca_sum.tx += brcmf_bca_survey_step(st->ccastats_us[BRCMF_CCA_TXDUR],
++						 &cfg->bca_last.tx, elapsed);
++	cfg->bca_sum.inbss += brcmf_bca_survey_step(st->ccastats_us[BRCMF_CCA_INBSS],
++						    &cfg->bca_last.inbss, elapsed);
++
+ 	memset(info, 0, sizeof(*info));
+ 	info->channel = chan;
+-	info->time = div_u64(le64_to_cpu(st->total_tm), 1000);
+-	info->time_busy = div_u64(busy, 1000);
+-	info->time_tx = div_u64(tx, 1000);
+-	info->time_rx = div_u64(busy > tx ? busy - tx : 0, 1000);
+-	info->time_bss_rx = div_u64(inbss, 1000);
++	info->time = div_u64(total, 1000);
++	info->time_busy = div_u64(cfg->bca_sum.busy, 1000);
++	info->time_tx = div_u64(cfg->bca_sum.tx, 1000);
++	if (cfg->bca_sum.busy > cfg->bca_sum.tx)
++		info->time_rx = div_u64(cfg->bca_sum.busy - cfg->bca_sum.tx, 1000);
++	info->time_bss_rx = div_u64(cfg->bca_sum.inbss, 1000);
+ 	info->filled = SURVEY_INFO_IN_USE | SURVEY_INFO_TIME |
+ 		       SURVEY_INFO_TIME_BUSY | SURVEY_INFO_TIME_TX |
+ 		       SURVEY_INFO_TIME_RX | SURVEY_INFO_TIME_BSS_RX;
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -460,6 +460,12 @@ struct brcmf_cfg80211_info {
+ 	/* the current channel's last survey, see brcmf_bca_dump_survey() */
+ 	struct survey_info bca_survey;
+ 	unsigned long bca_survey_at;
++	/* the firmware's totals of that survey and the corrected ones, in us */
++	u64 bca_total;
++	struct {
++		u64 busy, tx, inbss;
++	} bca_last, bca_sum;
++	__le16 bca_chanspec;
+ };
+ 
+ /**

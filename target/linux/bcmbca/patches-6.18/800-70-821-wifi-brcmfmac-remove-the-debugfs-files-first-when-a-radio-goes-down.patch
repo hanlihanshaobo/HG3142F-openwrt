@@ -1,0 +1,47 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: remove the debugfs files first when a radio
+ goes down
+
+The debugfs files of a radio went last, with the wiphy. A file that was read
+while the radio was being reset found the interfaces and the protocol gone:
+
+  Unable to handle kernel access to user memory outside uaccess routines
+  pc : brcmf_fil_iovar_data_get+0x2c/0x130
+  lr : brcmf_feat_fwcap_debugfs_read+0x6c/0x15c
+
+There is a deadlock as well, found by reading the code: wiphy_unregister()
+removes the files with RTNL and the wiphy lock held, and waits for a reader.
+The ones for DFS take the wiphy lock.
+
+Remove the files at the start of brcmf_detach(), with no lock held. A reader
+that is in one of them finishes first.
+
+Seen on an Archer AX6000 v1 in a test that read the files all the time while it
+reset a radio.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/core.c
+@@ -1620,6 +1620,21 @@
+ 	if (drvr == NULL)
+ 		return;
+ 
++	/* The debugfs files go before what they read, and with no lock held:
++	 * wiphy_unregister() removes them with RTNL and the wiphy lock, and
++	 * would wait forever for a reader that waits for that lock. A start
++	 * that failed has removed them with the wiphy already.
++	 */
++	if (drvr->config) {
++		struct dentry *dir;
++
++		wiphy_lock(drvr->wiphy);
++		dir = drvr->wiphy->debugfsdir;
++		drvr->wiphy->debugfsdir = NULL;
++		wiphy_unlock(drvr->wiphy);
++		debugfs_remove_recursive(dir);
++	}
++
+ 	/* Drop the temperature attribute before the bus goes down, so a reader
+ 	 * cannot catch a half-torn-down device. device_remove_file() on an
+ 	 * attribute that was never created is a no-op, so the non-fatal create

@@ -1,0 +1,149 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: bcm43684: remap TIDs 0 and 2 only where the firmware needs it
+
+Patch 711 remapped TID 0 -> 3 and 2 -> 1 on every BCA firmware because
+TIDs 0 and 2 moved at ~350 kbit/s. Patch 729 found the real cause - the
+DHDHDR subframe header these TIDs are sent with was garbage - and with it
+fixed the remap only costs throughput. Downlink TCP, AX200 client,
+5 GHz/160 MHz, 2026-09-25:
+
+  firmware (IPC rev)     TID 0 remapped   TID 0 raw
+  mfgtest (0x81)         1108 Mbit/s      1374 Mbit/s
+  release_airiq (0x81)   1134             1418
+  impl87 (0x85)          783-799          1260-1310
+  impl69 (0x83)          1243             232, then "PSM's watchdog has
+                                          fired!" and traffic stops
+
+So remap only for IPC rev 0x83 (impl69) and 0x82 (impl51, same generation,
+not measured). The bus layer passes the IPC revision to msgbuf for that;
+the choice is logged once at attach. The cwi_tid_remap parameter (0644)
+overrides it at run time: -1 per firmware (default), 0 never, 1 always.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/bus.h
+@@ -136,6 +136,7 @@ struct brcmf_bus_msgbuf {
+ 	u16 max_submissionrings;
+ 	u16 max_completionrings;
+ 	bool bca_ipc;			/* BCM43684 BCA PCIE-IPC: CWI64 items + DHDHDR */
++	u8 bca_ipc_rev;			/* BCA IPC revision (0x81..0x85), 0 if not BCA */
+ };
+ 
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -9,6 +9,7 @@
+  ******************************************************************************/
+ 
+ #include <linux/types.h>
++#include <linux/module.h>
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
+ 
+@@ -245,6 +246,7 @@ struct brcmf_msgbuf {
+ 	/* HWA told us to stop posting RX buffers (task #88, see
+ 	 * brcmf_msgbuf_hwa_rxpost_stop()) */
+ 	bool rxpost_stop;
++	bool tid_remap;		/* see brcmf_msgbuf_cwi_tid() */
+ 
+ 	struct brcmf_commonring **commonrings;
+ 	struct brcmf_commonring **flowrings;
+@@ -894,34 +896,39 @@ static void brcmf_msgbuf_flowring_worker
+ 
+ /* Which TID to stamp into the CWI64 TxPost work item.
+  *
+- * The 43684 firmware moves traffic at line rate for every TID except 0 and 2,
+- * which collapse to ~350 kbit/s. Measured 2026-08-23 on one association
+- * (Galaxy S24, ch149/HE80, iperf3 6 s per run, DSCP-selected TID, shuffled
+- * order with repeats so it is not a warm-up artefact):
++ * Patch 711 (2026-08-23) remapped TID 0 -> 3 and 2 -> 1 because the firmware
++ * moved those two TIDs at ~350 kbit/s while every other TID ran at line rate.
++ * The cause turned out to be ours, not the firmware's (patch 729): frames of
++ * TIDs 0 and 2 go down a path that reads the 22-byte DHDHDR subframe header
++ * from host memory - almost certainly A-MSDU - and that header was garbage.
++ * With it fixed, TIDs 0 and 2 are the fastest ones, and the remap costs
++ * throughput. Downlink TCP per TID, 2026-09-25, AX200 client, 5 GHz/160 MHz:
+  *
+- *	TID 0 -> 349 kbit/s	TID 4 -> 316 Mbit/s
+- *	TID 1 -> 317 Mbit/s	TID 5 -> 313 Mbit/s
+- *	TID 2 -> 349 kbit/s	TID 6 -> 270 Mbit/s
+- *	TID 3 -> 302 Mbit/s	TID 7 -> 262 Mbit/s
++ *	firmware (IPC rev)	TID 0 remapped	TID 0 raw
++ *	mfgtest (0x81)		1108 Mbit/s	1374 Mbit/s
++ *	release_airiq (0x81)	1134		1418
++ *	impl87 (0x85)		783-799		1260-1310
++ *	impl69 (0x83)		1243		232, then "PSM's watchdog has
++ *						fired!" - the MAC hangs
+  *
+- * Everything else was ruled out first: the same link does 14 Mbit/s uplink
+- * while downlink sits at 0.3 Mbit/s, tx_submitted always equals tx_completed
+- * (the host never backlogs or drops), and the ring the frames travel on is
+- * bit-for-bit the same in the fast and slow cases - only this one field
+- * differs. So the stall is in how the firmware treats the TID value itself.
+- *
+- * 802.11-2020 Table 10-1 puts TIDs 0 and 3 in AC_BE and TIDs 1 and 2 in AC_BK,
+- * so swapping within each pair keeps the access category, the EDCA parameters
+- * and therefore the user-visible QoS identical - it only avoids the two values
+- * the firmware mishandles. Frames go out as TID 3 instead of 0; since all BE
+- * traffic is remapped consistently there is no reordering between the two.
+- *
+- * This is a workaround, not an explanation. Why exactly {0,2} are special is
+- * still open - a wrongly encoded field, like item_type was before, is the
+- * likeliest cause.
++ * So remap only where raw TID 0 is known or suspected to be unsafe: impl69,
++ * and impl51 (0x82, same generation, not yet measured). The remap stays
++ * within the access category (TIDs 0/3 are AC_BE, 1/2 are AC_BK), so EDCA and
++ * user-visible QoS are unchanged. The cwi_tid_remap parameter overrides the
++ * choice at run time: -1 per firmware (default), 0 never, 1 always.
+  */
+-static inline u8 brcmf_msgbuf_cwi_tid(u8 tid)
++static int brcmf_cwi_tid_remap = -1;
++module_param_named(cwi_tid_remap, brcmf_cwi_tid_remap, int, 0644);
++MODULE_PARM_DESC(cwi_tid_remap,
++		 "BCM43684: remap TID 0->3 and 2->1 in TxPost: -1 per firmware (default), 0 never, 1 always");
++
++static inline u8 brcmf_msgbuf_cwi_tid(struct brcmf_msgbuf *msgbuf, u8 tid)
+ {
++	int mode = READ_ONCE(brcmf_cwi_tid_remap);
++
++	if (mode == 0 || (mode < 0 && !msgbuf->tid_remap))
++		return tid;
++
+ 	switch (tid) {
+ 	case 0:
+ 		return 3;	/* AC_BE, same class */
+@@ -1127,7 +1134,7 @@ static void brcmf_msgbuf_txflow(struct b
+ 			struct brcmf_cwi_txpost p = {
+ 				.pktid		= pktid + 1,
+ 				.ifid		= brcmf_flowring_ifidx_get(flow, flowid),
+-				.prio		= brcmf_msgbuf_cwi_tid(skb->priority &
++				.prio		= brcmf_msgbuf_cwi_tid(msgbuf, skb->priority &
+ 								       0x07),
+ 				.flags		= BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3,
+ 				.data_buf_hlen	= skb->len - hdr_len,
+@@ -2226,6 +2233,14 @@ int brcmf_proto_msgbuf_attach(struct brc
+ 	msgbuf->flowrings = (struct brcmf_commonring **)if_msgbuf->flowrings;
+ 	msgbuf->max_flowrings = if_msgbuf->max_flowrings;
+ 	msgbuf->bca_ipc = if_msgbuf->bca_ipc;
++	/* impl51/impl69 (IPC rev 0x82/0x83): raw TID 0 hangs the MAC, see
++	 * brcmf_msgbuf_cwi_tid() */
++	msgbuf->tid_remap = if_msgbuf->bca_ipc_rev == 0x82 ||
++			    if_msgbuf->bca_ipc_rev == 0x83;
++	if (msgbuf->bca_ipc)
++		dev_info(drvr->bus_if->dev, "BCA IPC rev 0x%02x: TID 0/2 remap %s\n",
++			 if_msgbuf->bca_ipc_rev,
++			 msgbuf->tid_remap ? "on" : "off");
+ 	msgbuf->flowring_dma_handle =
+ 		kcalloc(msgbuf->max_flowrings,
+ 			sizeof(*msgbuf->flowring_dma_handle), GFP_KERNEL);
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -3570,6 +3570,7 @@ static void brcmf_pcie_setup(struct devi
+ 	bus->msgbuf->max_rxbufpost = devinfo->shared.max_rxbufpost;
+ 	bus->msgbuf->max_flowrings = devinfo->shared.max_flowrings;
+ 	bus->msgbuf->bca_ipc = devinfo->bca_ipc;
++	bus->msgbuf->bca_ipc_rev = devinfo->bca_ipc ? devinfo->shared.version : 0;
+ 
+ 	init_waitqueue_head(&devinfo->mbdata_resp_wait);
+ 

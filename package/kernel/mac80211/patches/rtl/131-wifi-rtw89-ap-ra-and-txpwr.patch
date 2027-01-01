@@ -1,0 +1,536 @@
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/core.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/core.c
+@@ -488,18 +488,37 @@ void rtw89_get_channel_params(const stru
+ 	rtw89_chan_create(chan, center_chan, channel->hw_value, band, bandwidth);
+ }
+ 
++static void rtw89_chip_set_txpwr(struct rtw89_dev *rtwdev,
++				 const struct rtw89_chan *chan,
++				 enum rtw89_phy_idx phy_idx)
++{
++	const struct rtw89_chip_info *chip = rtwdev->chip;
++
++	chip->ops->set_txpwr(rtwdev, chan, phy_idx);
++
++	/* On AP-FW boards (RFE >= 50, e.g. RFE 50/51/53/54), Linux regulatory/user
++	 * TX power caps are already applied to the by-rate table; the
++	 * limit/RU-limit tables cap 2T well below board targets.
++	 */
++	if (rtw89_ap_fw_use_byr_txpwr(rtwdev)) {
++		rtw89_mac_txpwr_write32_mask(rtwdev, phy_idx, 0xd208,
++					     0x00300000, 0);
++		rtw89_mac_txpwr_write32_mask(rtwdev, phy_idx, 0xd21c,
++					     0x00040000, 0);
++	}
++}
++
+ static void __rtw89_core_set_chip_txpwr(struct rtw89_dev *rtwdev,
+ 					const struct rtw89_chan *chan,
+ 					enum rtw89_phy_idx phy_idx)
+ {
+-	const struct rtw89_chip_info *chip = rtwdev->chip;
+ 	bool entity_active;
+ 
+ 	entity_active = rtw89_get_entity_state(rtwdev, phy_idx);
+ 	if (!entity_active)
+ 		return;
+ 
+-	chip->ops->set_txpwr(rtwdev, chan, phy_idx);
++	rtw89_chip_set_txpwr(rtwdev, chan, phy_idx);
+ }
+ 
+ void rtw89_core_set_chip_txpwr(struct rtw89_dev *rtwdev)
+@@ -615,7 +634,7 @@ static void __rtw89_set_channel(struct r
+ 
+ 	chip->ops->set_channel(rtwdev, chan, mac_idx, phy_idx);
+ 
+-	chip->ops->set_txpwr(rtwdev, chan, phy_idx);
++	rtw89_chip_set_txpwr(rtwdev, chan, phy_idx);
+ 
+ 	rtw89_chip_set_channel_done(rtwdev, &bak, chan, mac_idx, phy_idx);
+ 
+@@ -6464,6 +6483,8 @@ static int rtw89_core_set_supported_band
+ 		hw->wiphy->bands[NL80211_BAND_6GHZ] = sband;
+ 	}
+ 
++	rtw89_phy_cap_wiphy_txpwr(rtwdev, hw->wiphy);
++
+ 	return 0;
+ }
+ 
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/core.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/core.h
+@@ -3512,6 +3512,9 @@ struct rtw89_ra_info {
+ 	u8 macid_msb:2;
+ 	u8 band:2; /* enum rtw89_band */
+ 	u8 is_new_dbgreg:1;
++	u8 vht_bf_cap:1;
++	u8 he_bf_cap:1;
++	u8 stbc_cap_160m:1;
+ };
+ 
+ #define RTW89_PPDU_MAC_INFO_USR_SIZE 4
+@@ -8126,6 +8129,13 @@ static inline bool rtw89_is_ap_fw(struct
+ 	return rtwdev->variant && rtwdev->variant->ap_fw;
+ }
+ 
++static inline bool rtw89_ap_fw_use_byr_txpwr(struct rtw89_dev *rtwdev)
++{
++	return rtw89_is_ap_fw(rtwdev) &&
++	       rtwdev->chip->chip_gen == RTW89_CHIP_AX &&
++	       rtwdev->efuse.rfe_type >= 50;
++}
++
+ static inline bool rtw89_is_rtl885xb(struct rtw89_dev *rtwdev)
+ {
+ 	enum rtw89_core_chip_id chip_id = rtwdev->chip->chip_id;
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/fw.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/fw.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/fw.c
+@@ -5618,6 +5618,19 @@ int rtw89_fw_h2c_ra(struct rtw89_dev *rt
+ 	h2c->w3 = le32_encode_bits(ra->fix_giltf_en, RTW89_H2C_RA_W3_FIX_GILTF_EN) |
+ 		  le32_encode_bits(ra->fix_giltf, RTW89_H2C_RA_W3_FIX_GILTF);
+ 
++	if (rtw89_is_ap_fw(rtwdev) && ver == 0) {
++		if (ra->upd_all || ra->upd_bw_nss_mask)
++			h2c->w2 |= le32_encode_bits(1, RTW89_H2C_RA_W2_BFEE_CSI_CTL);
++		h2c->w3 |= le32_encode_bits(ra->vht_bf_cap, RTW89_H2C_RA_AP_W3_VHT_BF_CAP) |
++			   le32_encode_bits(ra->is_noisy, RTW89_H2C_RA_V1_W3_IS_NOISY) |
++			   le32_encode_bits(ra->he_bf_cap, RTW89_H2C_RA_AP_W3_HE_BF_CAP) |
++			   le32_encode_bits(ra->stbc_cap_160m, RTW89_H2C_RA_AP_W3_STBC_160M) |
++			   le32_encode_bits(ra->band, RTW89_H2C_RA_V1_W3_BAND);
++		if (chip->chip_id == RTL8192XB)
++			h2c->w3 |= le32_encode_bits(1, RTW89_H2C_RA_V1_W3_NEW_DBGREG);
++		goto done;
++	}
++
+ 	if (!csi || ver >= 1)
+ 		goto next_v1;
+ 
+@@ -5662,6 +5675,31 @@ fail:
+ 	return ret;
+ }
+ 
++int rtw89_fw_h2c_ra_rssi_ap(struct rtw89_dev *rtwdev, const u8 *buf, u32 len)
++{
++	struct sk_buff *skb;
++	int ret;
++
++	skb = rtw89_fw_h2c_alloc_skb_with_hdr(rtwdev, len);
++	if (!skb) {
++		rtw89_err(rtwdev, "failed to alloc skb for h2c ra rssi\n");
++		return -ENOMEM;
++	}
++	skb_put_data(skb, buf, len);
++	rtw89_h2c_pkt_set_hdr(rtwdev, skb, FWCMD_TYPE_H2C,
++			      H2C_CAT_OUTSRC, H2C_CL_OUTSRC_RA,
++			      H2C_FUNC_OUTSRC_RA_RSSI, 0, 0, len);
++
++	ret = rtw89_h2c_tx(rtwdev, skb, false);
++	if (ret) {
++		rtw89_err(rtwdev, "failed to send h2c ra rssi\n");
++		dev_kfree_skb_any(skb);
++		return ret;
++	}
++
++	return 0;
++}
++
+ int rtw89_fw_h2c_tx_history(struct rtw89_dev *rtwdev, u16 mac_id)
+ {
+ 	struct rtw89_bb_stat_cfg *bb_stat = &rtwdev->phy_info.bb_stat_cfg;
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/fw.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/fw.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/fw.h
+@@ -459,6 +459,9 @@ struct rtw89_h2c_ra {
+ #define RTW89_H2C_RA_V1_W3_MACID_MSB GENMASK(28, 27)
+ #define RTW89_H2C_RA_V1_W3_BAND GENMASK(30, 29)
+ #define RTW89_H2C_RA_V1_W3_NEW_DBGREG BIT(31)
++#define RTW89_H2C_RA_AP_W3_VHT_BF_CAP BIT(15)
++#define RTW89_H2C_RA_AP_W3_HE_BF_CAP BIT(25)
++#define RTW89_H2C_RA_AP_W3_STBC_160M BIT(26)
+ 
+ struct rtw89_h2c_ra_v1 {
+ 	struct rtw89_h2c_ra v0;
+@@ -4805,6 +4808,7 @@ enum rtw89_mrc_h2c_func {
+ 
+ #define H2C_CL_OUTSRC_RA		0x1
+ #define H2C_FUNC_OUTSRC_RA_MACIDCFG	0x0
++#define H2C_FUNC_OUTSRC_RA_RSSI		0x1
+ #define H2C_FUNC_OUTSRC_RA_TX_HISTORY	0x9
+ #define H2C_FUNC_OUTSRC_RA_PHY_CH_RPT	0xe
+ #define H2C_FUNC_OUTSRC_RA_DRV_CTRL_FW	0xf
+@@ -5386,6 +5390,7 @@ int rtw89_fw_h2c_rssi_offload(struct rtw
+ 			      struct rtw89_rx_phy_ppdu *phy_ppdu);
+ int rtw89_fw_h2c_tp_offload(struct rtw89_dev *rtwdev, struct rtw89_vif_link *rtwvif_link);
+ int rtw89_fw_h2c_ra(struct rtw89_dev *rtwdev, struct rtw89_ra_info *ra, bool csi);
++int rtw89_fw_h2c_ra_rssi_ap(struct rtw89_dev *rtwdev, const u8 *buf, u32 len);
+ int rtw89_fw_h2c_phy_ch_rpt(struct rtw89_dev *rtwdev);
+ int rtw89_fw_h2c_tx_history(struct rtw89_dev *rtwdev, u16 mac_id);
+ int rtw89_fw_h2c_drv_ctrl_fw(struct rtw89_dev *rtwdev);
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/mac80211.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/mac80211.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/mac80211.c
+@@ -2068,6 +2068,25 @@ static int rtw89_ops_get_txpower(struct
+ 	if (txpower == INT_MIN)
+ 		return -EINVAL;
+ 
++	if (rtwvif_link->chanctx_assigned ||
++	    (!rtwdev->ops->assign_vif_chanctx && hw->conf.chandef.chan)) {
++		const struct rtw89_chan *chan =
++			rtw89_chan_get(rtwdev, rtwvif_link->chanctx_idx);
++		enum nl80211_band nl_band = NL80211_BAND_2GHZ;
++		int hw_max;
++
++		if (!rtwdev->ops->assign_vif_chanctx && hw->conf.chandef.chan)
++			nl_band = hw->conf.chandef.chan->band;
++		else if (chan->band_type == RTW89_BAND_5G)
++			nl_band = NL80211_BAND_5GHZ;
++		else if (chan->band_type == RTW89_BAND_6G)
++			nl_band = NL80211_BAND_6GHZ;
++
++		hw_max = rtw89_phy_get_hw_max_txpwr_dbm(rtwdev, nl_band);
++		if (hw_max > 0)
++			txpower = min(txpower, hw_max);
++	}
++
+ 	*dbm = txpower;
+ 	return 0;
+ }
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/phy.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/phy.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/phy.c
+@@ -287,6 +287,7 @@ static void rtw89_phy_ra_gi_ltf(struct r
+ 
+ 	if (rtwdev->chip->chip_id == RTL8852C &&
+ 	    chan->band_width == RTW89_CHANNEL_WIDTH_160 &&
++	    (!rtw89_is_ap_fw(rtwdev) || rtwdev->efuse.rfe_type < 50) &&
+ 	    rtw89_sta_link_has_su_mu_4xhe08(link_sta))
+ 		*fix_giltf = RTW89_GILTF_SGI_4XHE08;
+ 	else
+@@ -473,6 +474,8 @@ static void rtw89_phy_ra_sta_update(stru
+ 		mode = rate_pattern->ra_mode;
+ 	}
+ 
++	if (rtw89_is_ap_fw(rtwdev))
++		bw_mode = min_t(u8, chan->band_width, bw_mode);
+ 	ra->bw_cap = bw_mode;
+ 	ra->er_cap = rtwsta_link->er_cap;
+ 	ra->mode_ctrl = mode;
+@@ -484,6 +487,24 @@ static void rtw89_phy_ra_sta_update(stru
+ 	ra->ra_mask = ra_mask;
+ 	ra->fix_giltf_en = fix_giltf_en;
+ 	ra->fix_giltf = fix_giltf;
++	if (rtw89_is_ap_fw(rtwdev)) {
++		if (link_sta->vht_cap.vht_supported &&
++		    (link_sta->vht_cap.cap & IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE))
++			ra->vht_bf_cap = 1;
++		if (link_sta->he_cap.has_he) {
++			const u8 *phy_cap = link_sta->he_cap.he_cap_elem.phy_cap_info;
++
++			if (phy_cap[7] & IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI)
++				ra->giltf = 1;
++			else if (phy_cap[1] & IEEE80211_HE_PHY_CAP1_HE_LTF_AND_GI_FOR_HE_PPDUS_0_8US)
++				ra->giltf = 2;
++			if (phy_cap[4] & IEEE80211_HE_PHY_CAP4_SU_BEAMFORMEE)
++				ra->he_bf_cap = 1;
++			if (phy_cap[7] & IEEE80211_HE_PHY_CAP7_STBC_RX_ABOVE_80MHZ)
++				ra->stbc_cap_160m = 1;
++		}
++		ra->is_noisy = !!rtwdev->bbs[rtwvif_link->phy_idx].ch_info.is_noisy;
++	}
+ 	ra->partial_bw_er = link_sta->he_cap.has_he ?
+ 			    !!(link_sta->he_cap.he_cap_elem.phy_cap_info[6] &
+ 			       IEEE80211_HE_PHY_CAP6_PARTIAL_BW_EXT_RANGE) : 0;
+@@ -714,6 +735,46 @@ void rtw89_phy_rate_pattern_vif(struct r
+ 		__rtw89_phy_rate_pattern_vif(rtwdev, rtwvif_link, mask);
+ }
+ 
++struct rtw89_ra_rssi_ap_iter_data {
++	u8 *buf;
++	unsigned int entries;
++};
++
++static void rtw89_phy_ra_rssi_ap_iter(void *data, struct ieee80211_sta *sta)
++{
++	struct rtw89_ra_rssi_ap_iter_data *iter = data;
++	struct rtw89_sta *rtwsta = sta_to_rtwsta(sta);
++	struct rtw89_sta_link *rtwsta_link;
++	unsigned int link_id;
++
++	rtw89_sta_for_each_link(rtwsta, rtwsta_link, link_id) {
++		u8 avg, rssi_a, rssi_b, *setting;
++
++		if (!rtwsta_link->mac_id || rtwsta_link->mac_id >= 128 ||
++		    iter->entries >= 127)
++			continue;
++		avg = ewma_rssi_read(&rtwsta_link->avg_rssi) >> RSSI_FACTOR;
++		if (!avg)
++			continue;
++		rssi_a = ewma_rssi_read(&rtwsta_link->rssi[RF_PATH_A]) >> RSSI_FACTOR;
++		rssi_b = ewma_rssi_read(&rtwsta_link->rssi[RF_PATH_B]) >> RSSI_FACTOR;
++		if (!rssi_a)
++			rssi_a = avg;
++		if (!rssi_b)
++			rssi_b = avg;
++		rssi_a = min_t(u8, rssi_a, 0x7f);
++		rssi_b = min_t(u8, rssi_b, 0x7f);
++
++		setting = iter->buf + iter->entries * 8;
++		setting[0] = rtwsta_link->mac_id;
++		setting[1] = BIT(7) | rssi_a;
++		setting[2] = BIT(7);
++		setting[3] = 0;
++		setting[7] = rssi_b;
++		iter->entries++;
++	}
++}
++
+ static void rtw89_phy_ra_update_sta_iter(void *data, struct ieee80211_sta *sta)
+ {
+ 	struct rtw89_dev *rtwdev = (struct rtw89_dev *)data;
+@@ -723,6 +784,24 @@ static void rtw89_phy_ra_update_sta_iter
+ 
+ void rtw89_phy_ra_update(struct rtw89_dev *rtwdev)
+ {
++	if (rtw89_is_ap_fw(rtwdev)) {
++		struct rtw89_ra_rssi_ap_iter_data iter = {
++			.buf = kzalloc(1024, GFP_KERNEL),
++		};
++
++		if (iter.buf) {
++			ieee80211_iterate_stations_atomic(rtwdev->hw,
++							  rtw89_phy_ra_rssi_ap_iter,
++							  &iter);
++			if (iter.entries) {
++				iter.buf[iter.entries * 8 - 1] |= BIT(7);
++				iter.buf[iter.entries * 8] = 0xff;
++				rtw89_fw_h2c_ra_rssi_ap(rtwdev, iter.buf, 1024);
++			}
++			kfree(iter.buf);
++		}
++	}
++
+ 	ieee80211_iterate_stations_atomic(rtwdev->hw,
+ 					  rtw89_phy_ra_update_sta_iter,
+ 					  rtwdev);
+@@ -2579,14 +2658,101 @@ s8 rtw89_phy_read_txpwr_byrate(struct rt
+ {
+ 	struct rtw89_txpwr_byrate *byr_head;
+ 	s8 *byr;
++	s8 val;
+ 
+ 	if (rate_desc->rs == RTW89_RS_CCK)
+ 		band = RTW89_BAND_2G;
+ 
+ 	byr_head = &rtwdev->byr[band][bw];
+ 	byr = rtw89_phy_raw_byr_seek(rtwdev, byr_head, rate_desc);
++	val = rtw89_phy_txpwr_rf_to_mac(rtwdev, *byr);
++
++	if (rate_desc->rs != RTW89_RS_OFFSET && rtw89_ap_fw_use_byr_txpwr(rtwdev))
++		val = min_t(s8, val, rtw89_phy_get_user_txpwr_limit(rtwdev));
++
++	return val;
++}
++
++int rtw89_phy_get_hw_max_txpwr_dbm(struct rtw89_dev *rtwdev,
++				    enum nl80211_band nl_band)
++{
++	const struct rtw89_chip_info *chip = rtwdev->chip;
++	const struct rtw89_txpwr_byrate *byr;
++	enum rtw89_band band;
++	s8 max_rf = 0;
++	int i, j, k, max_dbm;
++
++	if (!rtw89_ap_fw_use_byr_txpwr(rtwdev))
++		return 0;
+ 
+-	return rtw89_phy_txpwr_rf_to_mac(rtwdev, *byr);
++	switch (nl_band) {
++	case NL80211_BAND_2GHZ:
++		band = RTW89_BAND_2G;
++		break;
++	case NL80211_BAND_5GHZ:
++		band = RTW89_BAND_5G;
++		break;
++	case NL80211_BAND_6GHZ:
++		band = RTW89_BAND_6G;
++		break;
++	default:
++		return 0;
++	}
++
++	byr = &rtwdev->byr[band][0];
++	if (band == RTW89_BAND_2G) {
++		for (i = 0; i < ARRAY_SIZE(byr->cck); i++)
++			max_rf = max(max_rf, byr->cck[i]);
++	}
++	for (i = 0; i < ARRAY_SIZE(byr->ofdm); i++)
++		max_rf = max(max_rf, byr->ofdm[i]);
++	for (i = 0; i < ARRAY_SIZE(byr->mcs); i++)
++		for (j = 0; j < ARRAY_SIZE(byr->mcs[0]); j++)
++			for (k = 0; k < ARRAY_SIZE(byr->mcs[0][0]); k++)
++				max_rf = max(max_rf, byr->mcs[i][j][k]);
++	for (i = 0; i < ARRAY_SIZE(byr->hedcm); i++)
++		for (j = 0; j < ARRAY_SIZE(byr->hedcm[0]); j++)
++			for (k = 0; k < ARRAY_SIZE(byr->hedcm[0][0]); k++)
++				max_rf = max(max_rf, byr->hedcm[i][j][k]);
++
++	if (max_rf <= 0)
++		return 0;
++
++	max_dbm = max_rf >> chip->txpwr_factor_rf;
++	return max_dbm > 0 ? max_dbm : 0;
++}
++
++void rtw89_phy_cap_wiphy_txpwr(struct rtw89_dev *rtwdev, struct wiphy *wiphy)
++{
++	static const enum nl80211_band bands[] = {
++		NL80211_BAND_2GHZ,
++		NL80211_BAND_5GHZ,
++		NL80211_BAND_6GHZ,
++	};
++	unsigned int b;
++
++	for (b = 0; b < ARRAY_SIZE(bands); b++) {
++		struct ieee80211_supported_band *sband = wiphy->bands[bands[b]];
++		int hw_max, i;
++
++		if (!sband)
++			continue;
++
++		hw_max = rtw89_phy_get_hw_max_txpwr_dbm(rtwdev, bands[b]);
++		if (hw_max <= 0)
++			continue;
++
++		for (i = 0; i < sband->n_channels; i++) {
++			struct ieee80211_channel *ch = &sband->channels[i];
++
++			if (!ch->max_power || ch->max_power > hw_max)
++				ch->max_power = hw_max;
++			if (ch->max_reg_power > hw_max)
++				ch->max_reg_power = hw_max;
++			if (!ch->orig_mpwr || ch->orig_mpwr > hw_max)
++				ch->orig_mpwr = hw_max;
++		}
++	}
+ }
+ 
+ static u8 rtw89_channel_6g_to_idx(struct rtw89_dev *rtwdev, u8 channel_6g)
+@@ -3407,7 +3573,8 @@ static void __rtw89_phy_c2h_ra_rpt_iter(
+ 		ra_report->txrate.nss  = format_v1 ?
+ 			u8_get_bits(rate, RTW89_RA_RATE_MASK_NSS_V1) + 1 :
+ 			u8_get_bits(rate, RTW89_RA_RATE_MASK_NSS) + 1;
+-		if (giltf == RTW89_GILTF_2XHE08 || giltf == RTW89_GILTF_1XHE08)
++		if (giltf == RTW89_GILTF_2XHE08 || giltf == RTW89_GILTF_1XHE08 ||
++		    giltf == RTW89_GILTF_SGI_4XHE08)
+ 			ra_report->txrate.he_gi = NL80211_RATE_INFO_HE_GI_0_8;
+ 		else if (giltf == RTW89_GILTF_2XHE16 || giltf == RTW89_GILTF_1XHE16)
+ 			ra_report->txrate.he_gi = NL80211_RATE_INFO_HE_GI_1_6;
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/phy.h
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/phy.h
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/phy.h
+@@ -1037,6 +1037,9 @@ int rtw89_print_ant_gain(struct rtw89_de
+ void rtw89_phy_load_txpwr_byrate(struct rtw89_dev *rtwdev,
+ 				 const struct rtw89_txpwr_table *tbl);
+ s8 rtw89_phy_get_user_txpwr_limit(struct rtw89_dev *rtwdev);
++int rtw89_phy_get_hw_max_txpwr_dbm(struct rtw89_dev *rtwdev,
++				    enum nl80211_band nl_band);
++void rtw89_phy_cap_wiphy_txpwr(struct rtw89_dev *rtwdev, struct wiphy *wiphy);
+ s8 rtw89_phy_read_txpwr_limit(struct rtw89_dev *rtwdev, u8 band,
+ 			      u8 bw, u8 ntx, u8 rs, u8 bf, u8 ch);
+ s8 rtw89_phy_read_txpwr_limit_ru(struct rtw89_dev *rtwdev, u8 band,
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/regd.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/regd.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/regd.c
+@@ -4,6 +4,7 @@
+ 
+ #include "acpi.h"
+ #include "debug.h"
++#include "phy.h"
+ #include "ps.h"
+ #include "util.h"
+ 
+@@ -937,6 +938,8 @@ policy:
+ 	rtw89_regd_apply_policy_tas(rtwdev);
+ 	rtw89_regd_apply_policy_ant_gain(rtwdev);
+ 
++	rtw89_phy_cap_wiphy_txpwr(rtwdev, wiphy);
++
+ 	rtw89_core_set_chip_txpwr(rtwdev);
+ 
+ 	wiphy_unlock(wiphy);
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8192xb_table_ap.c
+@@ -10070,17 +10070,17 @@ const struct rtw89_phy_table rtw89_8192x
+ };
+ 
+ static const struct rtw89_txpwr_byrate_cfg rtw89_8192xb_ap_rfe54_txpwr_byrate[] = {
+-	{ 0, 0, 0, 0, 4, 0x64646464, },
+-	{ 0, 0, 1, 0, 4, 0x60646464, },
+-	{ 0, 0, 1, 4, 4, 0x54585c60, },
+-	{ 0, 0, 2, 0, 4, 0x60606060, },
+-	{ 0, 0, 2, 4, 4, 0x5054585c, },
+-	{ 0, 0, 2, 8, 4, 0x48484c50, },
+-	{ 0, 0, 3, 0, 4, 0x60606060, },
+-	{ 0, 1, 2, 0, 4, 0x60606060, },
+-	{ 0, 1, 2, 4, 4, 0x5054585c, },
+-	{ 0, 1, 2, 8, 4, 0x48484c50, },
+-	{ 0, 1, 3, 0, 4, 0x60606060, },
++	{ 0, 0, 0, 0, 4, 0x6c6c6c6c, },
++	{ 0, 0, 1, 0, 4, 0x68686c6c, },
++	{ 0, 0, 1, 4, 4, 0x585c6064, },
++	{ 0, 0, 2, 0, 4, 0x64686868, },
++	{ 0, 0, 2, 4, 4, 0x54585c60, },
++	{ 0, 0, 2, 8, 4, 0x4c4e5054, },
++	{ 0, 0, 3, 0, 4, 0x64686868, },
++	{ 0, 1, 2, 0, 4, 0x64686868, },
++	{ 0, 1, 2, 4, 4, 0x54585c60, },
++	{ 0, 1, 2, 8, 4, 0x4c4e5054, },
++	{ 0, 1, 3, 0, 4, 0x64686868, },
+ 	{ 0, 0, 4, 1, 4, 0x00000000, },
+ 	{ 0, 0, 4, 0, 1, 0x00000000, },
+ 	{ 1, 0, 1, 0, 4, 0x60646464, },
+Index: backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c_table_ap.c
+===================================================================
+--- backports-7.2.orig/drivers/net/wireless/realtek/rtw89/rtw8852c_table_ap.c
++++ backports-7.2/drivers/net/wireless/realtek/rtw89/rtw8852c_table_ap.c
+@@ -29807,16 +29807,16 @@ static const struct rtw89_txpwr_byrate_c
+ 	{ 0, 1, 3, 0, 4, 0x50505050, },
+ 	{ 0, 0, 4, 1, 4, 0x00000000, },
+ 	{ 0, 0, 4, 0, 1, 0x00000000, },
+-	{ 1, 0, 1, 0, 4, 0x60606060, },
+-	{ 1, 0, 1, 4, 4, 0x585c6060, },
+-	{ 1, 0, 2, 0, 4, 0x585c5c5c, },
+-	{ 1, 0, 2, 4, 4, 0x50545858, },
+-	{ 1, 0, 2, 8, 4, 0x4444484c, },
+-	{ 1, 0, 3, 0, 4, 0x5c5c5c5c, },
+-	{ 1, 1, 2, 0, 4, 0x585c5c5c, },
+-	{ 1, 1, 2, 4, 4, 0x50545858, },
+-	{ 1, 1, 2, 8, 4, 0x4444484c, },
+-	{ 1, 1, 3, 0, 4, 0x5c5c5c5c, },
++	{ 1, 0, 1, 0, 4, 0x6c6c6c6c, },
++	{ 1, 0, 1, 4, 4, 0x6064686c, },
++	{ 1, 0, 2, 0, 4, 0x64646868, },
++	{ 1, 0, 2, 4, 4, 0x585c6060, },
++	{ 1, 0, 2, 8, 4, 0x4e505254, },
++	{ 1, 0, 3, 0, 4, 0x68686868, },
++	{ 1, 1, 2, 0, 4, 0x64646868, },
++	{ 1, 1, 2, 4, 4, 0x585c6060, },
++	{ 1, 1, 2, 8, 4, 0x4e505254, },
++	{ 1, 1, 3, 0, 4, 0x68686868, },
+ 	{ 1, 0, 4, 0, 4, 0x00000000, },
+ 	{ 2, 0, 1, 0, 4, 0x4c4c4c4c, },
+ 	{ 2, 0, 1, 4, 4, 0x44484c4c, },

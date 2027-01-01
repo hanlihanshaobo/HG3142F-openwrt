@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+config BCM6855_CFE2
+	tristate "Broadcom BCM6855 CFE2 Ethernet handoff"
+	depends on ARM && ARCH_BCMBCA && OF && HIGH_RES_TIMERS && m
+	select CRC32
+	help
+	  Use the existing BCM6855 CFE2 Runner program and one linked GPHY.
+	  Load after link negotiation. Never loads Runner firmware or resets PHYs.

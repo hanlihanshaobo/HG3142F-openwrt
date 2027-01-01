@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "rtk-taurus.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/leds/common.h>
+
+/*
+ * Tianyi TYFCA1 - RTL9607DM GPON ONT, 1x 2.5G + 1x 1G LAN, dual-band WiFi 6.
+ *
+ * All pin assignments below were verified against the stock firmware on a
+ * live unit (V1.0.4) via /sys/kernel/debug/gpio, /proc/bus/pci/devices and
+ * /etc/config/syslogd.txt - not inferred from the reference design.
+ *
+ * Notable differences from the TYFZA1 sibling board:
+ *  - every LED is active-high (TYFZA1 mixes in a lot of active-low)
+ *  - reset button is bank4 pin8, not bank0 pin8
+ *  - both radios sit on pcie0 + pcie2 (pcie1 is not wired)
+ *  - 2.5G jack is switch port 4, 1G jack is switch port 0
+ *  - no FTTR FPGA downstream, no FXS, no USB pads at all
+ *  - bank4 pin13, named usb_vbus in the stock DT, powers both WiFi FEMs
+ *  - the QSPI flash only has IO0/IO1 wired
+ *
+ * The radios themselves are the same front end as TYFZA1 (RTL8852CE for 5 GHz,
+ * RTL8192XBE for 2.4 GHz, both behind an external FEM), so the WiFi nodes are
+ * kept identical to that board apart from the PCIe controller and reset lines.
+ */
+/ {
+	model = "Tianyi TYFCA1 2.5G";
+	compatible = "tianyi,tyfca1-2p5g", "realtek,rtl9617c";
+
+	aliases {
+		serial0 = &uart0;
+		i2c0 = &i2c0;
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+		bootargs = "earlycon console=ttyS0,115200n8 loglevel=7 ubi.fm_autoconvert=1 clk_ignore_unused";
+		rootdisk = <&ubi_rootdisk>;
+	};
+
+	memory@0 {
+		device_type = "memory";
+		reg = <0 0 0 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		lan_deepq: lan-deepq@c000000 {
+			reg = <0 0x0c000000 0 0x01500000>;
+			no-map;
+		};
+		tz-smc@eeff000 {
+			reg = <0 0x0eeff000 0 0x1000>;
+			no-map;
+		};
+		ramoops@ff80000 {
+			compatible = "ramoops";
+			reg = <0 0x0ff80000 0 0x40000>;
+			record-size = <0x10000>;
+			console-size = <0x10000>;
+			pmsg-size = <0x10000>;
+		};
+		tz@ffc0000 {
+			reg = <0 0x0ffc0000 0 0x40000>;
+			no-map;
+		};
+		/*
+		 * PE0/PE1 ATU windows shadow these physical DDR regions with PE
+		 * firmware and NI/PCIe/DMA MMIO. Keep Linux skb/DMA pools out.
+		 */
+		pe-atu-shadow@fc00000 {
+			reg = <0 0x0fc00000 0 0x00010000>,
+			      <0 0x10000000 0 0x00100000>,
+			      <0 0x11000000 0 0x00100000>,
+			      <0 0x12000000 0 0x00100000>,
+			      <0 0x13000000 0 0x00100000>,
+			      <0 0x1fc00000 0 0x00010000>;
+			no-map;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		los {
+			label = "LED_LOS";
+			gpios = <&gpio_bank0 11 GPIO_ACTIVE_HIGH>;
+		};
+		pon {
+			label = "LED_PON";
+			gpios = <&gpio_bank3 12 GPIO_ACTIVE_HIGH>;
+		};
+		led_power: power {
+			label = "LED_PWR_G";
+			gpios = <&gpio_bank0 6 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		reset {
+			label = "reset";
+			linux,code = <KEY_RESTART>;
+			gpios = <&gpio_bank4 8 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+		wps {
+			label = "wps";
+			linux,code = <KEY_WPS_BUTTON>;
+			gpios = <&gpio_bank3 16 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+		wifi {
+			label = "wifi";
+			linux,code = <KEY_RFKILL>;
+			gpios = <&gpio_bank3 15 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+		led {
+			label = "led";
+			linux,code = <KEY_LIGHTS_TOGGLE>;
+			gpios = <&gpio_bank3 13 GPIO_ACTIVE_LOW>;
+			debounce-interval = <60>;
+		};
+	};
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+/*
+ * The stock firmware calls this usb_vbus, but on TYFCA1 it supplies both
+ * external WiFi FEMs. Keep it enabled independently of the wireless
+ * interfaces, as the stock vbus-chain driver does.
+ */
+&gpio_bank4 {
+	wifi-fem-power {
+		gpio-hog;
+		gpios = <13 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "wifi-fem-power";
+	};
+};
+
+/*
+ * The stock firmware drives the BOSA through the hardware I2C controller at
+ * 0xf4329160 (100 kHz), so do not add scl-gpios/sda-gpios like TYFZA1 does -
+ * that only forces the driver onto the bit-banged recovery path.
+ */
+&i2c0 {
+	status = "okay";
+
+	bosa0: optical-front-end@51 {
+		compatible = "realtek,rtl9617c-bosa";
+		reg = <0x51>;
+		nvmem-cells = <&bosa_calibration>;
+		nvmem-cell-names = "calibration";
+	};
+};
+
+&mdio {
+	status = "okay";
+	/*
+	 * This is the only board here that resets the RTL8221B from Linux, and
+	 * the PHY keeps its clause 45 register space unresponsive for ~60 ms
+	 * after the release: polling MMD 1 reg 2/3 every 500 us returns 0xffff
+	 * until 53 ms and the package id 0x001cc849 at 60 ms.  A shorter delay
+	 * makes the scan cache 0xffffffff for every MMD, so
+	 * rtl8221b_hisgmii_match_phy_device() cannot match and the generic
+	 * RTL8221B-VB-CG driver binds instead -- the SerDes patch is never
+	 * loaded, the link trains at 2.5G and no frame gets through.  200 ms
+	 * leaves ~3x margin; the 30 ms assert width is the vendor tree's.
+	 *
+	 * Only the timings belong here: the bus core already requests this
+	 * line with devm_gpiod_get_optional(&bus->dev, "reset") and pulses it
+	 * before the scan, and a second request from the driver returns
+	 * -EBUSY, which takes the whole bus down.
+	 */
+	reset-gpios = <&gpio_bank3 17 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <30000>;
+	reset-post-delay-us = <200000>;
+
+	/* 1G jack on switch port 0 uses the built-in GPHY at address 1 */
+	phy1: ethernet-phy@1 {
+		reg = <1>;
+	};
+
+	/* 2.5G jack on switch port 4 uses the RTL8221B-VB at address 7 */
+	phy_2p5g: ethernet-phy@7 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <7>;
+		realtek,hisgmii;
+		realtek,serdes-option-mode = <1>;
+	};
+};
+
+&ni {
+	memory-region = <&lan_deepq>;
+	nvmem-cells = <&base_mac 0>;
+	nvmem-cell-names = "mac-address";
+	/* One WFO RX queue pair per radio, as on the other boards. */
+	realtek,wifi-wfo-radios = <2>;
+	status = "okay";
+
+	ethernet-ports {
+		port@0 {
+			reg = <0>;
+			label = "lan2";
+			phy-mode = "internal";
+			phy-handle = <&phy1>;
+		};
+		port@4 {
+			reg = <4>;
+			label = "lan1";
+			phy-mode = "2500base-x";
+			phy-handle = <&phy_2p5g>;
+			phys = <&serdes_p4>;
+		};
+	};
+};
+
+/* 5 GHz radio: RTL8852CE, reset line on bank4 pin9 (gpio 137) */
+&pcie0 {
+	reset-gpios = <&gpio_bank4 9 GPIO_ACTIVE_LOW>;
+	irq-affinity = <1>;
+	status = "okay";
+};
+
+&pcie0_port {
+	wifi5g: wifi@0,0 {
+		compatible = "pci10ec,c852";
+		reg = <0x0000 0 0 0 0>;
+		realtek,ap-firmware;
+		/*
+		 * The efuse reports rfe_type 50, which rtw89 reads as an
+		 * integrated front end, but this radio drives an external FEM.
+		 * Override it to 54 exactly like the reference board
+		 * (rtl9617c-pt1570-h10-cu.dts) instead of patching the driver:
+		 * rfe 54 is a real eFEM table set, so the FEM's PA/LNA are
+		 * brought up by the stock code paths.
+		 */
+		realtek,rfe-type = <54>;
+		ieee80211-freq-limit = <5150000 5900000>;
+		nvmem-cells = <&wifi_cal_radio0>;
+		nvmem-cell-names = "wifi-calibration";
+		/*
+		 * Both radios drive their own panel LED from GPIO 8 of their chip,
+		 * pulled low to light it.  The radio is an access point here, so the
+		 * LED stays on for as long as the interface is up.
+		 */
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@8 {
+				reg = <8>;
+				label = "LED_WLAN_5G";
+				active-low;
+			};
+		};
+	};
+};
+
+/*
+ * pcie1 is left disabled: the second radio is wired to pcie2 on this board,
+ * and there is no reset line for controller 1 at all.
+ */
+
+/* 2.4 GHz radio: RTL8192XBE, reset line on bank4 pin12 (gpio 140) */
+&pcie2 {
+	reset-gpios = <&gpio_bank4 12 GPIO_ACTIVE_LOW>;
+	irq-affinity = <2>;
+	status = "okay";
+};
+
+&pcie2_port {
+	wifi2g: wifi@0,0 {
+		compatible = "pci10ec,0192";
+		reg = <0x0000 0 0 0 0>;
+		/*
+		 * Same front end as TYFZA1, so ask for the same RFE table: 54 is
+		 * the only 8192XB AP entry that carries a full rfe_parms set
+		 * (txpower limits per regulatory domain) and a txpower tracking
+		 * config.  The AP rfe table set has entries for 50, 51, 53 and 54,
+		 * but 50/51/53 only provide BB/RF register tables -- with those the
+		 * driver falls back to chip->dflt_parms and loses txpower tracking,
+		 * which is what makes the link weak and the EVM bad.
+		 *
+		 * No realtek,ap-firmware here: the 8192XBE driver registers
+		 * rtw8192xb_ap_variant unconditionally in rtw89_8192xbe_info, so
+		 * the AP firmware and AP rfe tables are always selected.
+		 */
+		realtek,rfe-type = <54>;
+		nvmem-cells = <&wifi_cal_radio1>;
+		nvmem-cell-names = "wifi-calibration";
+		/*
+		 * Both radios drive their own panel LED from GPIO 8 of their chip,
+		 * pulled low to light it.  The radio is an access point here, so the
+		 * LED stays on for as long as the interface is up.
+		 */
+		leds {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			led@8 {
+				reg = <8>;
+				label = "LED_WLAN_2G";
+				active-low;
+			};
+		};
+	};
+};
+
+&pon {
+	status = "okay";
+	nvmem-cells = <&epon_mac 0>, <&base_mac 0>, <&pon_sn>,
+		      <&pon_vendor_id>, <&oam_model>, <&equipment_id>,
+		      <&hardware_version>, <&software_version>, <&omcc_version>;
+	nvmem-cell-names = "mac-address", "base-mac", "pon-serial",
+			   "pon-vendor-id", "oam-model", "equipment-id",
+			   "hardware-version", "software-version", "omcc-version";
+	realtek,optical-front-end = <&bosa0>;
+	/*
+	 * The PON laser enable is switch GPIO 139, i.e. bank 4 pin 11.  The stock
+	 * switch DAL proves it: dal_rtl8277c_ponmac_init() drives
+	 * tx_disable_gpio through dal_rtl8277c_gpio_databit_set(), and ca-ne.ko
+	 * exports that global with the initial value 0x8b.  dal_rtl8277c_gpio_*
+	 * bounds the number at 0x9f and decodes it as bank * 32 + pin, so 139 is
+	 * bank 4 pin 11.  Pointing this at bank 0 pin 15 left the laser off, the
+	 * upstream burst never left the box and the PON sat in O3 forever.
+	 */
+	tx-disable-gpios = <&gpio_bank4 11 GPIO_ACTIVE_HIGH>;
+	realtek,burst-polarity = <0>;
+	realtek,los-invert = <0>;
+	/*
+	 * uni_ports[] is a fixed 4-entry array in the driver and the property is
+	 * only honoured when it carries exactly 4 bytes, so pad the two unused
+	 * UNI slots with the GPHYs that are still attached to the switch instead
+	 * of repeating port 0.
+	 *   UNI1 = port 4 (2.5G), UNI2 = port 0 (1G), UNI3/UNI4 = padding
+	 */
+	realtek,uni-ports = /bits/ 8 <4 0 2 1>;
+};
+
+&qspi {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		spi-tx-bus-width = <1>;
+		/*
+		 * Single-line on purpose -- do not "fix" this back to 4.
+		 *
+		 * IO2/IO3 are not wired on this board.  With <4> every byte reads
+		 * back with both nibbles inside {c,d,e,f}, i.e. IO2/IO3 float
+		 * high instead of carrying data.  The chip still returns a valid
+		 * page, so the on-die ECC stays silent and nothing is logged;
+		 * UBI just fails to find its layout volume.  The vendor device
+		 * tree for this board (sf-ctrl@f4324000 in ubi_DTB0) also uses
+		 * <1>.
+		 */
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x0 0x200000>;
+				read-only;
+			};
+			partition@280000 {
+				label = "env";
+				reg = <0x280000 0x40000>;
+				read-only;
+			};
+			partition@2c0000 {
+				label = "env2";
+				reg = <0x2c0000 0x40000>;
+				read-only;
+			};
+			partition@300000 {
+				label = "static_conf";
+				reg = <0x300000 0x40000>;
+				read-only;
+			};
+
+			ubi_partition: partition@340000 {
+				label = "ubi_device";
+				reg = <0x340000 0xf5c0000>;
+				compatible = "linux,ubi";
+
+				volumes {
+					ubi_rootdisk: ubi-volume-fit {
+						volname = "fit";
+					};
+
+					ubi_factory: ubi-volume-factory {
+						volname = "factory";
+
+						/*
+						 * The TYFCA1 factory volume is 64 KiB and holds
+						 * no FPGA bitstream, OLT calibration or
+						 * ciphertext, so the layout stops at 0x4400.
+						 *
+						 * Both wifi-calibration cells start with the
+						 * vendor magic "TYFC0003" and are parsed by
+						 * rtw89_factory_cal_get() -- that is where the
+						 * per-unit gain, xtal, thermal and TSSI data
+						 * for both radios comes from.
+						 */
+						nvmem-layout {
+							compatible = "fixed-layout";
+							#address-cells = <1>;
+							#size-cells = <1>;
+
+							base_mac: mac-address@1000 {
+								compatible = "mac-base";
+								reg = <0x1000 0x6>;
+								#nvmem-cell-cells = <1>;
+							};
+
+							mac_count: mac-count@1006 {
+								reg = <0x1006 0x4>;
+							};
+
+							epon_mac: mac-address@1010 {
+								compatible = "mac-base";
+								reg = <0x1010 0x6>;
+								#nvmem-cell-cells = <1>;
+							};
+
+							pon_sn: pon-serial@1020 {
+								reg = <0x1020 0x10>;
+							};
+
+							device_sn: device-serial@1030 {
+								reg = <0x1030 0x20>;
+							};
+
+							pon_vendor_id: pon-vendor-id@1050 {
+								reg = <0x1050 0x10>;
+							};
+
+							oam_model: oam-model@1060 {
+								reg = <0x1060 0x10>;
+							};
+
+							equipment_id: equipment-id@1070 {
+								reg = <0x1070 0x20>;
+							};
+
+							hardware_version: hardware-version@1090 {
+								reg = <0x1090 0x20>;
+							};
+
+							software_version: software-version@10b0 {
+								reg = <0x10b0 0x20>;
+							};
+
+							omcc_version: omcc-version@10d0 {
+								reg = <0x10d0 0x10>;
+							};
+
+							wifi_cal_radio0: wifi-calibration@2000 {
+								reg = <0x2000 0x1000>;
+							};
+
+							wifi_cal_radio1: wifi-calibration@3000 {
+								reg = <0x3000 0x1000>;
+							};
+
+							bosa_calibration: bosa-calibration@4000 {
+								reg = <0x4000 0x400>;
+							};
+						};
+					};
+				};
+			};
+		};
+	};
+};
+
+/*
+ * No cpu_thermal deviation: measured on the stock firmware, the thermal zone
+ * reports the raw TMS value (register 0xf4320270 = 0x0000f82d decodes to
+ * 62045 mC and /sys/class/thermal/thermal_zone0/temp also reads 62045), so
+ * the per-unit xtemp.cal CPU offset is not applied at runtime on this board.
+ */
+
+&serdes {
+	status = "okay";
+};
+
+&uart0 {
+	status = "okay";
+};
+
+&watchdog {
+	reset-on-timeout;
+	delay-reset = <134>;
+	status = "okay";
+};
+
+/*
+ * Board-specific CPU OPP table for RTL9607DM/TYFCA1.
+ *
+ * The stock firmware on this board exposes 400/500/600/625/700/800/900/1000
+ * MHz.  The shared rtk-taurus.dtsi table is missing 625 and 900 MHz, so add
+ * those two here; everything else comes from the shared table.
+ *
+ * clk-taurus.c derives the CPLL VCO as refclk(25 MHz) * divn / prediv and the
+ * core clock as VCO / div, so these two OPPs are:
+ *   625 MHz = divn 250, prediv 5 (VCO 1250 MHz), div 2
+ *   900 MHz = divn 216, prediv 3 (VCO 1800 MHz), div 2
+ *
+ * 1100/1150/1200 MHz are removed for this board only.  Re-tested on top of
+ * "clk/dts: harden CPLL/PE clock isolation and add 700/800/1050 MHz OPPs":
+ * 1050 MHz is fine, 1100 MHz still raises "Watchdog detected hard LOCKUP" on
+ * a secondary core and 1150 MHz panics in sched_balance_update_blocked_averages(),
+ * so the CPLL sequencing fix does not make the high-VCO steps usable on this
+ * part.  Other Taurus boards keep the upstream OPP list unchanged.
+ */
+&cpu_opp {
+	/delete-node/ opp-1100000000;
+	/delete-node/ opp-1150000000;
+	/delete-node/ opp-1200000000;
+
+	opp-625000000 {
+		opp-hz = /bits/ 64 <625000000>;
+		clock-latency-ns = <20000000>;
+	};
+	opp-900000000 {
+		opp-hz = /bits/ 64 <900000000>;
+		clock-latency-ns = <20000000>;
+	};
+};

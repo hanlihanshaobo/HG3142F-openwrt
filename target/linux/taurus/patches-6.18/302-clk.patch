@@ -1,0 +1,55 @@
+From: lyq1996 <lyq123233@163.com>
+Subject: [PATCH] clk: add Realtek Taurus clock controller driver
+
+Add the Kconfig and Makefile glue for the Taurus clock controller
+driver provided via files-6.18.
+
+Signed-off-by: lyq1996 <lyq123233@163.com>
+
+diff --git a/drivers/clk/Kconfig b/drivers/clk/Kconfig
+index 3a1611008..2f2cacf87 100644
+--- a/drivers/clk/Kconfig
++++ b/drivers/clk/Kconfig
+@@ -530,6 +530,7 @@ source "drivers/clk/nuvoton/Kconfig"
+ source "drivers/clk/pistachio/Kconfig"
+ source "drivers/clk/qcom/Kconfig"
+ source "drivers/clk/ralink/Kconfig"
++source "drivers/clk/realtek/Kconfig"
+ source "drivers/clk/renesas/Kconfig"
+ source "drivers/clk/rockchip/Kconfig"
+ source "drivers/clk/samsung/Kconfig"
+diff --git a/drivers/clk/Makefile b/drivers/clk/Makefile
+index 61ec08404..a4ea8174a 100644
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -141,6 +141,7 @@ obj-$(CONFIG_COMMON_CLK_PISTACHIO)	+= pistachio/
+ obj-$(CONFIG_COMMON_CLK_PXA)		+= pxa/
+ obj-$(CONFIG_COMMON_CLK_QCOM)		+= qcom/
+ obj-y					+= ralink/
++obj-y					+= realtek/
+ obj-y					+= renesas/
+ obj-$(CONFIG_ARCH_ROCKCHIP)		+= rockchip/
+ obj-$(CONFIG_COMMON_CLK_SAMSUNG)	+= samsung/
+
+diff --git a/drivers/clk/realtek/Kconfig b/drivers/clk/realtek/Kconfig
+new file mode 100644
+index 0000000..5639465
+--- /dev/null
++++ b/drivers/clk/realtek/Kconfig
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config CLK_REALTEK_TAURUS
++	bool "Realtek Taurus SoC clock controller"
++	depends on ARCH_REALTEK_TAURUS && OF
++	select PM_OPP
++	help
++	  Clock tree of the Realtek Taurus SoCs: PLLs, muxes, dividers,
++	  gates and the CPU frequency daemon.
+diff --git a/drivers/clk/realtek/Makefile b/drivers/clk/realtek/Makefile
+new file mode 100644
+index 0000000..b6636ce
+--- /dev/null
++++ b/drivers/clk/realtek/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_CLK_REALTEK_TAURUS) += clk-taurus.o

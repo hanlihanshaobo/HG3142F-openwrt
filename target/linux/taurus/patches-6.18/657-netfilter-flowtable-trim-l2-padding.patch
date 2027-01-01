@@ -1,0 +1,137 @@
+From: crysister <37686966+crysister@users.noreply.github.com>
+Subject: [PATCH] netfilter: flowtable: trim L2 padding and orphan skb on fast path
+
+Short IP packets received over Ethernet (such as 40-byte pure TCP ACKs
+without TCP timestamps or small UDP datagrams) carry trailing L2 padding
+to meet the 60-byte minimum Ethernet frame size, so skb->len exceeds the
+IP total length when NF_NETDEV_INGRESS hooks run.
+
+On the normal IP receive path, ip_rcv_core() and ip6_rcv_core() validate
+the IP length against skb->len, trim trailing L2 padding with
+pskb_trim_rcsum(), and detach any ingress socket via skb_orphan().
+
+The software flowtable fast path bypasses ip_rcv_core() and
+ip6_rcv_core(), so padded packets forwarded from an Ethernet interface
+to an L3 tunnel such as TUN (ARPHRD_NONE) arrive in userspace with extra
+trailing zero bytes.  Strict userspace TUN consumers (e.g. EasyTier,
+which verifies total_len == packet.len()) drop those 46-byte ACKs,
+stalling TCP downloads once a flow enters software offload.
+
+Validate the IPv4/IPv6 packet length before modifying the skb (falling
+back to the slow path on malformed or truncated frames) and trim any
+trailing L2 padding after nf_flow_encap_pop() using pskb_trim_rcsum(),
+preserving BIG TCP GSO handling.  Also call skb_orphan() in
+nf_flow_queue_xmit(), matching nf_flow_xmit_xfrm() and ip_rcv_core(), so
+socket ownership from TUN/local ingress does not leak into egress TX.
+
+Signed-off-by: crysister <37686966+crysister@users.noreply.github.com>
+---
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -346,6 +346,8 @@ static unsigned int nf_flow_queue_xmit(s
+ 	struct net_device *dev = xmit->outdev;
+ 	unsigned int hh_len = LL_RESERVED_SPACE(dev);
+ 
++	skb_orphan(skb);
++
+ 	if (unlikely(skb_headroom(skb) < hh_len && dev->header_ops)) {
+ 		skb = skb_expand_head(skb, hh_len);
+ 		if (!skb)
+@@ -376,14 +378,25 @@ nf_flow_offload_lookup(struct nf_flowtab
+ 	return flow_offload_lookup(flow_table, &tuple);
+ }
+ 
++static unsigned int nf_flow_ip_len(const struct sk_buff *skb,
++				   const struct iphdr *iph, u32 offset)
++{
++	unsigned int len = ntohs(iph->tot_len);
++
++	if (!len && skb_is_gso(skb) && skb_is_gso_tcp(skb))
++		return skb->len - skb_network_offset(skb) - offset;
++
++	return len;
++}
++
+ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 				   struct nf_flowtable *flow_table,
+ 				   struct flow_offload_tuple_rhash *tuplehash,
+ 				   struct sk_buff *skb)
+ {
+ 	enum flow_offload_tuple_dir dir;
++	unsigned int thoff, mtu, ip_len;
+ 	struct flow_offload *flow;
+-	unsigned int thoff, mtu;
+ 	struct iphdr *iph;
+ 
+ 	dir = tuplehash->tuple.dir;
+@@ -395,6 +408,11 @@ static int nf_flow_offload_forward(struc
+ 
+ 	iph = (struct iphdr *)(skb_network_header(skb) + ctx->offset);
+ 	thoff = (iph->ihl * 4) + ctx->offset;
++	ip_len = nf_flow_ip_len(skb, iph, ctx->offset);
++	if (unlikely(ip_len + ctx->offset < thoff + ctx->hdrsize ||
++		     skb->len < ip_len + ctx->offset))
++		return 0;
++
+ 	if (nf_flow_state_check(flow, iph->protocol, skb, thoff))
+ 		return 0;
+ 
+@@ -411,6 +429,9 @@ static int nf_flow_offload_forward(struc
+ 	nf_flow_encap_pop(skb, tuplehash);
+ 	thoff -= ctx->offset;
+ 
++	if (unlikely(skb->len > ip_len) && pskb_trim_rcsum(skb, ip_len))
++		return -1;
++
+ 	iph = ip_hdr(skb);
+ 	nf_flow_nat_ip(flow, skb, thoff, dir, iph);
+ 
+@@ -676,14 +697,25 @@ static int nf_flow_tuple_ipv6(struct nf_
+ 	return 0;
+ }
+ 
++static unsigned int nf_flow_ipv6_len(const struct sk_buff *skb,
++				     const struct ipv6hdr *ip6h, u32 offset)
++{
++	unsigned int len = ntohs(ip6h->payload_len);
++
++	if (!len && skb_is_gso(skb) && skb_is_gso_tcp(skb))
++		return skb->len - skb_network_offset(skb) - offset;
++
++	return len + sizeof(*ip6h);
++}
++
+ static int nf_flow_offload_ipv6_forward(struct nf_flowtable_ctx *ctx,
+ 					struct nf_flowtable *flow_table,
+ 					struct flow_offload_tuple_rhash *tuplehash,
+ 					struct sk_buff *skb)
+ {
+ 	enum flow_offload_tuple_dir dir;
++	unsigned int thoff, mtu, ip_len;
+ 	struct flow_offload *flow;
+-	unsigned int thoff, mtu;
+ 	struct ipv6hdr *ip6h;
+ 
+ 	dir = tuplehash->tuple.dir;
+@@ -695,6 +727,11 @@ static int nf_flow_offload_ipv6_forward(
+ 
+ 	ip6h = (struct ipv6hdr *)(skb_network_header(skb) + ctx->offset);
+ 	thoff = sizeof(*ip6h) + ctx->offset;
++	ip_len = nf_flow_ipv6_len(skb, ip6h, ctx->offset);
++	if (unlikely(ip_len + ctx->offset < thoff + ctx->hdrsize ||
++		     skb->len < ip_len + ctx->offset))
++		return 0;
++
+ 	if (nf_flow_state_check(flow, ip6h->nexthdr, skb, thoff))
+ 		return 0;
+ 
+@@ -710,6 +747,9 @@ static int nf_flow_offload_ipv6_forward(
+ 
+ 	nf_flow_encap_pop(skb, tuplehash);
+ 
++	if (unlikely(skb->len > ip_len) && pskb_trim_rcsum(skb, ip_len))
++		return -1;
++
+ 	ip6h = ipv6_hdr(skb);
+ 	nf_flow_nat_ipv6(flow, skb, dir, ip6h);
+ 

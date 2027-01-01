@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "rtl9617c-pt1500.dtsi"
+
+/ {
+	model = "Youhua PT1500-H10 2.5G";
+	compatible = "youhua,pt1500-h10-2p5g", "realtek,rtl9617c";
+};
+
+&pt1500_leds {
+	phone {
+		label = "LED_FXS";
+		gpios = <&gpio_bank0 12 GPIO_ACTIVE_HIGH>;
+		linux,default-trigger = "fxs0";
+	};
+};
+
+&fxs {
+	status = "okay";
+};

@@ -1,0 +1,75 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Stock-aligned Wi-Fi physical toggle button (short press <= 3s toggles all radios).
+
+[ "${ACTION}" = "released" -o -n "${TYPE}" ] || exit 0
+[ -z "${TYPE}" ] && [ "${SEEN:-0}" -gt 3 ] && exit 0
+
+uptime_cs() {
+	local up sec cs
+	read up _ < /proc/uptime || { echo 0; return; }
+	sec="${up%.*}"
+	cs="${up#*.}"
+	cs="${cs#0}"
+	echo $(( sec * 100 + ${cs:-0} ))
+}
+
+RFKILL_TS_FILE="/var/run/rtl9617c_rfkill.ts"
+if [ -z "${TYPE}" ]; then
+	now_cs="$(uptime_cs)"
+	if [ -f "$RFKILL_TS_FILE" ]; then
+		last_cs="$(cat "$RFKILL_TS_FILE" 2>/dev/null)"
+		case "$last_cs" in
+		''|*[!0-9]*) last_cs=0 ;;
+		esac
+		if [ "$now_cs" -ge "$last_cs" ] && [ $(( now_cs - last_cs )) -lt 250 ]; then
+			logger -t button "Wi-Fi button bounce ignored"
+			exit 0
+		fi
+	fi
+	printf '%s\n' "$now_cs" > "$RFKILL_TS_FILE"
+fi
+
+. /lib/functions.sh
+
+rfkill_state=0
+
+wifi_rfkill_set() {
+	uci set "wireless.$1.disabled=$rfkill_state"
+}
+
+wifi_rfkill_check() {
+	local disabled
+	config_get disabled "$1" disabled
+	[ "$disabled" = "1" ] || rfkill_state=1
+}
+
+config_load wireless
+case "${TYPE}" in
+"switch")
+	[ "${ACTION}" = "released" ] && rfkill_state=1
+	;;
+*)
+	config_foreach wifi_rfkill_check wifi-device
+	;;
+esac
+
+config_foreach wifi_rfkill_set wifi-device
+uci commit wireless
+
+if [ "$rfkill_state" = "1" ]; then
+	if [ -f /var/run/wps-led.pid ]; then
+		kill "$(cat /var/run/wps-led.pid)" 2>/dev/null || true
+		rm -f /var/run/wps-led.pid
+	fi
+	if [ -d /sys/class/leds/LED_WPS_G ]; then
+		printf 'none\n' > /sys/class/leds/LED_WPS_G/trigger 2>/dev/null || true
+		printf '0\n' > /sys/class/leds/LED_WPS_G/brightness 2>/dev/null || true
+	fi
+fi
+
+logger -t button "Wi-Fi button toggled radios (disabled=$rfkill_state)"
+wifi reload
+[ -z "${TYPE}" ] && printf '%s\n' "$(uptime_cs)" > "$RFKILL_TS_FILE"
+
+return 0

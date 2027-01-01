@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+config BCM6856_XRDP
+	tristate "Broadcom BCM685xx XRDP host-channel Ethernet support"
+	depends on OF && (ARCH_BCMBCA || COMPILE_TEST)
+	select BCM685XX_XRDP_CORE
+	select PHYLIB
+	select OF_MDIO
+	select MDIO_DEVICE
+	select FW_LOADER
+	help
+	  Pure open-source Ethernet driver for Broadcom BCM685xx (BCM68560_B1)
+	  XRDP platforms. Supports four independent network interfaces (2.5G
+	  via SGMIIPLUS2 + external PHY and 3x 1G via internal QEGPHY), Clause
+	  22/45 MDIO5 with internal and external master routing, 32 MiB FPM DDR
+	  zero-linearize TX, dual-queue GIC_SPI 128/129 NAPI RX with hardware
+	  RSS, TC_SETUP_FT NATC flow-offload hooks, ethtool MIB statistics, and
+	  debugfs/sysfs hardware introspection.
+
+	  Contains zero proprietary binary blobs. Attaches cleanly to an
+	  already-initialized XRDP Core 0 left running by U-Boot, or loads
+	  pure-source assembled bcm6856/rnr_host_bridge.bin and
+	  bcm6856/rnr_natc_fastpath.bin microcode via request_firmware().

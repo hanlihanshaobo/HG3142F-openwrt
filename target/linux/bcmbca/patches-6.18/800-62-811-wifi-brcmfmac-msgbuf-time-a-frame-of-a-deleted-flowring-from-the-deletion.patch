@@ -1,0 +1,233 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: msgbuf: time a frame of a deleted flowring from the deletion
+
+780 released a frame of a deleted flowring tx_orphan_ms (60 s) after the
+frame was posted. A time from posting says nothing about whether the
+firmware is done with the buffer, and it may not be: on a router in daily
+use a frame was completed 80.9 s after it was posted (11 Nov 2026), and in
+a test on 12 Nov 2026 (62 deletions, 2130 frames in flight) the firmware
+completed every frame of a ring after the delete request and before its
+answer. A frame posted more than 60 s before its ring was deleted could
+thus be released right after the request, while the firmware still had it.
+
+Such a frame is now released tx_orphan_ms after the deletion of its ring:
+the deletion stamps the frames it leaves out, and brcmf_msgbuf_tx_reclaim()
+stamps any it finds without a stamp. The answer of the firmware to the
+deletion does not shorten that. In a test on 17 Dec 2026 that held back the
+TX completion ring (optional 807), the firmware answered the deletion of
+the broadcast ring while the completions of its 512 frames were still to
+come; they came minutes later. msgbuf_stats counts such frames, still out
+at the answer (tx_answered_out).
+
+This stays a guess, kept because without it the pktids of such a radio run
+out for good: only a restart of the firmware ends its use of the buffers
+for certain. The quarantine of 780 keeps a late completion from releasing
+another frame; it does not keep the firmware from reading a released
+buffer. 0 turns the release off as before. The comments and messages that
+named the old limit say the new one.
+
+Tested on an Archer AX6000 v1 on 17 Dec 2026 with the TX completion ring
+held back (optional 807) under 100 broadcasts a second: two deletions
+left 480 and 864 frames out, which were released 60.99 s and 60.24 s
+after their deletions (480 of them were still out when the firmware
+answered the first one), and the quarantine dropped all 1344 completions
+that came for them later. No pktid stayed in use, no warning, the AP
+stayed up. Ten stops and starts of the AP without the hold left 2 frames
+out, completed 120 ms after posting; nothing was released.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -115,14 +115,14 @@ MODULE_PARM_DESC(bcmc_stall_ms,
+  * such frame keeps its pktid for good, and the 2048 of a radio run out:
+  * "No PKTID available", and the radio sends nothing more, not even EAPOL,
+  * until the module is reloaded (seen with a 6.18 image on 2026-10-24, 20-40
+- * minutes after the first such timeouts). Such a frame is given up after
+- * tx_orphan_ms: its pktid, DMA mapping and skb are released. 0 keeps them
+- * for good, as before.
++ * minutes after the first such timeouts). Such a frame is given up, its
++ * pktid, DMA mapping and skb released, tx_orphan_ms after the deletion of its
++ * flowring (see brcmf_msgbuf_tx_reclaim()). 0 keeps them for good, as before.
+  */
+ static uint brcmf_tx_orphan_ms = 60000;
+ module_param_named(tx_orphan_ms, brcmf_tx_orphan_ms, uint, 0644);
+ MODULE_PARM_DESC(tx_orphan_ms,
+-		 "msgbuf: release a frame of a deleted flowring the firmware has not completed after this many ms (0: never; default 60000)");
++		 "msgbuf: release a frame of a deleted flowring the firmware has not completed this many ms after the deletion (0: never; default 60000)");
+ 
+ /* An access point drops unicast to an address that is not one of its stations
+  * instead of asking the firmware for a ring for it (brcmf_flowring_peer_known()).
+@@ -137,8 +137,8 @@ MODULE_PARM_DESC(tx_orphan_ms,
+  * published to the dongle again, as if it had missed the last publications;
+  * if that does not help within txcpl_stall_ms either, the firmware is
+  * restarted when txcpl_stall_reset is set, and otherwise the flowrings are
+- * deleted so that their frames are released after tx_orphan_ms. 0 turns the
+- * check off.
++ * deleted so that their frames are released (brcmf_msgbuf_tx_reclaim()). 0
++ * turns the check off.
+  */
+ static uint brcmf_txcpl_stall_ms = 3000;
+ module_param_named(txcpl_stall_ms, brcmf_txcpl_stall_ms, uint, 0644);
+@@ -407,6 +407,7 @@ struct brcmf_msgbuf {
+ 	u64 tx_orphaned;	/* still out when brcmf_msgbuf_delete_flowring() gave up */
+ 	u64 tx_late;		/* completed after their flowring was deleted */
+ 	u32 tx_late_max_ms;	/* the latest of those, after posting */
++	u64 tx_answered_out;	/* still out when the firmware answered the deletion */
+ 	u64 tx_reclaimed;	/* given up and released by the host */
+ 	u64 tx_after_reclaim;	/* completions that came for a released frame */
+ 	unsigned long tx_reclaim_next;
+@@ -443,6 +444,8 @@ struct brcmf_msgbuf_pktid {
+ 	u16 gen;		/* TX: the flowring's generation then */
+ 	u16 reclaimed_from;	/* TX: flowid + 1 of a frame released here */
+ 	u8 ifidx;		/* TX */
++	u8 gone;		/* TX: its flowring was deleted, at gone_at */
++	unsigned long gone_at;	/* written before gone (release), read after it */
+ };
+ 
+ struct brcmf_msgbuf_pktids {
+@@ -536,6 +539,7 @@ brcmf_msgbuf_alloc_tx_pktid(struct devic
+ 	array[*idx].gen = gen;
+ 	array[*idx].ifidx = ifidx;
+ 	array[*idx].posted = now;
++	array[*idx].gone = 0;
+ 	atomic_set_release(&array[*idx].allocated, 1);
+ 
+ 	pktids->last_allocated_idx = *idx;
+@@ -1636,11 +1640,6 @@ static bool brcmf_msgbuf_in_cac(struct b
+ 	return cfg && READ_ONCE(cfg->dfs_cac);
+ }
+ 
+-/* Release the frames of deleted flowrings the firmware has not completed
+- * within brcmf_tx_orphan_ms of posting. Runs where TX completions are
+- * processed (rx_trigger), so a completion never races with it; the slot is
+- * then kept out of use for BRCMF_MSGBUF_RECLAIM_QUARANTINE.
+- */
+ static void brcmf_msgbuf_bcmc_stall_check(struct brcmf_msgbuf *msgbuf)
+ {
+ 	struct brcmf_flowring *flow = msgbuf->flow;
+@@ -1714,6 +1713,44 @@ static void brcmf_msgbuf_bcmc_restart_wo
+ }
+ 
+ 
++/* The firmware answered the deletion of a flowring: count the frames of the
++ * ring it has not completed by then. Its answer does not tell that it is done
++ * with them (with its completion ring held back it answered first and
++ * completed them minutes later), so brcmf_msgbuf_tx_reclaim() does not go by
++ * it.
++ */
++static void brcmf_msgbuf_tx_answered(struct brcmf_msgbuf *msgbuf, u16 flowid)
++{
++	struct brcmf_msgbuf_pktids *pktids = msgbuf->tx_pktids;
++	u16 gen = READ_ONCE(msgbuf->flowring_gen[flowid]) - 1;
++	u32 i;
++
++	/* a frame is left out only by a deletion that timed out */
++	if (!msgbuf->tx_orphaned)
++		return;
++	for (i = 1; i < pktids->array_size; i++) {
++		struct brcmf_msgbuf_pktid *p = &pktids->array[i];
++
++		if (atomic_read_acquire(&p->allocated) == 1 &&
++		    p->flowid == flowid && p->gen == gen)
++			msgbuf->tx_answered_out++;
++	}
++}
++
++/* Release the frames of deleted flowrings the firmware has not completed,
++ * tx_orphan_ms after the deletion of their ring. A time from posting is not
++ * enough: a frame can stay with the firmware for more than a minute (80.9 s
++ * seen) and be completed when its ring goes. Nor is the answer of the
++ * firmware to the deletion: with its completion ring held back, it answered
++ * while the completions of 512 frames were still to come; they came minutes
++ * later. So this is a guess, kept because without it the pktids of such a
++ * radio run out for good: only a restart of the firmware ends its use of the
++ * buffers for certain.
++ * Runs where TX completions are processed (rx_trigger), so a completion never
++ * races with it; the pktid is then kept out of use for
++ * BRCMF_MSGBUF_RECLAIM_QUARANTINE. That keeps a late completion from
++ * releasing another frame, not the firmware from reading the old buffer.
++ */
+ static void brcmf_msgbuf_tx_reclaim(struct brcmf_msgbuf *msgbuf)
+ {
+ 	struct brcmf_msgbuf_pktids *pktids = msgbuf->tx_pktids;
+@@ -1733,8 +1770,17 @@ static void brcmf_msgbuf_tx_reclaim(stru
+ 
+ 		if (atomic_read_acquire(&p->allocated) != 1 ||
+ 		    p->flowid >= msgbuf->max_flowrings ||
+-		    p->gen == READ_ONCE(msgbuf->flowring_gen[p->flowid]) ||
+-		    time_before(now, p->posted + limit))
++		    p->gen == READ_ONCE(msgbuf->flowring_gen[p->flowid]))
++			continue;
++		/* the deletion may be marking it on another CPU right now */
++		if (!smp_load_acquire(&p->gone)) {
++			/* out after a deletion that found none: from now on */
++			p->gone_at = now;
++			/* gone_at first, as everywhere gone is set */
++			smp_store_release(&p->gone, 1);
++			continue;
++		}
++		if (time_before(now, p->gone_at + limit))
+ 			continue;
+ 
+ 		skb = p->skb;
+@@ -1755,8 +1801,8 @@ static void brcmf_msgbuf_tx_reclaim(stru
+ 		return;
+ 	msgbuf->tx_reclaimed += n;
+ 	wiphy_info(msgbuf->drvr->wiphy,
+-		   "released %u frames of deleted flowrings the firmware never completed (oldest %u s)\n",
+-		   n, jiffies_to_msecs(oldest) / 1000);
++		   "released %u frames of deleted flowrings the firmware never completed, %u ms after the deletion (oldest posted %u s ago)\n",
++		   n, brcmf_tx_orphan_ms, jiffies_to_msecs(oldest) / 1000);
+ }
+ 
+ 
+@@ -2262,6 +2308,7 @@ brcmf_msgbuf_process_flow_ring_delete_re
+ 	brcmf_dbg(MSGBUF, "Flowring %d Delete response status %d\n", flowid,
+ 		  status);
+ 
++	brcmf_msgbuf_tx_answered(msgbuf, flowid);
+ 	brcmf_msgbuf_remove_flowring(msgbuf, flowid);
+ }
+ 
+@@ -2398,7 +2445,7 @@ again:
+ 
+ 
+ /* TX frames handed to the dongle and not completed, not counting those of
+- * deleted flowrings (they have their own limit, brcmf_tx_orphan_ms), and the
++ * deleted flowrings (brcmf_msgbuf_tx_reclaim() deals with them), and the
+  * frames still queued on the host for a flowring: a dongle that has stopped
+  * also stops taking them, for want of pktids or of an open ring, and unlike
+  * the frames handed over (orphaned in brcmf_msgbuf_txflow()) they keep the
+@@ -2588,7 +2635,7 @@ static void brcmf_msgbuf_txcpl_stall_che
+ 			}
+ 		}
+ 		msgbuf->txcpl_deletes += n;
+-		wiphy_err(wiphy, "TX completions still stopped %u ms after publishing the read index again, %u frames out (completion ring rp %u wp %u): %u queued frames freed, %u flowrings deleted and their frames released after %u ms, new frames for this radio dropped for %u s (txcpl_stall_reset %d)\n",
++		wiphy_err(wiphy, "TX completions still stopped %u ms after publishing the read index again, %u frames out (completion ring rp %u wp %u): %u queued frames freed, %u flowrings deleted (the frames they leave out are released %u ms after the deletion), new frames for this radio dropped for %u s (txcpl_stall_reset %d)\n",
+ 			  jiffies_to_msecs(jiffies - msgbuf->txcpl_since),
+ 			  out, cr->r_ptr, cr->w_ptr, freed, n,
+ 			  brcmf_tx_orphan_ms, BRCMF_TXCPL_QUIET / HZ,
+@@ -2716,6 +2763,11 @@ void brcmf_msgbuf_delete_flowring(struct
+ 			if (atomic_read(&array[i].allocated) != 1 ||
+ 			    array[i].flowid != flowid || array[i].gen != gen)
+ 				continue;
++			array[i].gone_at = now;
++			/* gone_at first: pairs with the acquire in
++			 * brcmf_msgbuf_tx_reclaim(), which may run now
++			 */
++			smp_store_release(&array[i].gone, 1);
+ 			left++;
+ 			if (now - array[i].posted > oldest)
+ 				oldest = now - array[i].posted;
+@@ -2839,7 +2891,9 @@ static int brcmf_msgbuf_stats_read(struc
+ 		   msgbuf->tx_orphaned);
+ 	seq_printf(seq, "tx_late:       %llu   (completed later anyway, at most %u ms after posting)\n",
+ 		   msgbuf->tx_late, msgbuf->tx_late_max_ms);
+-	seq_printf(seq, "tx_reclaimed:  %llu   (released by the host, tx_orphan_ms %u)\n",
++	seq_printf(seq, "tx_answered_out: %llu (still out when the firmware answered the deletion)\n",
++		   msgbuf->tx_answered_out);
++	seq_printf(seq, "tx_reclaimed:  %llu   (released by the host, tx_orphan_ms %u after the deletion)\n",
+ 		   msgbuf->tx_reclaimed, brcmf_tx_orphan_ms);
+ 	seq_printf(seq, "tx_after_reclaim: %llu (completions that came after that)\n",
+ 		   msgbuf->tx_after_reclaim);

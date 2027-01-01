@@ -1,0 +1,193 @@
+From: BCM685xx OpenWrt Contributors <dev@openwrt.org>
+Subject: [PATCH] file: emit Cache-Control for /luci-static/ and serve pre-gzipped .gz files
+
+1. Emit "Cache-Control: public, max-age=86400" on static assets served
+   under /luci-static/ (both 200 OK and 304 Not Modified responses) so
+   browsers reuse cached JS/CSS/SVG assets across LuCI navigations.
+
+2. Serve pre-compressed <file>.gz when present alongside a static file
+   and the client sends "Accept-Encoding: gzip" (respecting q=0),
+   emitting "Content-Encoding: gzip", "Vary: Accept-Encoding", the
+   original file's Content-Type, and the compressed file's ETag and
+   Content-Length.
+
+Signed-off-by: BCM685xx OpenWrt Contributors <dev@openwrt.org>
+---
+--- a/file.c
++++ b/file.c
+@@ -65,6 +65,7 @@ enum file_hdr {
+ 	HDR_IF_MATCH,
+ 	HDR_IF_NONE_MATCH,
+ 	HDR_IF_RANGE,
++	HDR_ACCEPT_ENCODING,
+ 	__HDR_MAX
+ };
+ 
+@@ -628,29 +629,101 @@ static void uh_file_free(struct client *
+ 	close(cl->dispatch.file.fd);
+ }
+ 
+-static void uh_file_data(struct client *cl, struct path_info *pi, int fd)
++static bool uh_file_is_luci_static(const struct path_info *pi)
+ {
++	return pi && pi->name && !strncmp(pi->name, "/luci-static/", 13);
++}
++
++static bool uh_client_accepts_gzip(struct client *cl)
++{
++	const char *hdr = uh_file_header(cl, HDR_ACCEPT_ENCODING);
++	const char *p;
++
++	if (!hdr)
++		return false;
++
++	p = hdr;
++	while (*p) {
++		const char *tok, *end;
++
++		while (*p == ' ' || *p == '\t' || *p == ',')
++			p++;
++		if (!*p)
++			break;
++		tok = p;
++		while (*p && *p != ',' && *p != ';')
++			p++;
++		end = p;
++		while (end > tok && (end[-1] == ' ' || end[-1] == '\t'))
++			end--;
++
++		if ((end - tok == 4 && !strncasecmp(tok, "gzip", 4)) ||
++		    (end - tok == 6 && !strncasecmp(tok, "x-gzip", 6))) {
++			bool rejected = false;
++
++			while (*p && *p != ',') {
++				if (*p == ';') {
++					p++;
++					while (*p == ' ' || *p == '\t')
++						p++;
++					if ((p[0] == 'q' || p[0] == 'Q') && p[1] == '=') {
++						if (strtod(p + 2, NULL) <= 0.0)
++							rejected = true;
++					}
++				} else {
++					p++;
++				}
++			}
++			if (!rejected)
++				return true;
++			continue;
++		}
++
++		while (*p && *p != ',')
++			p++;
++	}
++
++	return false;
++}
++
++static void uh_file_data(struct client *cl, struct path_info *pi, int fd,
++			 struct stat *st, bool gzipped, bool has_gz)
++{
++	bool is_static = uh_file_is_luci_static(pi);
++
+ 	/* test preconditions */
+ 	if (!cl->dispatch.no_cache &&
+-	    (!uh_file_if_modified_since(cl, &pi->stat) ||
+-	     !uh_file_if_match(cl, &pi->stat) ||
+-	     !uh_file_if_range(cl, &pi->stat) ||
+-	     !uh_file_if_unmodified_since(cl, &pi->stat) ||
+-	     !uh_file_if_none_match(cl, &pi->stat))) {
++	    (!uh_file_if_modified_since(cl, st) ||
++	     !uh_file_if_match(cl, st) ||
++	     !uh_file_if_range(cl, st) ||
++	     !uh_file_if_unmodified_since(cl, st) ||
++	     !uh_file_if_none_match(cl, st))) {
++		if (cl->http_code == 304) {
++			if (is_static)
++				ustream_printf(cl->us, "Cache-Control: public, max-age=86400\r\n");
++			if (has_gz)
++				ustream_printf(cl->us, "Vary: Accept-Encoding\r\n");
++		}
+ 		ustream_printf(cl->us, "\r\n");
+ 		uh_request_done(cl);
+ 		close(fd);
+ 		return;
+ 	}
+ 
+ 	/* write status */
+-	uh_file_response_200(cl, &pi->stat);
++	uh_file_response_200(cl, st);
++	if (is_static)
++		ustream_printf(cl->us, "Cache-Control: public, max-age=86400\r\n");
++	if (has_gz)
++		ustream_printf(cl->us, "Vary: Accept-Encoding\r\n");
++	if (gzipped)
++		ustream_printf(cl->us, "Content-Encoding: gzip\r\n");
+ 
+ 	ustream_printf(cl->us, "Content-Type: %s\r\n",
+ 			   uh_file_mime_lookup(pi->phys));
+ 
+ 	ustream_printf(cl->us, "Content-Length: %" PRIu64 "\r\n\r\n",
+-			   pi->stat.st_size);
++			   (uint64_t)st->st_size);
+ 
+ 
+ 	/* send body */
+@@ -694,13 +767,44 @@ static void uh_file_request(struct clien
+ 		goto error;
+ 
+ 	if (pi->stat.st_mode & S_IFREG) {
+-		fd = open(pi->phys, O_RDONLY);
+-		if (fd < 0)
+-			goto error;
++		struct stat gz_st, *st = &pi->stat;
++		bool gzipped = false, has_gz = false;
++		size_t plen = strlen(pi->phys);
++
++		cl->dispatch.file.hdr = tb;
++		fd = -1;
++
++		if (plen + 3 < PATH_MAX &&
++		    (plen < 3 || strcasecmp(pi->phys + plen - 3, ".gz"))) {
++			char gz_path[PATH_MAX];
++
++			memcpy(gz_path, pi->phys, plen);
++			memcpy(gz_path + plen, ".gz", 4);
++			if (!stat(gz_path, &gz_st) &&
++			    S_ISREG(gz_st.st_mode) &&
++			    (gz_st.st_mode & S_IROTH)) {
++				has_gz = true;
++				if (uh_client_accepts_gzip(cl)) {
++					fd = open(gz_path,
++						  O_RDONLY | (conf.no_symlinks ? O_NOFOLLOW : 0));
++					if (fd >= 0) {
++						st = &gz_st;
++						gzipped = true;
++					}
++				}
++			}
++		}
++
++		if (fd < 0) {
++			fd = open(pi->phys, O_RDONLY);
++			if (fd < 0) {
++				cl->dispatch.file.hdr = NULL;
++				goto error;
++			}
++		}
+ 
+ 		req->disable_chunked = true;
+-		cl->dispatch.file.hdr = tb;
+-		uh_file_data(cl, pi, fd);
++		uh_file_data(cl, pi, fd, st, gzipped, has_gz);
+ 		cl->dispatch.file.hdr = NULL;
+ 		return;
+ 	}
+@@ -911,6 +1015,7 @@ static bool __handle_file_request(struct
+ 		[HDR_IF_MATCH] = { "if-match", BLOBMSG_TYPE_STRING },
+ 		[HDR_IF_NONE_MATCH] = { "if-none-match", BLOBMSG_TYPE_STRING },
+ 		[HDR_IF_RANGE] = { "if-range", BLOBMSG_TYPE_STRING },
++		[HDR_ACCEPT_ENCODING] = { "accept-encoding", BLOBMSG_TYPE_STRING },
+ 	};
+ 	struct dispatch_handler *d;
+ 	struct blob_attr *tb[__HDR_MAX];

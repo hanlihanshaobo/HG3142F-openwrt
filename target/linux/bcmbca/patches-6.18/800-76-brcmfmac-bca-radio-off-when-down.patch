@@ -1,0 +1,141 @@
+From: Antigravity <antigravity@local>
+Date: Wed, 30 Dec 2026 14:30:00 +0800
+Subject: [PATCH] wifi: brcmfmac: power down BCA radio and LED when all interfaces are down
+
+On Broadcom BCA (BCM43684) routers such as the Sony NSD-G3000T, the Wi-Fi
+status LED is driven directly by the BCM43684 firmware via NVRAM
+ledbh15=7 (WL_LED_WI1 / transfer: lit whenever the radio is enabled).
+
+brcmfmac leaves the dongle radio software-enabled after attach and after
+stopping an AP, and __brcmf_cfg80211_down() never sends BRCMF_C_DOWN or
+BRCMF_C_SET_RADIO(WL_RADIO_SW_DISABLE). As a result, disabling Wi-Fi keeps
+the BCM43684 radio enabled and its front-panel Wi-Fi LED lit.
+
+For BCA IPC devices:
+- Put the radio down with WL_RADIO_SW_DISABLE at the end of attach (no
+  interface is open yet) and when the last VIF goes down in
+  __brcmf_cfg80211_down().
+- Re-enable the radio (clear WL_RADIO_SW_DISABLE and bring the dongle up
+  if already configured) in __brcmf_cfg80211_up() when an interface is
+  opened, and defensively before starting an AP.
+
+Signed-off-by: Antigravity <antigravity@local>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.h
+@@ -400,6 +400,7 @@ struct brcmf_cfg80211_info {
+ 	bool ibss_starter;
+ 	bool pwr_save;
+ 	bool dongle_up;
++	bool bca_radio_off;
+ 	bool txpwr_set;		/* txpwr_*: the TX power of the configuration */
+ 	enum nl80211_tx_power_setting txpwr_type;
+ 	u32 txpwr_qdbm;		/* the sum over the TX chains */
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -6996,6 +6996,8 @@ static void brcmf_dfs_detach(struct brcm
+ 
+ static int brcmf_fw_country_apply(struct brcmf_if *ifp);
+ 
++static void brcmf_bca_set_radio(struct brcmf_if *ifp, bool on);
++
+ static s32
+ brcmf_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
+ 			struct cfg80211_ap_settings *settings)
+@@ -7031,6 +7033,7 @@ brcmf_cfg80211_start_ap(struct wiphy *wi
+ 	brcmf_dbg(TRACE, "ssid=%s(%zu), auth_type=%d, inactivity_timeout=%d\n",
+ 		  settings->ssid, settings->ssid_len, settings->auth_type,
+ 		  settings->inactivity_timeout);
++	brcmf_bca_set_radio(ifp, true);
+ 	dev_role = ifp->vif->wdev.iftype;
+ 	mbss = ifp->vif->mbss;
+ 	/* The first BSS starts again while others are up: the radio is set up
+@@ -10596,11 +10599,69 @@ default_conf_out:
+ 
+ }
+ 
++static void brcmf_bca_set_radio(struct brcmf_if *ifp, bool on)
++{
++	struct brcmf_pub *drvr = ifp->drvr;
++	struct brcmf_cfg80211_info *cfg = drvr->config;
++	struct brcmf_if *pri_ifp;
++	u32 radio_val = 0;
++	s32 err;
++
++	if (!brcmf_bus_bca_ipc(drvr->bus_if))
++		return;
++
++	pri_ifp = netdev_priv(cfg_to_ndev(cfg));
++
++	if (!on) {
++		if (cfg->bca_radio_off)
++			return;
++		/*
++		 * BCM43684 rtecdc.bin drives the front-panel Wi-Fi LED on
++		 * GPIO 15 via NVRAM ledbh15=7 (wlc_led_on).  wlc_led_on()
++		 * keeps the LED lit whenever radio_disabled == MPC_DISABLE(4),
++		 * and wlc_bmac_led_set() returns early without writing GPIO
++		 * when wlc_hw->clk == 0 (after WLC_DOWN or MPC sleep).
++		 *
++		 * Therefore disable MPC and ensure the dongle clock is up
++		 * BEFORE setting WL_RADIO_SW_DISABLE, then bring it down so
++		 * wlc_led_down() runs with wlc_hw->clk == 1 and radio_disabled
++		 * containing WL_RADIO_SW_DISABLE, driving GPIO 15 LOW.
++		 */
++		brcmf_fil_iovar_int_set(pri_ifp, "mpc", 0);
++		brcmf_fil_cmd_int_set(pri_ifp, BRCMF_C_UP, 1);
++		err = brcmf_fil_cmd_int_set(pri_ifp, BRCMF_C_SET_RADIO,
++					    (WL_RADIO_SW_DISABLE << 16) |
++					    WL_RADIO_SW_DISABLE);
++		brcmf_fil_cmd_int_set(pri_ifp, BRCMF_C_DOWN, 1);
++		brcmf_fil_cmd_int_get(pri_ifp, BRCMF_C_GET_RADIO, &radio_val);
++		if (err)
++			bphy_err(drvr, "BCA radio disable failed (%d)\n", err);
++		else
++			wiphy_info(cfg_to_wiphy(cfg),
++				   "BCA radio off (radio=0x%x)\n", radio_val);
++		cfg->bca_radio_off = true;
++	} else {
++		if (!cfg->bca_radio_off)
++			return;
++		err = brcmf_fil_cmd_int_set(pri_ifp, BRCMF_C_SET_RADIO,
++					    WL_RADIO_SW_DISABLE << 16);
++		brcmf_fil_iovar_int_set(pri_ifp, "mpc", 1);
++		if (err)
++			bphy_err(drvr, "BCA radio enable failed (%d)\n", err);
++		else
++			wiphy_info(cfg_to_wiphy(cfg), "BCA radio on\n");
++		if (cfg->dongle_up)
++			brcmf_fil_cmd_int_set(pri_ifp, BRCMF_C_UP, 1);
++		cfg->bca_radio_off = false;
++	}
++}
++
+ static s32 __brcmf_cfg80211_up(struct brcmf_if *ifp)
+ {
+ 	struct brcmf_cfg80211_info *cfg = ifp->drvr->config;
+ 	s32 err;
+ 
++	brcmf_bca_set_radio(ifp, true);
+ 	set_bit(BRCMF_VIF_STATUS_READY, &ifp->vif->sme_state);
+ 
+ 	err = brcmf_config_dongle(cfg);
+@@ -10630,6 +10673,9 @@ static s32 __brcmf_cfg80211_down(struct
+ 	if (cfg->zwd_again == ifp->ndev)
+ 		cfg->zwd_again = NULL;
+ 
++	if (!brcmf_get_vif_state_any(cfg, BRCMF_VIF_STATUS_READY))
++		brcmf_bca_set_radio(ifp, false);
++
+ 	return 0;
+ }
+ 
+@@ -11495,6 +11541,8 @@ struct brcmf_cfg80211_info *brcmf_cfg802
+ #endif
+ 	}
+ 
++	brcmf_bca_set_radio(ifp, false);
++
+ 	return cfg;
+ 
+ detach:

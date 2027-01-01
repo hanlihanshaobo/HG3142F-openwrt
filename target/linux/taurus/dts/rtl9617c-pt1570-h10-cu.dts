@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+/dts-v1/;
+
+#include "rtl9617c-pt1570-h10.dtsi"
+
+/ {
+	model = "Youhua PT1570-H10-CU 2.5G";
+	compatible = "youhua,pt1570-h10-cu-2p5g", "realtek,rtl9617c";
+};
+
+&pt1570_leds {
+	usb1 {
+		label = "LED_USB1";
+		gpios = <&gpio_bank0 6 GPIO_ACTIVE_LOW>;
+		linux,default-trigger = "usbport";
+		trigger-sources = <&usb_port2>;
+	};
+};
+
+&pt1570_keys {
+	led {
+		label = "led";
+		linux,code = <KEY_LIGHTS_TOGGLE>;
+		gpios = <&gpio_bank3 7 GPIO_ACTIVE_LOW>;
+		debounce-interval = <100>;
+	};
+	wifi {
+		label = "wifi";
+		linux,code = <KEY_RFKILL>;
+		gpios = <&gpio_bank3 3 GPIO_ACTIVE_LOW>;
+		debounce-interval = <100>;
+	};
+};
+
+&cpu_thermal {
+	deviation = <5000>;
+};
+
+&usb3 {
+	usb_port2: port@2 {
+		reg = <2>;
+		#trigger-source-cells = <0>;
+	};
+};
+
+&wifi5g {
+	leds {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@8 {
+			reg = <8>;
+			label = "LED_WLAN_5G";
+			active-low;
+		};
+	};
+};
+
+&wifi2g {
+	leds {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		led@8 {
+			reg = <8>;
+			label = "LED_WLAN_2G";
+			active-low;
+		};
+	};
+};

@@ -1,0 +1,288 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] brcmfmac: bcm43684: build the full DHDHDR subframe header
+
+On the BCA path the dongle takes the frame body from host memory right in
+front of the TxPost data buffer, laid out the way DHD's txpost path builds
+it (impl87 dhd_msgbuf.c, "Construct SubFrame Header by inserting LLCSNAP"):
+
+  [DA 6][SA 6][len 2][AA AA 03 00 00 00][ethertype 2][payload]
+                                                      ^ TxPost data address
+
+with len = 8 + payload. For a frame sent as its own MPDU the dongle only
+uses the last 8 bytes (LLC/SNAP + ethertype; the addresses come from the
+work item). When it aggregates frames into an A-MSDU it takes all 22 bytes
+as the A-MSDU subframe header.
+
+2026-08-08 the 8-byte part was found from an over-the-air capture and fixed
+on its own: the Ethernet SA was overwritten with AA AA 03 00 00 00 and the
+buffer mapped from data+6. That left [headroom][DA] where the dongle looks
+for DA/SA/length, outside the DMA mapping too. The mfgtest, release_airiq
+and impl87 blobs never aggregated, so it did not show. impl69 does as soon
+as a queue builds up, and the client dropped every subframe - measured
+2026-09-25 with an Intel AX200 client on 5 GHz/160 MHz:
+  - UDP down: 10 Mbit/s 0.2% loss, 50 Mbit/s 40-60% loss;
+  - TCP down 7-17 Mbit/s with thousands of retransmissions (up, i.e. the
+    router receiving, 1.15 Gbit/s on the same link);
+  - during a 50 Mbit/s run the client's MAC counted 29.2 MB from 21.6k
+    frames sent, IP got 13.5k packets, no IP/UDP error counter moved: the
+    loss sits in A-MSDU de-aggregation (mac80211 checks the subframe DA).
+
+Build the whole header like DHD - the unused brcmf_dhdhdr_build() already
+does it - in 8 bytes of headroom, map from its first byte and point the
+work item at the payload. The frame is restored before it is requeued or
+completed, so brcmf_txfinalize() still finds its ethertype. Also fix the
+AppleTalk AARP ethertype for the bridge-tunnel OUI (0x80f3, not 0x82f3).
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/brcmf_cwi.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/brcmf_cwi.c
+@@ -114,11 +114,12 @@ void brcmf_cwi_rxcpl_read(const void *sl
+  *
+  * Payload does not move; the header is rebuilt 8 bytes earlier using headroom.
+  * 802.3 length = LLC(3)+SNAP(5)+payload. RFC1042 OUI 00 00 00, except IPX
+- * (0x8137)/0x82f3 use the bridge-tunnel OUI 00 00 f8.
++ * (0x8137) and AppleTalk AARP (0x80f3), which use the bridge-tunnel OUI 00 00 f8.
+  *
+- * NOTE: the TxPost CWI64 also carries eth_sada+eth_type, so on the HWA path the
+- * dongle can build the header from the WI instead. Which path the 43684 fdap fw
+- * actually takes (in-buffer DHDHDR vs WI-driven) is a live-test item.
++ * Which bytes the dongle reads (measured 2026-09-25): for a frame sent as its
++ * own MPDU only the last 8 (LLC/SNAP + ethertype), the addresses come from the
++ * TxPost work item; when it aggregates frames into an A-MSDU it takes all 22
++ * as the subframe header. This is exactly the layout of DHD's txpost path.
+  */
+ size_t brcmf_dhdhdr_build(u8 *data, size_t len, u8 **new_data)
+ {
+@@ -141,7 +142,7 @@ size_t brcmf_dhdhdr_build(u8 *data, size
+ 	out[16] = BRCMF_DHDHDR_LLC_CTRL;
+ 	out[17] = 0x00;
+ 	out[18] = 0x00;
+-	out[19] = (etype == BRCMF_DHDHDR_ETH_IPX || etype == BRCMF_DHDHDR_ETH_82F3)
++	out[19] = (etype == BRCMF_DHDHDR_ETH_IPX || etype == BRCMF_DHDHDR_ETH_AARP)
+ 		  ? BRCMF_DHDHDR_OUI_BTUNNEL_B2 : 0x00;
+ 	put_unaligned_be16(etype, out + 20);
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/brcmf_cwi.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/brcmf_cwi.h
+@@ -130,7 +130,7 @@ void brcmf_cwi_rxcpl_read(const void *sl
+ #define BRCMF_DHDHDR_LLC_SSAP		0xAA
+ #define BRCMF_DHDHDR_LLC_CTRL		0x03
+ #define BRCMF_DHDHDR_ETH_IPX		0x8137
+-#define BRCMF_DHDHDR_ETH_82F3		0x82f3
++#define BRCMF_DHDHDR_ETH_AARP		0x80f3	/* AppleTalk AARP */
+ #define BRCMF_DHDHDR_OUI_BTUNNEL_B2	0xf8
+ size_t brcmf_dhdhdr_build(u8 *data, size_t len, u8 **new_data);
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -990,6 +990,15 @@ static u32 brcmf_msgbuf_flowring_create(
+ }
+ 
+ 
++/* Undo the DHDHDR subframe header brcmf_msgbuf_txflow() builds in front of a
++ * BCA frame: [DA][SA][len][LLC/SNAP][type][payload] -> [DA][SA][type][payload],
++ * i.e. the frame exactly as the stack handed it to us. */
++static void brcmf_msgbuf_dhdhdr_strip(struct sk_buff *skb)
++{
++	memmove(skb->data + BRCMF_DHDHDR_EXTRA, skb->data, 2 * ETH_ALEN);
++	skb_pull(skb, BRCMF_DHDHDR_EXTRA);
++}
++
+ static void brcmf_msgbuf_txflow(struct brcmf_msgbuf *msgbuf, u16 flowid)
+ {
+ 	struct brcmf_flowring *flow = msgbuf->flow;
+@@ -1004,6 +1013,7 @@ static void brcmf_msgbuf_txflow(struct b
+ 	u64 address;
+ 	u8 eth_hdr_save[ETH_HLEN];
+ 	u16 dma_offset;
++	u16 hdr_len;
+ 
+ 	commonring = msgbuf->flowrings[flowid];
+ 	if (!brcmf_commonring_write_available(commonring))
+@@ -1021,32 +1031,41 @@ static void brcmf_msgbuf_txflow(struct b
+ 		}
+ 		skb_orphan(skb);
+ 
+-		/* *** DHDHDR: put LLC/SNAP right in front of the TxPost data buffer ***
++		/* *** DHDHDR: the 802.3 subframe header in front of the payload ***
+ 		 *
+-		 * ROOT CAUSE FIX (2026-08-08), derived from an over-the-air capture of
+-		 * our own EAPOL M1 plus stock GPL (dhd_msgbuf.c:5755
+-		 * "Dongle requests DHD to insert LLCSNAP" ->
+-		 *  dhd_prot_insert_llcsnap(pkthdr, pkthdr - DOT11_LLC_SNAP_HDR_LEN,...)).
++		 * The dongle takes the frame body from the 22 bytes IMMEDIATELY BEFORE
++		 * the TxPost data buffer, laid out the way DHD's txpost path builds
++		 * them (impl87 dhd_msgbuf.c, "Construct SubFrame Header by inserting
++		 * LLCSNAP"):
++		 *   [DA 6][SA 6][len 2][AA AA 03 00 00 00][ethertype 2][payload]
++		 * with len = 8 + payload. For a frame sent as its own MPDU it uses only
++		 * the last 8 (LLC/SNAP + ethertype; the addresses come from the work
++		 * item); when it aggregates frames into an A-MSDU it takes all 22 as
++		 * the A-MSDU subframe header.
+ 		 *
+-		 * The TxPost data buffer is DMA-mapped at skb->data + ETH_HLEN (the
+-		 * payload). The dongle emits the 8 bytes IMMEDIATELY BEFORE that buffer
+-		 * as the 802.11 body's LLC/SNAP header - it does not synthesise one.
+-		 * Those 8 bytes are skb->data[6..13], i.e. the Ethernet SA followed by
+-		 * the ethertype, which is why every frame we sent looked like
+-		 *   da:47:32:xx:xx:af 88 8e <EAPOL>      (DSAP = 0xda -> STA drops it)
+-		 * instead of
+-		 *   aa aa 03 00 00 00 88 8e <EAPOL>
+-		 * The client therefore never answered M1 and the 4-way handshake always
+-		 * timed out (deauth reason 15).
++		 * 2026-08-08 we found the 8-byte part from an over-the-air capture -
++		 * every frame went out with [SA][ethertype] as its LLC/SNAP and clients
++		 * dropped them all - and fixed only that: SA overwritten with
++		 * AA AA 03 00 00 00, mapping from data+6. That left [headroom][DA]
++		 * where the dongle looks for DA/SA/length. mfgtest, release_airiq and
++		 * impl87 never aggregated, so nothing showed; impl69 does as soon as a
++		 * queue builds up, and the client dropped every subframe (2026-09-25,
++		 * AX200: UDP down 10 Mbit/s 0.2% loss, 50 Mbit/s 40-60%, TCP down
++		 * 7-17 Mbit/s with thousands of retransmissions, while the client's
++		 * MAC had counted ~90% of the bytes).
+ 		 *
+-		 * Fix: overwrite the 6 SA bytes with the LLC + RFC1042 SNAP prefix. The
+-		 * ethertype already sits at [12..13] exactly where it must stay, so this
+-		 * yields the 8-byte LLC/SNAP header stock builds at pkthdr+6..+13.
+-		 * The untouched original header is saved first: the CWI work item still
+-		 * needs the raw DA/SA/ethertype (they become addr1/addr3 + ethertype).
+-		 * Done before dma_map_single() so the payload mapping stays valid. */
++		 * So build the whole header as DHD does and map from its first byte:
++		 * the dongle DMA-reads it, so it must be inside the streaming mapping
++		 * or it reads stale DRAM (proven on air 2026-08-08: an all-zero
++		 * LLC/SNAP). The original Ethernet header is saved first - the work
++		 * item carries the raw DA/SA/ethertype - and
++		 * brcmf_msgbuf_dhdhdr_strip() restores the frame before it is
++		 * requeued or completed. */
+ 		dma_offset = ETH_HLEN;
++		hdr_len = ETH_HLEN;
+ 		if (msgbuf->bca_ipc && skb->len >= ETH_HLEN) {
++			u8 *hdr;
++
+ 			/* The skb shape BEFORE we touch it - counted because these are the only
+ 			 * differences between traffic that gets through (ping, UDP blast),
+ 			 * and the traffic that breaks (a TCP download). */
+@@ -1057,49 +1076,33 @@ static void brcmf_msgbuf_txflow(struct b
+ 
+ 			memcpy(eth_hdr_save, skb->data, ETH_HLEN);
+ 
+-			/* skb->data must be writable: frames coming off the bridge
+-			 * are routinely cloned, and scribbling on shared head data
+-			 * would corrupt the other users' copy.
++			/* skb->data must be writable and have 8 bytes of headroom:
++			 * frames coming off the bridge are routinely cloned, and
++			 * scribbling on shared head data would corrupt the other
++			 * users' copy.
+ 			 *
+-			 * If we cannot get a writable head we must DROP the frame.
+-			 * Sending it anyway would put [SA][ethertype] where the
+-			 * LLC/SNAP header belongs, and every client silently
+-			 * discards that (DSAP != 0xAA) - a far more confusing
+-			 * failure than a counted drop. */
+-			if (skb_cow_head(skb, 0)) {
++			 * If we cannot get that we must DROP the frame. Sent without
++			 * the header it would carry garbage where the LLC/SNAP header
++			 * belongs, and every client silently discards that - a far
++			 * more confusing failure than a counted drop. */
++			if (skb_cow_head(skb, BRCMF_DHDHDR_EXTRA)) {
+ 				msgbuf->tx_cow_fail++;
+ 				bphy_err(drvr, "skb_cow_head failed - dropping frame\n");
+ 				brcmu_pkt_buf_free_skb(skb);
+ 				continue;
+ 			}
+-			skb->data[6]  = BRCMF_DHDHDR_LLC_DSAP;	/* 0xAA */
+-			skb->data[7]  = BRCMF_DHDHDR_LLC_SSAP;	/* 0xAA */
+-			skb->data[8]  = BRCMF_DHDHDR_LLC_CTRL;	/* 0x03 */
+-			skb->data[9]  = 0x00;		/* SNAP OUI (RFC1042) */
+-			skb->data[10] = 0x00;
+-			skb->data[11] = 0x00;
+-
+-			/* The dongle DMA-reads the 8 bytes *before* the data
+-			 * buffer, so those bytes must be inside the streaming
+-			 * mapping - otherwise dma_map_single() never cleans
+-			 * them out of the CPU cache and the dongle reads stale
+-			 * DRAM. PROVEN ON AIR (2026-08-08): with the mapping
+-			 * starting at +ETH_HLEN the client received
+-			 *   00 00 00 00 00 00 00 00 <ARP payload>
+-			 * i.e. an all-zero LLC/SNAP, and dropped every frame
+-			 * ("802.3, length 36, dsap Null"). EAPOL survived only
+-			 * because its header happened to share a cache line
+-			 * with the mapped payload.
+-			 *
+-			 * Map from data[6] instead and hand the dongle
+-			 * physaddr + 8, which still points at the payload. */
+-			dma_offset = ETH_HLEN - BRCMF_DHDHDR_EXTRA;	/* 6 */
++			brcmf_dhdhdr_build(skb->data, skb->len, &hdr);
++			skb_push(skb, BRCMF_DHDHDR_EXTRA);	/* now skb->data == hdr */
++			dma_offset = 0;
++			hdr_len = ETH_HLEN + BRCMF_DHDHDR_EXTRA;	/* 22 */
+ 		}
+ 
+ 		if (brcmf_msgbuf_alloc_pktid(msgbuf->drvr->bus_if->dev,
+ 					     msgbuf->tx_pktids, skb, dma_offset,
+ 					     &physaddr, &pktid)) {
+ 			msgbuf->tx_no_pktid++;
++			if (hdr_len != ETH_HLEN)
++				brcmf_msgbuf_dhdhdr_strip(skb);
+ 			brcmf_flowring_reinsert(flow, flowid, skb);
+ 			bphy_err(drvr, "No PKTID available !!\n");
+ 			break;
+@@ -1108,6 +1111,8 @@ static void brcmf_msgbuf_txflow(struct b
+ 		if (!ret_ptr) {
+ 			brcmf_msgbuf_get_pktid(msgbuf->drvr->bus_if->dev,
+ 					       msgbuf->tx_pktids, pktid);
++			if (hdr_len != ETH_HLEN)
++				brcmf_msgbuf_dhdhdr_strip(skb);
+ 			brcmf_flowring_reinsert(flow, flowid, skb);
+ 			break;
+ 		}
+@@ -1115,26 +1120,23 @@ static void brcmf_msgbuf_txflow(struct b
+ 		msgbuf->tx_submitted++;
+ 
+ 		if (msgbuf->bca_ipc) {
+-			/* CWI64 TxPost. brcmfmac already keeps the 14B Ethernet header
+-			 * (-> eth_sada+eth_type in the WI) separate from the payload, which
+-			 * alloc_pktid DMA-mapped at skb->data+ETH_HLEN. flags=FRAME_802_3;
+-			 * prio+ifid are separate CWI fields; copy=0. DHDHDR: the dongle
+-			 * rebuilds 802.3/LLC-SNAP from eth_sada+eth_type, so no in-buffer
+-			 * SNAP is added here (stock builds it but the WI points at the
+-			 * payload only). */
++			/* CWI64 TxPost: the raw Ethernet header goes into the WI
++			 * (eth_sada + eth_type), the data address points at the
++			 * payload, behind the DHDHDR subframe header built above.
++			 * flags=FRAME_802_3; prio+ifid are separate CWI fields. */
+ 			struct brcmf_cwi_txpost p = {
+ 				.pktid		= pktid + 1,
+ 				.ifid		= brcmf_flowring_ifidx_get(flow, flowid),
+ 				.prio		= brcmf_msgbuf_cwi_tid(skb->priority &
+ 								       0x07),
+ 				.flags		= BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3,
+-				.data_buf_hlen	= skb->len - ETH_HLEN,
++				.data_buf_hlen	= skb->len - hdr_len,
+ 				/* physaddr maps from skb->data + dma_offset; the
+-				 * dongle wants the payload, i.e. skb->data + ETH_HLEN. */
++				 * dongle wants the payload, skb->data + hdr_len. */
+ 				.dma		= (u64)physaddr +
+-						  (ETH_HLEN - dma_offset),
+-				/* original DA/SA/ethertype — skb->data[6..11] now holds
+-				 * the LLC/SNAP prefix (see the DHDHDR note above). */
++						  (hdr_len - dma_offset),
++				/* original DA/SA/ethertype - skb->data now starts
++				 * with the DHDHDR subframe header (see above). */
+ 				.eth_hdr	= eth_hdr_save,
+ 			};
+ 
+@@ -1342,6 +1344,12 @@ brcmf_msgbuf_process_txstatus(struct brc
+ 	if (!skb)
+ 		return;
+ 
++	/* Give the stack its Ethernet frame back: brcmf_txfinalize() reads the
++	 * ethertype to account EAPOL frames. Every BCA frame of at least
++	 * ETH_HLEN got the 8 extra bytes in brcmf_msgbuf_txflow(). */
++	if (msgbuf->bca_ipc && skb->len >= ETH_HLEN + BRCMF_DHDHDR_EXTRA)
++		brcmf_msgbuf_dhdhdr_strip(skb);
++
+ 	set_bit(flowid, msgbuf->txstatus_done_map);
+ 	commonring = msgbuf->flowrings[flowid];
+ 	atomic_dec(&commonring->outstanding_tx);

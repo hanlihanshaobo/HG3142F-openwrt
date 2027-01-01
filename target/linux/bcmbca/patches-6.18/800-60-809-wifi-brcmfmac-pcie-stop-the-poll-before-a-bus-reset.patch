@@ -1,0 +1,54 @@
+From: mlody1212 <kudzo51@gmail.com>
+Subject: [PATCH] wifi: brcmfmac: pcie: stop the poll before a bus reset
+
+With txcpl_stall_reset set, the firmware restart that 806 asked for on
+4 Dec 2026 took the whole router down twice: while the firmware was being
+loaded again, poll_work read the mailbox interrupt register and the read
+ended in a synchronous external abort (brcmf_pcie_poll_work+0xa4).
+
+brcmf_pcie_reset() left devinfo->state UP, so the poll timer kept
+queueing poll_work, which returns at once only when the state is not UP.
+brcmf_pcie_release_irq() cancels poll_work, but the timer can queue it
+again. The reset now starts as brcmf_pcie_remove() does: it stops the
+console timer, sets the state DOWN, cancels the poll timer and then
+poll_work, whose rearm stops at the DOWN state, and the hwa_rx_en work.
+It runs from the bus reset work, so unlike the remove it does not cancel
+that work, and it never waits for itself. An iovar already waiting for
+its answer when the poll stops gets none and times out after 2 s (the
+dfs_status read of the DFS work did so in the test); brcmf_detach()
+takes the bus down first, so the later ones fail at once.
+brcmf_pcie_setup() sets the state UP again and starts the console timer
+once the firmware is up.
+
+Tested on #1 on 11 Dec 2026, 5 GHz AP on channel 132, broadcasts from the
+LAN: one reset through the debugfs file and two through the trap
+(txcpl_stall_reset=1, txcpl_hold_test=2). Each time the firmware came
+back and the AP started again by itself; no abort or panic, the uptime
+went on, and the serial console showed none either on the last one.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -2777,6 +2777,21 @@ static int brcmf_pcie_reset(struct devic
+ 	struct brcmf_fw_request *fwreq;
+ 	int err;
+ 
++	/* Stop all that reads the device before it is reset, in the order of
++	 * brcmf_pcie_remove(). Left UP, the poll timer kept queueing
++	 * poll_work, whose read of the mailbox interrupt register during the
++	 * reset ended in a synchronous external abort. This runs from the bus
++	 * reset work, never from poll_work. Nothing below waits for the poll:
++	 * brcmf_detach() takes the bus down first, and the iovars fail at once
++	 * from then on. brcmf_pcie_setup() sets the state UP again and starts
++	 * the console timer.
++	 */
++	brcmf_pcie_fwcon_timer(devinfo, false);
++	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
++	hrtimer_cancel(&devinfo->poll_timer);
++	cancel_delayed_work_sync(&devinfo->poll_work);
++	cancel_delayed_work_sync(&devinfo->hwa_rxen_work);
++
+ 	brcmf_pcie_intr_disable(devinfo);
+ 
+ 	brcmf_pcie_bus_console_read(devinfo, true);

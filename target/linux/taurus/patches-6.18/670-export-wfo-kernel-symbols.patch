@@ -1,0 +1,43 @@
+From: TYFCA1 port <tyfca1@localhost>
+Subject: [PATCH] rtl9617c: export idle_cpu() and skb_attempt_defer_free() for WFO
+
+The out-of-tree rtl9617c-wfo.ko from the rtl9617c feed (the Packet Engine
+Wi-Fi offload accelerator that the vendor also ships as wfo_virt.ko on this
+board) calls two core helpers:
+
+  * idle_cpu()                - to pick the CPU that batches 160 MHz TX
+  * skb_attempt_defer_free()  - to hand an skb back to the CPU that
+                                allocated it
+
+Neither symbol is exported in 6.18, so modpost refuses to link the module:
+
+  ERROR: modpost: "idle_cpu" [rtl9617c-wfo.ko] undefined!
+  ERROR: modpost: "skb_attempt_defer_free" [rtl9617c-wfo.ko] undefined!
+
+The module is GPL licensed, so export idle_cpu() as GPL-only. The skb helper
+is a plain core facility, export it unconditionally like the rest of
+skbuff.c.
+
+Signed-off-by: TYFCA1 port <tyfca1@localhost>
+---
+--- a/kernel/sched/syscalls.c
++++ b/kernel/sched/syscalls.c
+@@ -203,7 +203,8 @@ int idle_cpu(int cpu)
+ 		return 0;
+ 
+ 	return 1;
+ }
++EXPORT_SYMBOL_GPL(idle_cpu);
+ 
+ /**
+  * available_idle_cpu - is a given CPU idle for enqueuing work.
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -7365,6 +7365,7 @@ void skb_attempt_defer_free(struct sk_buff *skb)
+ 	if (unlikely(kick))
+ 		kick_defer_list_purge(cpu);
+ }
++EXPORT_SYMBOL(skb_attempt_defer_free);
+ 
+ static void skb_splice_csum_page(struct sk_buff *skb, struct page *page,
+ 				 size_t offset, size_t len,

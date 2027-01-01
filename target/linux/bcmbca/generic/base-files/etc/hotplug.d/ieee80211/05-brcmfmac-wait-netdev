@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 mlody1212 <kudzo51@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Hold wifi setup until every brcmfmac radio has registered both its wiphy and
+# primary netdev, preventing a dual-radio netifd race where the second radio
+# tries interface_create (-52) before its primary netdev exists.
+
+[ "$ACTION" = "add" ] || exit 0
+[ -d /sys/bus/pci/drivers/brcmfmac ] || exit 0
+
+brcmfmac_complete() {
+	local dev
+
+	for dev in /sys/bus/pci/drivers/brcmfmac/*:*; do
+		[ -d "$dev" ] || continue
+		[ -n "$(ls "$dev/ieee80211" 2>/dev/null)" ] || return 1
+		[ -n "$(ls "$dev/net" 2>/dev/null)" ] || return 1
+	done
+	return 0
+}
+
+waited=0
+until brcmfmac_complete; do
+	if [ $waited -ge 30 ]; then
+		logger -t brcmfmac-wait "radio still without phy/netdev after 30 s"
+		break
+	fi
+	sleep 1
+	waited=$((waited + 1))
+done
+[ $waited -gt 0 ] && logger -t brcmfmac-wait "waited ${waited} s for all radios before wifi setup"

@@ -1,0 +1,160 @@
+From: mlody1212 <kudzo51@gmail.com>
+Date: Sun, 27 Sep 2026 21:20:00 +0200
+Subject: [PATCH] wifi: brcmfmac: vendor IEs in the vndr_ie_ver 2 layout
+
+The BCM43684's 17.10 firmware answers "vndr_ie_ver" with 2: each entry
+of the "vndr_ie" iovar is a vndr_ie_info_v2_t, with a station address
+between pktflag and the IE (Broadcom's DHD asks for the version and
+builds the entry to match, wl_cfg_vndr_ie()). The driver always sent the
+version 1 layout, so the firmware read the IE six bytes too far: an
+"add" came back BCME_BUFTOOSHORT or went in garbled, a "del" came back
+BCME_NOTFOUND. No vendor IE ever reached a frame. It showed with WPS:
+hostapd's WPS IE was missing from beacons, probe and association
+responses ("vndr ie set error : -52", "Set Beacon IE Failed" at every AP
+start). The same applies to MBO, vendor_elements and scan IEs.
+
+Ask for vndr_ie_ver when the features are probed and, for version 2,
+put an all-zero station address (every station, as in DHD) before the
+IE. Checked by hand on the router: the version 1 entry fails, the
+version 2 "add" and "del" succeed, a second "del" is BCME_NOTFOUND.
+
+Also forget the saved IEs when the iovar fails. The driver used to keep
+them anyway, so the next update began with deleting IEs the firmware
+never took, failed on that and never recovered. A failure while only
+deleting (stop_ap clears the IEs, which the BCA firmware has already
+dropped with the BSS) is logged at debug level, not as an error.
+
+Signed-off-by: mlody1212 <kudzo51@gmail.com>
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -5221,17 +5221,28 @@ next:
+ }
+ 
+ static u32
+-brcmf_vndr_ie(u8 *iebuf, s32 pktflag, u8 *ie_ptr, u32 ie_len, s8 *add_del_cmd)
++brcmf_vndr_ie(u8 *iebuf, s32 pktflag, u8 *ie_ptr, u32 ie_len, s8 *add_del_cmd,
++	      bool v2)
+ {
++	u32 hdr_size = VNDR_IE_HDR_SIZE;
++
+ 	strscpy(iebuf, add_del_cmd, VNDR_IE_CMD_LEN);
+ 
+ 	put_unaligned_le32(1, &iebuf[VNDR_IE_COUNT_OFFSET]);
+ 
+ 	put_unaligned_le32(pktflag, &iebuf[VNDR_IE_PKTFLAG_OFFSET]);
+ 
+-	memcpy(&iebuf[VNDR_IE_VSIE_OFFSET], ie_ptr, ie_len);
++	/* vndr_ie_info_v2_t: a station address between pktflag and the IE,
++	 * all zeroes for an IE that goes to every station
++	 */
++	if (v2) {
++		eth_zero_addr(&iebuf[VNDR_IE_VSIE_OFFSET]);
++		hdr_size += ETH_ALEN;
++	}
++
++	memcpy(&iebuf[hdr_size], ie_ptr, ie_len);
+ 
+-	return ie_len + VNDR_IE_HDR_SIZE;
++	return ie_len + hdr_size;
+ }
+ 
+ s32 brcmf_vif_set_mgmt_ie(struct brcmf_cfg80211_vif *vif, s32 pktflag,
+@@ -5255,12 +5266,14 @@ s32 brcmf_vif_set_mgmt_ie(struct brcmf_c
+ 	s32 i;
+ 	u8 *ptr;
+ 	int remained_buf_len;
++	bool v2;
+ 
+ 	if (!vif)
+ 		return -ENODEV;
+ 	ifp = vif->ifp;
+ 	drvr = ifp->drvr;
+ 	saved_ie = &vif->saved_ie;
++	v2 = brcmf_feat_is_enabled(ifp, BRCMF_FEAT_VNDR_IE_V2);
+ 
+ 	brcmf_dbg(TRACE, "bsscfgidx %d, pktflag : 0x%02X\n", ifp->bsscfgidx,
+ 		  pktflag);
+@@ -5341,7 +5354,7 @@ s32 brcmf_vif_set_mgmt_ie(struct brcmf_c
+ 			del_add_ie_buf_len = brcmf_vndr_ie(curr_ie_buf, pktflag,
+ 							   vndrie_info->ie_ptr,
+ 							   vndrie_info->ie_len,
+-							   "del");
++							   "del", v2);
+ 			curr_ie_buf += del_add_ie_buf_len;
+ 			total_ie_buf_len += del_add_ie_buf_len;
+ 		}
+@@ -5376,7 +5389,7 @@ s32 brcmf_vif_set_mgmt_ie(struct brcmf_c
+ 			del_add_ie_buf_len = brcmf_vndr_ie(curr_ie_buf, pktflag,
+ 							   vndrie_info->ie_ptr,
+ 							   vndrie_info->ie_len,
+-							   "add");
++							   "add", v2);
+ 
+ 			/* save the parsed IE in wl struct */
+ 			memcpy(ptr + (*mgmt_ie_len), vndrie_info->ie_ptr,
+@@ -5390,8 +5403,20 @@ s32 brcmf_vif_set_mgmt_ie(struct brcmf_c
+ 	if (total_ie_buf_len) {
+ 		err  = brcmf_fil_bsscfg_data_set(ifp, "vndr_ie", iovar_ie_buf,
+ 						 total_ie_buf_len);
+-		if (err)
+-			bphy_err(drvr, "vndr ie set error : %d\n", err);
++		if (err) {
++			/* Clearing the IEs of a BSS that has just stopped fails:
++			 * the BCA firmware has dropped them itself already.
++			 */
++			if (vndr_ie_len)
++				bphy_err(drvr, "vndr ie set error : %d\n", err);
++			else
++				brcmf_dbg(TRACE, "vndr ie clear: %d\n", err);
++			/* The firmware stops at the entry it refuses. Do not
++			 * remember IEs it may not hold, or every later update
++			 * fails on deleting them (BCME_NOTFOUND).
++			 */
++			*mgmt_ie_len = 0;
++		}
+ 	}
+ 
+ exit:
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.c
+@@ -291,7 +291,7 @@ void brcmf_feat_attach(struct brcmf_pub
+ 	struct brcmf_if *ifp = brcmf_get_ifp(drvr, 0);
+ 	struct brcmf_pno_macaddr_le pfn_mac;
+ 	struct brcmf_gscan_config gscan_cfg;
+-	u32 wowl_cap;
++	u32 wowl_cap, vndr_ie_ver;
+ 	s32 err;
+ 
+ 	brcmf_feat_firmware_capabilities(ifp);
+@@ -359,6 +359,10 @@ void brcmf_feat_attach(struct brcmf_pub
+ 	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_FWSUP, "sup_wpa");
+ 	brcmf_feat_iovar_int_get(ifp, BRCMF_FEAT_SCAN_V2, "scan_ver");
+ 
++	err = brcmf_fil_iovar_int_get(ifp, "vndr_ie_ver", &vndr_ie_ver);
++	if (!err && vndr_ie_ver == 2)
++		ifp->drvr->feat_flags |= BIT(BRCMF_FEAT_VNDR_IE_V2);
++
+ 	brcmf_feat_wlc_version_overrides(drvr);
+ 	brcmf_feat_firmware_overrides(drvr);
+ 
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/feature.h
+@@ -32,6 +32,7 @@
+  * DUMP_OBSS: Firmware has capable to dump obss info to support ACS
+  * SCAN_V2: Version 2 scan params
+  * SAE_EXT: SAE authentication handled by user-space supplicant
++ * VNDR_IE_V2: vndr_ie entries carry a station address (vndr_ie_ver 2)
+  */
+ #define BRCMF_FEAT_LIST \
+ 	BRCMF_FEAT_DEF(MBSS) \
+@@ -59,7 +60,8 @@
+ 	BRCMF_FEAT_DEF(SCAN_V2) \
+ 	BRCMF_FEAT_DEF(PMKID_V2) \
+ 	BRCMF_FEAT_DEF(PMKID_V3) \
+-	BRCMF_FEAT_DEF(SAE_EXT)
++	BRCMF_FEAT_DEF(SAE_EXT) \
++	BRCMF_FEAT_DEF(VNDR_IE_V2)
+ 
+ /*
+  * Quirks:

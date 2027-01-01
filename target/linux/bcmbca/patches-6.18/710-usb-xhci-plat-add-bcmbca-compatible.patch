@@ -1,0 +1,19 @@
+From: FiberHome HG5382A3 Porting Contributors
+Subject: [PATCH] usb: host: xhci-plat: add brcm,bcmbca-xhci compatible
+
+BCM6856 / BCMBCA device trees declare the integrated xHCI host controller
+with compatible "brcm,bcmbca-xhci". Bind it to the existing Broadcom xHCI
+platform quirks structure (xhci_plat_brcm).
+
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -148,6 +148,9 @@ static const struct of_device_id usb_xhci_of_match[] = {
+ 	}, {
+ 		.compatible = "brcm,bcm7445-xhci",
+ 		.data = &xhci_plat_brcm,
++	}, {
++		.compatible = "brcm,bcmbca-xhci",
++		.data = &xhci_plat_brcm,
+ 	},
+ 	{},
+ };
