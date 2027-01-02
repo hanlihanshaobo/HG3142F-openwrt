@@ -12,9 +12,13 @@
 | 烽火 HG5382A3 | BCM68560 / `generic` | `fiberhome-hg5382a3.config` | `bcm6856-fiberhome-hg5382a3` |
 | 索尼 NSD-G3000T | BCM68580 / `generic` | `sony-g3000t.config` | `bcm6858-sony-g3000t` |
 
-**HG3142F 仅提供内置 initramfs 的独立 FIT。** 原厂 U-Boot 负责加载，Linux 禁用 NAND。
-禁止覆盖 bootfs 或用 `sysupgrade` 刷入。管理地址 `192.168.1.1`，用户 `root`，在串口运行
-`cat /tmp/hg618-password` 查看本次启动的密码。配置随重启重置。上游 ARM64 刷机说明不适用。
+**HG3142F 仅提供内置 initramfs 的独立 FIT。** [Actions #120](https://github.com/hanlihanshaobo/HG3142F-openwrt/actions/runs/53224654415)
+已在实机上通过串口内存启动、UBIFS 文件引导、普通重启和断电冷启动。
+[查看实测与限制](target/linux/bcmbca/README.hg3142f.md#ci-120)：仅 CPU0 在线，支持单个已协商千兆的 GPHY。
+
+原厂 U-Boot 负责加载 FIT，Linux 6.18 禁用 NAND。禁止覆盖 bootfs 或用 `sysupgrade` 刷入。
+管理地址 `192.168.1.1`，用户 `root`，在串口运行 `cat /tmp/hg618-password` 查看本次启动的密码。
+即使 FIT 存在 Flash 上，配置和密码仍会随重启重置。上游 ARM64 刷机说明不适用。
 
 ### 构建
 
