@@ -7,11 +7,8 @@
 # the 'image' partition (e.g. HG5382A3 164M -> 253M or larger NAND upgrades).
 
 do_ensure_ubi_rootfs_data() {
-	# Automatic provisioning is specific to the three upstream layouts.
-	case "$(board_name)" in
-	tianyi,tewa-1108v|ty,tewa-1108v|fiberhome,hg5382a3|fh,hg5382a3|sony,nsd-g3000t) ;;
-	*) return 0 ;;
-	esac
+	# The HG3142F has a different OEM dual-slot layout.
+	[ "$(board_name)" != "fiberhome,hg3142f" ] || return 0
 	[ -d /sys/class/ubi/ubi0 ] || return 0
 	[ -x /usr/sbin/ubimkvol ] || return 0
 

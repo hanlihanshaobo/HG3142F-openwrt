@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+[ "$(board_name)" = "fiberhome,hg3142f" ] || exit 0
+
+# No WAN on this recovery image. Keep the management link from replacing
+# a connected PC's Internet gateway or DNS servers.
+uci -q batch <<'EOF'
+	del_list dhcp.lan.dhcp_option='3'
+	del_list dhcp.lan.dhcp_option='6'
+	add_list dhcp.lan.dhcp_option='3'
+	add_list dhcp.lan.dhcp_option='6'
+	set dhcp.lan.ra='disabled'
+	set dhcp.lan.dhcpv6='disabled'
+EOF
+
+# Provision the volatile root account before netifd starts.
+if grep -q '^root::' /etc/shadow; then
+	key="$(hexdump -n 16 -v -e '1/1 "%02x"' /dev/urandom)"
+	if [ "${#key}" = 32 ] && printf '%s\n%s\n' "$key" "$key" | passwd root; then
+		(umask 077; printf '%s\n' "$key" >/tmp/hg618-password)
+		echo 'HG3142F: read /tmp/hg618-password on the serial console' >/dev/console
+	else
+		passwd -l root
+		uci set network.lan.auto='0'
+		exit 1
+	fi
+fi
+exit 0

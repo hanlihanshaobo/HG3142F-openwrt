@@ -3,7 +3,8 @@
 
 # bcm685xx-immortalwrt — Broadcom BCM685xx Mainline Linux 6.18 ImmortalWrt Tree
 
-> 本文仅适用于 `bcmbca/generic`（ARM64）。[HG3142F 单独使用 ARMv7 和独立 FIT](target/linux/bcmbca/README.hg3142f.md)。
+> [烽火 HG3142F（BCM68552）](target/linux/bcmbca/README.hg3142f.md) 使用 `configs/fiberhome-hg3142f.config`，
+> 输出到 `bin/targets/bcmbca/armv7/`，只支持独立 `initramfs-recovery.itb`。以下 ARM64 的存储及升级说明不适用。
 
 Pure-source ImmortalWrt buildroot tree targeting **Broadcom BCM685xx**
 (`target/linux/bcmbca`, ARM64 Brahma-B53, Linux 6.18+):

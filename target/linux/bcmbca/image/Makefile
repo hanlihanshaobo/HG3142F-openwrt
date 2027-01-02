@@ -3,8 +3,34 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/image.mk
 
 ifeq ($(SUBTARGET),armv7)
-include armv7.mk
-else
+
+# The original BCM68552 bootfs also contains ATF and U-Boot. Only boot an
+# independent FIT with the OEM bootloader's configuration and node names.
+define Device/Default
+  PROFILES = $$(DEVICE_NAME)
+  KERNEL_NAME := zImage
+  KERNEL := kernel-bin
+  KERNEL_LOADADDR := 0x01000000
+  KERNEL_ENTRY := 0x01000000
+  DEVICE_DTS_DIR := ../dts
+  DEVICE_DTS_CONFIG := conf@1
+  DEVICE_DTS_DELIMITER := @
+  KERNEL_INITRAMFS_SUFFIX := -recovery.itb
+  KERNEL_INITRAMFS = kernel-bin | \
+	      fit none $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb | check-size 15360k
+  IMAGES :=
+endef
+
+define Device/fiberhome_hg3142f
+  DEVICE_VENDOR := FiberHome
+  DEVICE_MODEL := HG3142F
+  SUPPORTED_DEVICES := fiberhome,hg3142f
+  DEVICE_DTS := bcm6855-fiberhome-hg3142f
+  DEVICE_PACKAGES := ethtool
+endef
+TARGET_DEVICES += fiberhome_hg3142f
+
+else ifeq ($(SUBTARGET),generic)
 
 define Device/Default
   PROFILES = $$(DEVICE_NAME)
@@ -59,7 +85,6 @@ define Device/sony_nsd_g3000t
 endef
 TARGET_DEVICES += sony_nsd_g3000t
 
-include boards.mk
 endif
 
 # Pre-compress static LuCI assets (>1 KiB) directly into read-only squashfs

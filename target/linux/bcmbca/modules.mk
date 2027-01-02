@@ -1,17 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Target-specific kernel module packages for Broadcom BCMBCA
-
-define KernelPackage/bcm6855-cfe2
-  SUBMENU:=Network Devices
-  TITLE:=BCM6855 CFE2 single-port Ethernet and read-only FIFO diagnostics
-  DEPENDS:=@TARGET_bcmbca_armv7
-  KCONFIG:=CONFIG_BCM6855_CFE2
-  FILES:=$(LINUX_DIR)/drivers/net/ethernet/broadcom/bcm6855_cfe2/bcm6855_cfe2.ko \
-         $(LINUX_DIR)/drivers/net/ethernet/broadcom/bcm6855_cfe2/bcm6855_cfe2_probe.ko
-endef
-
-$(eval $(call KernelPackage,bcm6855-cfe2))
+# Target-specific kernel module packages for Broadcom BCMBCA (ARM64)
 
 define KernelPackage/brcmfmac-bcm43684
   SUBMENU:=Wireless Drivers

@@ -7,18 +7,25 @@
  */
 #include <linux/crc32.h>
 #include <linux/etherdevice.h>
+#include <linux/ethtool.h>
 #include <linux/hrtimer.h>
 #include <linux/io.h>
-#include <linux/ioport.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_net.h>
+#include <linux/platform_device.h>
+#include <linux/workqueue.h>
 
-#include "bcm6855_cfe2.h"
-
-#define SRAM CFE2_SRAM
-#define RNR CFE2_RNR
+#define CFE2_BASE 0x82000000
+#define CFE2_SIZE 0x008ac000
+#define CFE2_CRC 0x350fd58d
+#define SRAM 0x700000
+#define RNR 0x800000
 #define SBPM 0x8a1000
 #define MAC(p) (0x8a8000 + (p) * 0x1000)
+#define MAC_IDLE 0x018000d8
+#define MAC_LINK_1000_FULL 0x3a
+#define NUM_MACS 4
 #define RX(i) (SRAM + 0x800 + (i) * 16)
 #define TX (SRAM + 0x50)
 #define DEST (SRAM + 0xdc)
@@ -30,16 +37,15 @@
 #define TICK_NS 500000
 
 struct hg {
+	struct net_device *dev;
 	void __iomem *io;
 	struct napi_struct napi;
 	struct hrtimer tick;
+	struct delayed_work link_work;
 	spinlock_t lock; /* SBPM has one command/reply channel for the CPU */
-	u32 saved_cmd;
 	u8 port, next, submitted;
-	bool failed;
+	bool active, failed;
 };
-
-static struct net_device *lan;
 
 static int identify(struct hg *h)
 {
@@ -48,7 +54,7 @@ static int identify(struct hg *h)
 		{0x40, 0x140}, {0x44, 0x800}, {0x80, 0xb4}, {0xa0, 0x50}, {0xa4, 0xdc}
 	};
 	void __iomem *io = h->io;
-	u32 i, crc = ~0U, linked = 0;
+	u32 i, crc = ~0U;
 
 	for (i = 0; i < ARRAY_SIZE(ctx); i++)
 		if (ioread32be(io + SRAM + 0x18000 + ctx[i].off) != ctx[i].value)
@@ -61,21 +67,9 @@ static int identify(struct hg *h)
 	if ((crc ^ ~0U) != CFE2_CRC || readl(io + RNR) != 0x0101f301 ||
 	    readl(io + RNR + 0x44) != 0x820 || readl(io + 0x880004) != 0x1fbf)
 		return -ENODEV;
-	for (i = 0; i < 4; i++) {
-		if (readl(io + MAC(i) + 8) != 0x018000d8)
+	for (i = 0; i < NUM_MACS; i++)
+		if (readl(io + MAC(i) + 8) != MAC_IDLE)
 			return -EBUSY;
-		if (readl(io + MAC(i) + 0x44) & BIT(5)) {
-			linked++;
-			h->port = i;
-		}
-	}
-	if (linked != 1 || readl(io + MAC(h->port) + 0x44) != 0x3a ||
-	    readl(io + 0x89803c + 0x400 * h->port) != 3 ||
-	    readl(io + 0x898004 + 0x400 * h->port) != h->port * 0x101 ||
-	    (ioread32be(io + TX + 4) & 0x3fff))
-		return -EBUSY;
-	h->saved_cmd = readl(io + MAC(h->port) + 8);
-	h->submitted = readb(io + DONE(h->port));
 	return 0;
 }
 
@@ -98,7 +92,7 @@ static int sbpm(struct hg *h, u32 off, u32 request, u32 *reply)
 		}
 		cpu_relax();
 	}
-	netdev_err(lan, "SBPM cmd=%x req=%08x reply=%08x\n", off, request, v);
+	netdev_err(h->dev, "SBPM cmd=%x req=%08x reply=%08x\n", off, request, v);
 	return -EIO;
 }
 
@@ -106,10 +100,11 @@ static int sbpm(struct hg *h, u32 off, u32 request, u32 *reply)
 static void fault(struct hg *h)
 {
 	WRITE_ONCE(h->failed, true);
-	writel(h->saved_cmd, h->io + MAC(h->port) + 8);
-	netif_stop_queue(lan);
-	netif_carrier_off(lan);
-	netdev_err(lan, "datapath stopped at RX slot %u\n", h->next);
+	h->active = false;
+	writel(MAC_IDLE, h->io + MAC(h->port) + 8);
+	netif_stop_queue(h->dev);
+	netif_carrier_off(h->dev);
+	netdev_err(h->dev, "datapath stopped at RX slot %u\n", h->next);
 }
 
 static int copy_rx(struct hg *h, unsigned int bn, u8 *out, int len)
@@ -166,7 +161,7 @@ static int rx_one(struct hg *h, struct sk_buff **result)
 	len = (b >> 2) & 0x3fff;
 	if ((a & 0xc0000000) != BIT(31) || bn >= NBUF || (b & BIT(16)) ||
 	    !(c & BIT(31)) || ((c >> 25) & 31) != h->port || (c & 0x1fc0)) {
-		netdev_err(lan, "unexpected PD %08x %08x %08x\n", a, b, c);
+		netdev_err(h->dev, "unexpected PD %08x %08x %08x\n", a, b, c);
 		return -EINVAL;
 	}
 	if (len >= ETH_HLEN && len <= MAX_FRAME)
@@ -198,6 +193,7 @@ static bool tx_ready(struct hg *h)
 static int poll_rx(struct napi_struct *napi, int budget)
 {
 	struct hg *h = container_of(napi, struct hg, napi);
+	struct net_device *lan = h->dev;
 	int count;
 
 	for (count = 0; count < budget; count++) {
@@ -205,22 +201,21 @@ static int poll_rx(struct napi_struct *napi, int budget)
 		int rc;
 
 		spin_lock(&h->lock);
-		if (!h->failed && netif_queue_stopped(lan) && tx_ready(h))
+		if (h->active && netif_queue_stopped(lan) && tx_ready(h))
 			netif_wake_queue(lan);
-		rc = h->failed ? 0 : rx_one(h, &skb);
+		rc = h->active ? rx_one(h, &skb) : 0;
 		if (rc < 0) {
-			lan->stats.rx_errors++;
+			DEV_STATS_INC(lan, rx_errors);
 			fault(h);
 		}
 		spin_unlock(&h->lock);
 		if (rc <= 0)
 			break;
 		if (!skb) {
-			lan->stats.rx_dropped++;
+			DEV_STATS_INC(lan, rx_dropped);
 			continue;
 		}
-		lan->stats.rx_packets++;
-		lan->stats.rx_bytes += skb->len;
+		dev_sw_netstats_rx_add(lan, skb->len);
 		skb->protocol = eth_type_trans(skb, lan);
 		napi_gro_receive(napi, skb);
 	}
@@ -281,48 +276,108 @@ static netdev_tx_t transmit(struct sk_buff *skb, struct net_device *dev)
 
 	if (skb->len > MAX_FRAME || skb_linearize(skb)) {
 		dev_kfree_skb_any(skb);
-		dev->stats.tx_dropped++;
+		DEV_STATS_INC(dev, tx_dropped);
 		return NETDEV_TX_OK;
 	}
 	if (skb_put_padto(skb, ETH_ZLEN)) {
-		dev->stats.tx_dropped++;
+		DEV_STATS_INC(dev, tx_dropped);
 		return NETDEV_TX_OK;
 	}
 	spin_lock_bh(&h->lock);
-	if (h->failed || !tx_ready(h)) {
+	if (!h->active || !tx_ready(h)) {
 		netif_stop_queue(dev);
 		spin_unlock_bh(&h->lock);
 		return NETDEV_TX_BUSY;
 	}
 	if (send_frame(h, skb->data, skb->len)) {
-		dev->stats.tx_errors++;
+		DEV_STATS_INC(dev, tx_errors);
 		fault(h);
 	} else {
-		dev->stats.tx_packets++;
-		dev->stats.tx_bytes += skb->len;
+		dev_sw_netstats_tx_add(dev, 1, skb->len);
 	}
 	spin_unlock_bh(&h->lock);
 	dev_consume_skb_any(skb);
 	return NETDEV_TX_OK;
 }
 
+/* One shared FIFO: bind once, never redirect queued traffic to another MAC. */
+static int linked_port(struct hg *h)
+{
+	int i, port = -1;
+
+	for (i = 0; i < NUM_MACS; i++) {
+		u32 mode = readl(h->io + MAC(i) + 0x44);
+
+		if (!(mode & BIT(5)))
+			continue;
+		if (port >= 0 || mode != MAC_LINK_1000_FULL)
+			return -1;
+		port = i;
+	}
+	if (port < 0 || (h->port != NUM_MACS && h->port != port) ||
+	    readl(h->io + 0x89803c + 0x400 * port) != 3 ||
+	    readl(h->io + 0x898004 + 0x400 * port) != port * 0x101)
+		return -1;
+	return port;
+}
+
+static void check_link(struct work_struct *work)
+{
+	struct hg *h = container_of(to_delayed_work(work), struct hg, link_work);
+	struct net_device *dev = h->dev;
+	void __iomem *cmd;
+	int port;
+
+	spin_lock_bh(&h->lock);
+	if (h->failed)
+		goto out;
+	port = linked_port(h);
+	if (h->active) {
+		if (port >= 0)
+			goto again;
+		h->active = false;
+		netif_stop_queue(dev);
+		netif_carrier_off(dev);
+		writel(MAC_IDLE, h->io + MAC(h->port) + 8);
+		hrtimer_cancel(&h->tick);
+		netdev_info(dev, "MAC%u link down or ambiguous\n", h->port);
+		goto again;
+	}
+	if (port < 0 || (ioread32be(h->io + TX + 4) & 0x3fff))
+		goto again;
+	cmd = h->io + MAC(port) + 8;
+	if (readl(cmd) != MAC_IDLE)
+		goto again;
+	if (h->port == NUM_MACS) {
+		h->port = port;
+		h->submitted = readb(h->io + DONE(port));
+	}
+	writel(MAC_IDLE | 3, cmd);
+	if (readl(cmd) != (MAC_IDLE | 3)) {
+		fault(h);
+		goto out;
+	}
+	h->active = true;
+	netif_carrier_on(dev);
+	netif_wake_queue(dev);
+	hrtimer_start(&h->tick, ns_to_ktime(TICK_NS), HRTIMER_MODE_REL);
+	netdev_info(dev, "BCM6855 CFE2 MAC%u 1000/full egress=%u\n",
+		    h->port, h->submitted);
+again:
+	schedule_delayed_work(&h->link_work, HZ);
+out:
+	spin_unlock_bh(&h->lock);
+}
+
 static int start(struct net_device *dev)
 {
 	struct hg *h = netdev_priv(dev);
-	void __iomem *cmd = h->io + MAC(h->port) + 8;
 
-	if (h->failed || readl(cmd) != h->saved_cmd ||
-	    readl(cmd + 0x3c) != 0x3a)
-		return -ENODEV;
-	writel(h->saved_cmd | 3, cmd);
-	if (readl(cmd) != (h->saved_cmd | 3)) {
-		writel(h->saved_cmd, cmd);
+	if (h->failed)
 		return -EIO;
-	}
 	napi_enable(&h->napi);
-	netif_carrier_on(dev);
-	netif_start_queue(dev);
-	hrtimer_start(&h->tick, ns_to_ktime(TICK_NS), HRTIMER_MODE_REL);
+	netif_stop_queue(dev);
+	schedule_delayed_work(&h->link_work, 0);
 	return 0;
 }
 
@@ -330,11 +385,15 @@ static int stop(struct net_device *dev)
 {
 	struct hg *h = netdev_priv(dev);
 
+	cancel_delayed_work_sync(&h->link_work);
 	hrtimer_cancel(&h->tick);
 	napi_disable(&h->napi);
 	netif_tx_disable(dev);
 	netif_carrier_off(dev);
-	writel(h->saved_cmd, h->io + MAC(h->port) + 8);
+	if (h->active) {
+		writel(MAC_IDLE, h->io + MAC(h->port) + 8);
+		h->active = false;
+	}
 	return 0;
 }
 
@@ -342,68 +401,137 @@ static const struct net_device_ops ops = {
 	.ndo_open = start,
 	.ndo_stop = stop,
 	.ndo_start_xmit = transmit,
+	.ndo_get_stats64 = dev_get_tstats64,
 	.ndo_set_mac_address = eth_mac_addr,
 	.ndo_validate_addr = eth_validate_addr,
 };
 
-static int __init hg_init(void)
+static void cfe2_get_drvinfo(struct net_device *dev, struct ethtool_drvinfo *info)
 {
+	strscpy(info->driver, KBUILD_MODNAME, sizeof(info->driver));
+	strscpy(info->bus_info, dev_name(dev->dev.parent), sizeof(info->bus_info));
+	snprintf(info->fw_version, sizeof(info->fw_version), "CFE2 %08x", CFE2_CRC);
+}
+
+static int cfe2_get_link_ksettings(struct net_device *dev,
+				   struct ethtool_link_ksettings *cmd)
+{
+	bool up = netif_carrier_ok(dev);
+
+	ethtool_link_ksettings_add_link_mode(cmd, supported, TP);
+	ethtool_link_ksettings_add_link_mode(cmd, supported, 1000baseT_Full);
+	ethtool_link_ksettings_add_link_mode(cmd, supported, Autoneg);
+	cmd->base.port = PORT_TP;
+	cmd->base.autoneg = AUTONEG_ENABLE;
+	cmd->base.speed = up ? SPEED_1000 : SPEED_UNKNOWN;
+	cmd->base.duplex = up ? DUPLEX_FULL : DUPLEX_UNKNOWN;
+	return 0;
+}
+
+static const char cfe2_stats[][ETH_GSTRING_LEN] = {
+	"mac_port", "mac_rx_packets", "mac_rx_bytes", "mac_rx_broadcast",
+	"mac_rx_fcs_errors", "rx_fifo_slot", "tx_pending", "datapath_failed",
+};
+
+static int cfe2_get_sset_count(struct net_device *dev, int sset)
+{
+	if (sset != ETH_SS_STATS)
+		return -EOPNOTSUPP;
+	return ARRAY_SIZE(cfe2_stats);
+}
+
+static void cfe2_get_strings(struct net_device *dev, u32 sset, u8 *data)
+{
+	if (sset == ETH_SS_STATS)
+		memcpy(data, cfe2_stats, sizeof(cfe2_stats));
+}
+
+static void cfe2_get_stats(struct net_device *dev, struct ethtool_stats *stats,
+			   u64 *data)
+{
+	struct hg *h = netdev_priv(dev);
+
+	memset(data, 0, sizeof(*data) * ARRAY_SIZE(cfe2_stats));
+	spin_lock_bh(&h->lock);
+	data[0] = h->port;
+	if (h->port < NUM_MACS) {
+		void __iomem *mac = h->io + MAC(h->port);
+
+		data[1] = readl(mac + 0x450);
+		data[2] = readl(mac + 0x458);
+		data[3] = readl(mac + 0x468);
+		data[4] = readl(mac + 0x470);
+		data[6] = (u8)(h->submitted - readb(h->io + DONE(h->port)));
+	}
+	data[5] = h->next;
+	data[7] = h->failed;
+	spin_unlock_bh(&h->lock);
+}
+
+static const struct ethtool_ops cfe2_ethtool_ops = {
+	.get_drvinfo = cfe2_get_drvinfo,
+	.get_link = ethtool_op_get_link,
+	.get_link_ksettings = cfe2_get_link_ksettings,
+	.get_sset_count = cfe2_get_sset_count,
+	.get_strings = cfe2_get_strings,
+	.get_ethtool_stats = cfe2_get_stats,
+};
+
+static int cfe2_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct resource *res;
+	struct net_device *lan;
 	struct hg *h;
 	int rc;
 
-	if (!bcm6855_cfe2_present())
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!of_machine_is_compatible("brcm,bcm6855") || !res ||
+	    res->start != CFE2_BASE || resource_size(res) != CFE2_SIZE)
 		return -ENODEV;
-	if (!request_mem_region(CFE2_BASE, CFE2_SIZE, KBUILD_MODNAME))
-		return -EBUSY;
-	lan = alloc_etherdev(sizeof(*h));
-	if (!lan) {
-		rc = -ENOMEM;
-		goto release;
-	}
+	lan = devm_alloc_etherdev(dev, sizeof(*h));
+	if (!lan)
+		return -ENOMEM;
+	SET_NETDEV_DEV(lan, dev);
 	h = netdev_priv(lan);
-	h->io = ioremap(CFE2_BASE, CFE2_SIZE);
-	if (!h->io) {
-		rc = -ENOMEM;
-		goto free;
-	}
+	h->dev = lan;
+	h->port = NUM_MACS;
+	h->io = devm_ioremap_resource(dev, res);
+	if (IS_ERR(h->io))
+		return PTR_ERR(h->io);
 	rc = identify(h);
 	if (rc)
-		goto unmap;
+		return dev_err_probe(dev, rc, "invalid BCM6855 CFE2 handoff\n");
+	rc = of_get_ethdev_address(dev->of_node, lan);
+	if (rc == -EPROBE_DEFER)
+		return rc;
+	if (rc)
+		eth_hw_addr_random(lan);
 	spin_lock_init(&h->lock);
+	INIT_DELAYED_WORK(&h->link_work, check_link);
 	hrtimer_setup(&h->tick, tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	netif_napi_add(lan, &h->napi, poll_rx);
 	lan->netdev_ops = &ops;
-	strscpy(lan->name, "cfe%d", IFNAMSIZ);
+	lan->ethtool_ops = &cfe2_ethtool_ops;
+	lan->pcpu_stat_type = NETDEV_PCPU_STAT_TSTATS;
 	lan->max_mtu = ETH_DATA_LEN;
-	eth_hw_addr_random(lan);
 	netif_carrier_off(lan);
-	rc = register_netdev(lan);
-	if (!rc) {
-		netdev_info(lan, "BCM6855 CFE2 MAC%u 1000/full egress=%u\n",
-			    h->port, h->submitted);
-		return 0;
-	}
-	netif_napi_del(&h->napi);
-unmap:
-	iounmap(h->io);
-free:
-	free_netdev(lan);
-release:
-	release_mem_region(CFE2_BASE, CFE2_SIZE);
-	return rc;
+	return devm_register_netdev(dev, lan);
 }
 
-static void __exit hg_exit(void)
-{
-	struct hg *h = netdev_priv(lan);
+static const struct of_device_id cfe2_of_match[] = {
+	{ .compatible = "brcm,bcm6855-cfe2" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, cfe2_of_match);
 
-	unregister_netdev(lan);
-	netif_napi_del(&h->napi);
-	iounmap(h->io);
-	free_netdev(lan);
-	release_mem_region(CFE2_BASE, CFE2_SIZE);
-}
-module_init(hg_init);
-module_exit(hg_exit);
+static struct platform_driver cfe2_driver = {
+	.probe = cfe2_probe,
+	.driver = {
+		.name = "bcm6855-cfe2",
+		.of_match_table = cfe2_of_match,
+	},
+};
+module_platform_driver(cfe2_driver);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("HG3142F BCM6855 CFE2 single-port Ethernet experiment");
+MODULE_DESCRIPTION("Broadcom BCM6855 CFE2 Ethernet handoff");

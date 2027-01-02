@@ -1,53 +1,14 @@
 <img src="https://avatars.githubusercontent.com/u/53193414?s=200&v=4" alt="logo" width="200" height="200" align="right">
 
-# Broadcom BCM685xx · ImmortalWrt 6.18
+# Project ImmortalWrt
 
-基于 [crysister/bcm685xx-immortalwrt](https://github.com/crysister/bcm685xx-immortalwrt/tree/5713092dfaddb4d846e81953cef1e2cbc6f3c96c)
-的完整源码树，内核 **Linux 6.18.64**。在同一套 `target/linux/bcmbca` 中维护两种架构。
-
-| 设备 | SoC / 子目标 | `configs/` 预设 | 构建时使用的 DTS 名 |
-|---|---|---|---|
-| [烽火 HG3142F](target/linux/bcmbca/README.hg3142f.md) | BCM68552 / `armv7` | `fiberhome-hg3142f.config` | `bcm6855-fiberhome-hg3142f` |
-| 天翼 TEWA-1108V | BCM68560 / `generic` | `bcm685xx.config` | `bcm6856-tianyi-tewa-1108v` |
-| 烽火 HG5382A3 | BCM68560 / `generic` | `fiberhome-hg5382a3.config` | `bcm6856-fiberhome-hg5382a3` |
-| 索尼 NSD-G3000T | BCM68580 / `generic` | `sony-g3000t.config` | `bcm6858-sony-g3000t` |
-
-**HG3142F 仅提供内置 initramfs 的独立 FIT。** [Actions #120](https://github.com/hanlihanshaobo/HG3142F-openwrt/actions/runs/53224654415)
-已在实机上通过串口内存启动、UBIFS 文件引导、普通重启和断电冷启动。
-[查看实测与限制](target/linux/bcmbca/README.hg3142f.md#ci-120)：仅 CPU0 在线，支持单个已协商千兆的 GPHY。
-
-原厂 U-Boot 负责加载 FIT，Linux 6.18 禁用 NAND。禁止覆盖 bootfs 或用 `sysupgrade` 刷入。
-管理地址 `192.168.1.1`，用户 `root`，在串口运行 `cat /tmp/hg618-password` 查看本次启动的密码。
-即使 FIT 存在 Flash 上，配置和密码仍会随重启重置。上游 ARM64 刷机说明不适用。
-
-### 构建
-
-[GitHub Actions](https://github.com/hanlihanshaobo/HG3142F-openwrt/actions/workflows/build-openwrt.yml)
-→ **Run workflow**，填写上表中的 DTS 名。也可在 Linux 下从仓库根目录执行：
-
-```sh
-./scripts/feeds update -a
-./scripts/feeds install -a
-bash scripts/bcmbca-config.sh bcm6855-fiberhome-hg3142f
-make download -j8
-make -j"$(nproc)"
-```
-
-固件在 `bin/targets/bcmbca/<子目标>/`。HG3142F 可用 `bash scripts/check-hg3142f.sh` 核对 FIT、
-设备树、内核配置和内置文件清单。旧版 OpenWrt 6.18.60 的实机记录见
-[CI #117 归档](https://github.com/hanlihanshaobo/HG3142F-openwrt/tree/archive/openwrt-6.18-ci117)。
-
-- [新机型适配：BCM6856 / BCM6858 仅新增 DTS 的条件和示例](target/linux/bcmbca/ADDING-BOARDS.md)
-- [上游 ARM64 驱动与固件说明](README.bcm685xx.zh-CN.md) · [English](README.bcm685xx.md)
-
----
-
-## Project ImmortalWrt（上游通用说明）
+**BCM685xx**：[平台与机型预设](README.bcm685xx.zh-CN.md) · [烽火 HG3142F](target/linux/bcmbca/README.hg3142f.md)。
+HG3142F 只生成独立的内存启动 FIT，不能覆盖原厂 bootfs。启动后从串口读取本次随机密码：`cat /tmp/hg618-password`。
 
 ImmortalWrt is a fork of [OpenWrt](https://openwrt.org), with more packages ported, more devices supported, default optimized profiles and localization modifications for mainland China users.<br/>
 Compared to upstream, we allow to use (non-upstreamable) modifications/hacks to provide better feature/performance/support.
 
-通用镜像默认地址为 http://192.168.1.1 或 http://immortalwrt.lan，用户名 `root`。HG3142F 使用上文的串口取密方式。
+Default login address: http://192.168.1.1 or http://immortalwrt.lan, username: __root__, password: _none_.
 
 ## Download
 Built firmware images are available for many architectures and come with a package selection to be used as WiFi home router. To quickly find a factory image usable to migrate from a vendor stock firmware to ImmortalWrt, try the *Firmware Selector*.

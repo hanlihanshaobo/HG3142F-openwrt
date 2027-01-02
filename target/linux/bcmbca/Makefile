@@ -5,7 +5,6 @@ ARCH:=aarch64
 BOARD:=bcmbca
 BOARDNAME:=Broadcom BCMBCA
 SUBTARGETS:=generic armv7
-SCAN_DEPS = dts dts/*.dts */target.mk
 FEATURES:=fpu ramdisk gpio
 
 KERNEL_PATCHVER:=6.18

@@ -9,6 +9,10 @@ board_config_update
 board=$(board_name)
 
 case "$board" in
+fiberhome,hg3142f)
+	# CFE2 hands off one negotiated GPHY to the Linux driver.
+	ucidef_set_interface_lan "eth0"
+	;;
 tianyi,tewa-1108v|\
 ty,tewa-1108v|\
 fiberhome,hg5382a3|\
@@ -25,14 +29,7 @@ sony,nsd-g3000t)
 	ucidef_set_interface_wan "pon0"
 	;;
 *)
-	# A DT string list keeps the port layout local to the new board.
-	chosen=/proc/device-tree/chosen
-	lan="$(tr '\000' ' ' < "$chosen/openwrt,lan-ports" 2>/dev/null)"
-	[ -n "$lan" ] || { echo "Missing LAN ports: $board" >&2; exit 1; }
-	ucidef_set_interface_lan "${lan% }"
-	if [ -s "$chosen/openwrt,wan-port" ]; then
-		ucidef_set_interface_wan "$(tr -d '\000' < "$chosen/openwrt,wan-port")"
-	fi
+	echo "Unsupported hardware: $board" >&2
 	;;
 esac
 

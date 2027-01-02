@@ -3,11 +3,9 @@
 
 # bcm685xx-immortalwrt — Broadcom BCM685xx 主线 Linux 6.18 ImmortalWrt 源码树
 
-> 本文记录上游 `bcmbca/generic` 的 ARM64 方案。另见 [HG3142F（ARMv7）](target/linux/bcmbca/README.hg3142f.md)
-> 和 [新增 BCM6856 / BCM6858 设备](target/linux/bcmbca/ADDING-BOARDS.md)。以下升级与存储操作仅适用于对应的 ARM64 板型。
+基于 [crysister/bcm685xx-immortalwrt](https://github.com/crysister/bcm685xx-immortalwrt) 的 ImmortalWrt 构建树，面向 **Broadcom BCM685xx** 光网关平台（`target/linux/bcmbca`，主线 **Linux 6.18+**）：
 
-100% 纯开源源码构建的 ImmortalWrt 构建树，面向 **Broadcom BCM685xx** 光网关平台（`target/linux/bcmbca`，ARM64 Brahma-B53，主线 **Linux 6.18+**）：
-
+- **[烽火 HG3142F](target/linux/bcmbca/README.hg3142f.md)** — `BCM68552`（ARMv7 Cortex-A7，原厂 U-Boot 交接 CFE2，单千兆 LAN，仅支持独立内存启动 FIT）
 - **天翼 TEWA-1108V（2.5G）** — `BCM68560_B1`（双核 Brahma-B53、8 核 Runner、2.5G `YT8821C`/`RTL8221B` + 3×1G QEGPHY、Semtech `GN28L97B` 10G BOSA、Si32192 FXS 电话口）
 - **烽火 HG5382A3（2.5G）** — `BCM68560_B1` / `968560REF`（双核 Brahma-B53、8 核 Runner、2.5G `RTL8221B` + 3×1G QEGPHY、UX3361 / BOSA 光模块、BCA 并行 LED、USB 3.0/2.0、统一 253 MiB `image` UBI 大分区）
 - **索尼 NSD-G3000T（10G）** — `BCM68580_B0` / `MARINER`（四核 Brahma-B53、16 核 Runner、3×1G QEGPHY + 10G `BCM84891L B0` / Merlin XFI、固定 SFF-8472 10G 光模块、双频 BCM43684 Wi-Fi 6 + WFO 硬件卸载、SPU-M 加解密引擎、USB 3.0/2.0、PCIe Gen2 Rev 3.20、外置 GPIO 2 硬件看门狗）
@@ -16,7 +14,8 @@
 
 ## 本仓库包含的核心改动
 
-- **`target/linux/bcmbca/`**：Broadcom BCMBCA 平台支持（共享 Linux 6.18 内核配置、FIT `sysupgrade` 与 `initramfs` 恢复镜像打包规则、板级 LED/网络默认配置，以及三款设备的设备树 `bcm6856-tianyi-tewa-1108v.dts`、`bcm6856-fiberhome-hg5382a3.dts`、`bcm6858-sony-g3000t.dts`）。
+- **`target/linux/bcmbca/`**：`generic`（ARM64）与 `armv7` 分别维护内核配置，共用 `dts/`、`image/Makefile` 中的显式机型定义和 `base-files/etc/board.d/`。仅 ARM64 机型支持下文的 `owrt` 卷与 `sysupgrade` 操作。
+- **`target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6855_cfe2/`**：BCM68552 平台驱动，从原厂 U-Boot 接手单个 GPHY，提供 `eth0`、链路监测与 `ethtool` 统计，不装载 BCM6856/6858 微码。
 - **`target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm685xx_xrdp_core.c`**：
   多 SoC 共享的 XRDP 硬件卸载、PON WAN、Wi-Fi WFO 注册中枢与 PMC 调度核心（`<linux/bcm6856_xrdp_offload.h>`），支持 `CONFIG_BCM6856_XRDP=y` 与 `CONFIG_BCM6858_XRDP=y` 在同一内核镜像中共存且零符号冲突。
 - **`target/linux/bcmbca/files-6.18/drivers/net/ethernet/broadcom/bcm6856_xrdp/`**：
@@ -33,6 +32,7 @@
   - `711-crypto-bcm-spu-enable-bcmbca.patch` — 为 `ARCH_BCMBCA` 启用 iProc PDC 邮箱与 SPU-M 硬件加解密引擎
   - `800-77-brcmfmac-bca-wfo-ops.patch` / `800-78-brcmfmac-bca-wfo-tc-offload.patch` — BCM43684 BCA-IPC Wi-Fi 6 射频与 Runner WFO 硬件卸载/Flowtable 钩子
 - **预置板级配置（`configs/`）**：
+  - `configs/fiberhome-hg3142f.config` — 烽火 HG3142F（含中文 LuCI、Argon、客户端流量统计、网络诊断工具）
   - `configs/bcm685xx.config` — 天翼 TEWA-1108V（`BCM68560_B1`）完整基线配置
   - `configs/fiberhome-hg5382a3.config` — 烽火 HG5382A3（`BCM68560_B1`）基线配置（含 USB 3.0/2.0、Runner、10G PON、Sys/超频与中文 LuCI，不含 FXS）
   - `configs/sony-g3000t.config` — 索尼 NSD-G3000T（`BCM68580_B0`）基线配置（含 LuCI、16 核 Runner、PON、Sys/超频、SmartHub、USB3、蓝牙/Z-Wave 与诊断工具，不含 TEWA 专属 FXS）
@@ -66,11 +66,17 @@ make -j$(nproc)
 cp configs/sony-g3000t.config .config
 make defconfig
 make -j$(nproc)
+
+# 2d. 编译 烽火 HG3142F (BCM68552)
+cp configs/fiberhome-hg3142f.config .config
+make defconfig
+make -j$(nproc)
 ```
 
 ### 编译产物位置
 
-- 刷机与恢复固件：`bin/targets/bcmbca/generic/`
+- HG3142F：`bin/targets/bcmbca/armv7/*-fiberhome_hg3142f-initramfs-recovery.itb`。仅供 U-Boot 加载到内存，禁止写入原厂启动卷。
+- ARM64 三款机型的刷机与恢复固件：`bin/targets/bcmbca/generic/`
   - `*-squashfs-sysupgrade.itb`：正式系统镜像（可通过 U-Boot Web Recovery 或 OpenWrt 后台「备份与升级」刷入）
   - `*-initramfs-recovery.itb`：内存启动恢复镜像
 - 独立软件源包：`bin/packages/aarch64_cortex-a53/bcm685xx/`

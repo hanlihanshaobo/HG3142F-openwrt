@@ -1,43 +1,65 @@
 <!-- SPDX-License-Identifier: GPL-2.0-or-later -->
 # 烽火 HG3142F · BCM68552C_A1 · bcmbca/armv7
 
-`kmod-bcm6855-cfe2` 使用原厂 U-Boot 留下的 BCM6855 XRDP_CFE2 程序和已协商的 GPHY。
-Linux 模块处理 UNIMAC、CPU SRAM FIFO、PSRAM 多块报文、SBPM 缓冲链和 BBH TX。
-本仓库的模块不分发或重写 Runner 微码，也不需要运行 4.19 的 RDPA 模块。
+BCM68552 采用 32 位 Cortex-A7，使用 `bcmbca/armv7`。原厂 U-Boot 留下 BCM6855
+XRDP_CFE2 程序，Linux 的 [CFE2 驱动](files-6.18/drivers/net/ethernet/broadcom/bcm6855_cfe2)
+接管 UNIMAC、CPU SRAM FIFO、PSRAM 多块报文、SBPM 缓冲链和 BBH TX。
+源码不包含 Runner 微码，不加载 BCM6856/6858 的驱动和固件。
 
 ## 构建和使用
 
-当前 ImmortalWrt 使用 Linux 6.18.64。[构建步骤](../../../README.md)选用
-`configs/fiberhome-hg3142f.config`。设备树为 [bcm6855-fiberhome-hg3142f.dts](dts/bcm6855-fiberhome-hg3142f.dts)，
-驱动位于 [bcm6855_cfe2](files-6.18/drivers/net/ethernet/broadcom/bcm6855_cfe2)，
-由 `modules.mk` 打包，`S17cfe2` 加载。`kmod-bcm6855-reboot` 提供看门狗复位。
+按 [BCM685xx 编译指南](../../../README.bcm685xx.zh-CN.md#快速编译指南) 更新 feeds 后执行：
+
+```sh
+cp configs/fiberhome-hg3142f.config .config
+make defconfig
+make -j$(nproc)
+```
+
+[GitHub Actions](https://github.com/hanlihanshaobo/HG3142F-openwrt/actions/workflows/build-openwrt.yml)
+选择 `fiberhome-hg3142f`。CI 额外核对内核符号、FIT、[设备树](dts/bcm6855-fiberhome-hg3142f.dts)
+及内嵌的文件清单。`feeds.buildinfo` 记录本次实际使用的软件源版本。
 
 产物 `bin/targets/bcmbca/armv7/*-fiberhome_hg3142f-initramfs-recovery.itb`
-包含内置 initramfs 的 zImage 和禁用 NAND 的 DTB，加载及入口地址均为 `0x01000000`。
+包含内置 Zstd initramfs 的 zImage 和禁用 NAND 的 DTB，加载及入口地址均为 `0x01000000`。
 仅用 U-Boot `bootm` 启动该 FIT，
 禁止覆盖 bootfs 或用 sysupgrade 刷写。配置和密码随重启重置。默认镜像在 LAN 启动前
 生成随机 root 密码，在串口执行 `cat /tmp/hg618-password` 可查看本次密码。
-`br-lan` 使用 `cfe0`，管理地址 `192.168.1.1/24`，DHCP 不下发网关和 DNS。
+`board.d/02_network` 将 `eth0` 加入 `br-lan`，管理地址 `192.168.1.1/24`。
+单口管理镜像不提供 WAN，DHCP 不下发默认网关和 DNS。
 先通过内存启动验证，保留原厂槽、恢复系统及已验证的旧 FIT。每次构建都要重新核对
 文件长度和校验值。不要使用 U-Boot `ubi write` 或 6.18 裸写 NAND。
 
-仅在原厂 U-Boot 启动的 HG3142F 上使用，接一条直连千兆网线。
-确认未运行 `bcm_enet`、`bcm6855_xrdp`、RDPA 或其他访问同一硬件的驱动。
-链路协商完成后，在测试系统串口检查（首次加载失败时可重试）：
+## 当前源码的验证要点
+
+原厂 4.19 能通过 PSCI v1.1 启动三核，其 DTB 为低地址预留了 `0x108000` 字节。
+`713` 补丁把解压目的地址移到 `0x00108000`，LPAE 初始页表位于 `0x00103000`，
+避开原厂监控固件。内核通过 PSCI 启动从核并处理重启，BCM7038 负责看门狗。
+这些改动需要在新镜像上分别检查，不能用下方旧版实测推断。
+
+接一条千兆网线，保持原厂 U-Boot 初始化的硬件状态，启动后在串口检查：
 
 ```sh
-/etc/init.d/cfe2 start
+cat /sys/devices/system/cpu/online
 ifstatus lan
-ip link show cfe0
-cat /proc/net/dev
+ethtool -i eth0
+ethtool eth0
+ethtool -S eth0
+ip -s link show eth0
+ubus call system watchdog
 ```
 
-模块仅在以下条件满足时注册：匹配 `brcm,bcm6855` 和启用的 `brcm,bcm6855-cfe2`
+内置平台驱动检查 `brcm,bcm6855` 和启用的 `brcm,bcm6855-cfe2`
 节点（`reg = <0x82000000 0x008ac000>`）、指令区 CRC32 `350fd58d`、
-9 项上下文和 Runner/调度状态，4 个 UNIMAC 初始命令均为 `018000d8`，
-仅 1 个 GPHY 处于 1000/full 且 BBH RX 已启用。未完成协商时可稍后再加载。
-关闭接口会恢复 UNIMAC 命令。SBPM 应答或描述符异常时驱动停止收发；
-此时应记录控制台日志并重启，不能假定缓冲链已全部回收。
+9 项上下文、Runner/调度状态和 4 个 UNIMAC 的初始命令。仅当一个 GPHY
+处于 1000/full 且 BBH RX 已启用时才开启收发。驱动每秒检查一次链路，
+绑定后只接受同一个物理口，断链或多口协商时暂停。`mac_port` 的 0–3 对应
+硬件 MAC 编号，4 表示尚未绑定。若 `datapath_failed` 为 1，应保留日志并重启。
+驱动优先读取设备树中的 MAC；引导器未传入有效地址时使用随机地址。
+
+预设选用 Argon、中文 LuCI、`luci-app-bcm685xx-client-stats`、BBR、CAKE、
+WireGuard 内核模块以及 `ethtool`、`iperf3` 等工具。客户端统计读取 Linux
+conntrack；没有启用 NATC 硬件加速、PON、超频或光模块控制。
 
 ## CI 120
 

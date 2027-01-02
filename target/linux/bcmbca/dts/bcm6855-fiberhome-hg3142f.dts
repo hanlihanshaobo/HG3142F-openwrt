@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
 /dts-v1/;
 
+/* Match the OEM monitor reservation, including the ARM boot page tables. */
+/memreserve/ 0x00000000 0x00108000;
+
 #include "broadcom/bcm6855.dtsi"
 
 / {
 	model = "FiberHome HG3142F";
-	compatible = "fiberhome,hg3142f", "fiberhome,mb4784w", "brcm,bcm96855",
-		     "brcm,bcm6855", "brcm,bcmbca";
+	compatible = "fiberhome,hg3142f", "brcm,bcm96855", "brcm,bcm6855", "brcm,bcmbca";
 
 	aliases {
 		serial0 = &uart0;
+		ethernet0 = &xrdp_enet;
 	};
 
 	chosen {
@@ -23,7 +26,7 @@
 	};
 
 	/* OEM U-Boot leaves a CFE2 Runner and one negotiated GPHY. */
-	ethernet@82000000 {
+	xrdp_enet: ethernet@82000000 {
 		compatible = "brcm,bcm6855-cfe2";
 		reg = <0x82000000 0x008ac000>;
 	};
