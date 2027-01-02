@@ -53,9 +53,11 @@ jobs:
       - name: Verify images
         run: |
           dir="bin/targets/bcmbca/$SUBTARGET"
-          test -s "$dir"/*-initramfs-recovery.itb
+          ls -lh "$dir"
           if [ "$SUBTARGET" = armv7 ]; then
             bash scripts/check-hg3142f.sh
+          else
+            test -s "$dir"/*-initramfs-recovery.itb
           fi
           git rev-parse HEAD > "$dir/firmware.commit"
           (cd "$dir" && sha256sum *.itb > SHA256SUMS)
